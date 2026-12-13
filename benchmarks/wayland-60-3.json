@@ -1,0 +1,19 @@
+{
+  "fps": 60,
+  "trial": 3,
+  "frames": 7322,
+  "dropped": 0,
+  "queued": 0,
+  "gpu_pass_ns": 5063925408,
+  "mask_bytes": 25281493,
+  "upload_bytes": 0,
+  "download_bytes": 0,
+  "feedback_count": 7322,
+  "process_cpu_ms_per_frame": 1.3073880087407812,
+  "placebo_pass_ms_per_frame": 0.6916041256487299,
+  "refresh_us": 6945,
+  "p95_prediction_error_us": 107,
+  "p50_media_skew_us": 3475,
+  "p95_media_skew_us": 6594,
+  "max_media_skew_us": 7711
+}

@@ -1,0 +1,47 @@
+fn main() {
+    println!("cargo:rerun-if-changed=src");
+    let mut build = cc::Build::new();
+    build.file("src/media.c").std("c11");
+    let mut libs = vec![
+        "libavformat",
+        "libavcodec",
+        "libavutil",
+        "libswscale",
+        "libswresample",
+        "libass",
+        "libavfilter",
+    ];
+    match std::env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
+        "macos" => {
+            build.flag("-xobjective-c").flag("-fobjc-arc");
+            for framework in [
+                "CoreImage",
+                "CoreVideo",
+                "CoreFoundation",
+                "CoreGraphics",
+                "Metal",
+                "Foundation",
+            ] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
+        }
+        "windows" => {
+            build.define("VIDEO_D3D", None).define("VIDEO_PL", None);
+            libs.push("libplacebo");
+            for lib in ["dxgi", "d3d11", "d3d12", "dxguid"] {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
+        _ => {
+            println!("cargo:rustc-link-lib=dl");
+            libs.extend(["libplacebo", "vulkan"]);
+            build.define("VIDEO_VK", None).define("VIDEO_PL", None);
+        }
+    }
+    for lib in libs {
+        let pkg = pkg_config::probe_library(lib)
+            .unwrap_or_else(|e| panic!("need {lib} development files: {e}"));
+        build.includes(pkg.include_paths);
+    }
+    build.compile("video_media");
+}

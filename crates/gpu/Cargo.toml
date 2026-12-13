@@ -1,0 +1,8 @@
+[package]
+name = "wgpu-video-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wgpu-video-native.workspace = true

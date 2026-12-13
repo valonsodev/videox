@@ -1,0 +1,18 @@
+{
+  "calls": {
+    "vkMapMemory": 12,
+    "vkCmdCopyBuffer": 4,
+    "vkGetMemoryFdKHR": 2,
+    "vkCmdCopyBufferToImage": 291
+  },
+  "upload_targets": {
+    "src/shaders/sampling.c": 2,
+    "src/shaders/dithering.c": 1,
+    "src/media.c": 288
+  },
+  "max_upload_pixels": {
+    "src/shaders/sampling.c": 512,
+    "src/shaders/dithering.c": 4096,
+    "src/media.c": 85200
+  }
+}

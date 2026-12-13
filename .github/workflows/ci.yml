@@ -1,0 +1,46 @@
+name: Playback
+on: [push, pull_request]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust ffmpeg libplacebo libass alsa-lib vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu python x264 x265
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all --check && rustfmt --edition 2024 --check crates/bridge/*.rs
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check player independence
+        run: |
+          cargo tree --locked -p wgpu-video --prefix none > deps.txt
+          if grep -E '^(egui|wgpu|winit|zgui|iced|gpui|bevy) v' deps.txt; then exit 1; fi
+      - run: SIZE=640x360 scripts/fixture.sh && scripts/hdr.sh && scripts/hls.sh
+      - run: cargo test --locked --workspace -- --include-ignored
+      - run: scripts/native-test.sh
+      - run: python3 scripts/network.py
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install pkgconf ffmpeg libass
+      - run: cargo build --locked --workspace --examples
+      - run: cargo test --locked --workspace
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-libass
+            mingw-w64-ucrt-x86_64-libplacebo
+      - run: cargo build --locked --workspace --examples
+      - run: cargo test --locked --workspace

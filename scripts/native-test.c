@@ -1,0 +1,81 @@
+// Exercise native transitions that are difficult to force with a container fixture.
+#define VIDEO_VK
+#define VIDEO_PL
+#include <libavformat/avformat.h>
+#include <libplacebo/dummy.h>
+
+static int uploads;
+static bool upload_stub(pl_gpu gpu, const struct pl_tex_transfer_params *params) {
+    return ++uploads != 2 && pl_tex_upload(gpu, params);
+}
+#define pl_tex_upload upload_stub
+// Inject exact error codes without relying on OS file permissions.
+static int read_result;
+static int read_stub(AVFormatContext *fmt, AVPacket *packet) { return read_result; }
+#define av_read_frame read_stub
+#include "../crates/native/src/media.c"
+#undef av_read_frame
+#undef pl_tex_upload
+#include <assert.h>
+
+static void test_overlay_recovery(void) {
+    Device device = {.gpu = pl_gpu_dummy_create(NULL, NULL)};
+    assert(device.gpu);
+    Decoder d = {.device = &device};
+    Output o = {0};
+    uint8_t mask[] = {255, 255, 255, 255};
+    ASS_Image second = {.w = 2, .h = 2, .stride = 2, .bitmap = mask};
+    ASS_Image first = second;
+    first.next = &second;
+    assert(!overlay(&d, &o, &first, 2));
+    assert(uploads == 2 && d.overlay_dirty && !d.overlays && d.n_overlays == 0);
+    // libass reports no changes, but the incomplete upload needs a full retry.
+    assert(overlay(&d, &o, &first, 0));
+    assert(uploads == 4 && !d.overlay_dirty && d.n_overlays == 2);
+    assert(overlay(&d, &o, &first, 0) && uploads == 4);
+    clear_overlays(&d);
+    pl_gpu_dummy_destroy(&device.gpu);
+}
+
+int main(void) {
+    test_overlay_recovery();
+    Source source = {0};
+    AVPacket *packet = NULL;
+    int size, key;
+    int64_t duration, pts;
+    read_result = AVERROR(EPERM);
+    assert(video_read(&source, &packet, &size, &duration, &key, &pts) == AVERROR(EPERM));
+    read_result = AVERROR_EOF;
+    assert(video_read(&source, &packet, &size, &duration, &key, &pts) == 0);
+
+    AVRational ts = {1, 90000};
+    assert(subtitle_pts(AV_NOPTS_VALUE, AV_NOPTS_VALUE, ts, 500000, 1200000) == 1200000);
+    assert(subtitle_pts(AV_NOPTS_VALUE, 90000, ts, 500000, 1200000) == 500000);
+    assert(subtitle_pts(800000, 90000, ts, 500000, 1200000) == 300000);
+
+    Decoder *d = calloc(1, sizeof(*d));
+    assert(d);
+    d->rate = 48000;
+    d->channels = 2;
+    AVFrame *f = d->frame = av_frame_alloc();
+    assert(f);
+    const int channels[] = {6, 2, 2, 2, 1, 2};
+    const int rates[] = {48000, 48000, 44100, 44100, 32000, 48000};
+    for (unsigned i = 0; i < FF_ARRAY_ELEMS(channels); ++i) {
+        av_frame_unref(f);
+        f->format = i < 3 ? AV_SAMPLE_FMT_FLTP : AV_SAMPLE_FMT_S16;
+        f->sample_rate = rates[i];
+        av_channel_layout_default(&f->ch_layout, channels[i]);
+        f->nb_samples = f->sample_rate / 100;
+        assert(av_frame_get_buffer(f, 0) >= 0);
+        assert(av_samples_set_silence(f->extended_data, 0, f->nb_samples, channels[i], f->format) >=
+               0);
+        Output o = {0};
+        assert(video_audio(d, &o) == 0 && o.samples >= 800 && o.samples <= 1000);
+        assert(!av_channel_layout_compare(&f->ch_layout, &d->swr_layout));
+        assert(d->swr_rate == rates[i] && d->swr_format == f->format);
+        for (int n = 0; n < o.samples; n++)
+            assert(((const float *)o.pixels)[n] == 0.f);
+    }
+    video_decoder_free(d);
+}
