@@ -18,6 +18,9 @@ struct Info {
     transfer: i32,
     matrix: i32,
     range: i32,
+    sar_num: i32,
+    sar_den: i32,
+    rotation: i32,
     start: i64,
     duration: i64,
     bitrate: i64,
@@ -78,6 +81,7 @@ unsafe extern "C" {
     fn video_info(s: Ptr, i: i32, out: *mut Info) -> i32;
     fn video_enable(s: Ptr, stream: i32);
     fn video_select(s: Ptr, v: i32, a: i32, sub: i32);
+    fn video_reset_io(s: Ptr);
     fn video_seek(s: Ptr, us: i64) -> i32;
     fn video_preroll(s: Ptr, d: Ptr, sub: i32, us: i64);
     fn video_read(
@@ -99,13 +103,16 @@ unsafe extern "C" {
         channels: i32,
         sidecar: Ptr,
     ) -> Ptr;
+    fn video_decoder_flush(d: Ptr, flush_subs: i32);
     fn video_decoder_free(d: Ptr);
     fn video_invalid_data(code: i32) -> i32;
     fn video_send(d: Ptr, p: Ptr) -> i32;
     fn video_sub(d: Ptr, p: Ptr);
     fn video_receive(d: Ptr, o: *mut Output) -> i32;
     fn video_audio(d: Ptr, o: *mut Output) -> i32;
-    fn video_render(d: Ptr, o: *mut Output, slot: *mut Ptr, hdr: i32, delay: i64) -> i32;
+    fn video_rgba_size(o: *const Output) -> i32;
+    fn video_render_rgba(d: Ptr, o: *mut Output, rgba: *mut u8, delay: i64) -> i32;
+    fn video_render_gpu(d: Ptr, o: *mut Output, slot: *mut Ptr, hdr: i32, delay: i64) -> i32;
 }
 /// FFmpeg rejected a damaged packet. Fatal errors have a different type.
 #[derive(Debug)]
@@ -323,12 +330,27 @@ pub enum Kind {
     Chapter,
     Other,
 }
+impl Kind {
+    fn from_native(kind: i32) -> Self {
+        match kind {
+            0 => Self::Video,
+            1 => Self::Audio,
+            3 => Self::Subtitle,
+            4 => Self::Attachment,
+            100 => Self::Chapter,
+            _ => Self::Other,
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Track {
     pub id: i32,
     pub kind: Kind,
     pub width: u32,
     pub height: u32,
+    pub sar_num: i32,
+    pub sar_den: i32,
+    pub rotation: i32,
     pub depth: i32,
     pub primaries: i32,
     pub transfer: i32,
@@ -340,6 +362,25 @@ pub struct Track {
     pub codec: String,
     pub language: String,
     pub title: String,
+}
+impl Track {
+    /// Display aspect ratio accounting for sample aspect ratio (SAR) and rotation metadata.
+    pub fn display_aspect(&self) -> Option<f32> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let sar = if self.sar_num > 0 && self.sar_den > 0 {
+            self.sar_num as f32 / self.sar_den as f32
+        } else {
+            1.0
+        };
+        let aspect = (self.width as f32 * sar) / self.height as f32;
+        Some(if self.rotation % 180 != 0 {
+            1.0 / aspect
+        } else {
+            aspect
+        })
+    }
 }
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
@@ -433,19 +474,15 @@ impl Source {
             if unsafe { video_info(self.0.0, id, &mut i) } == 0 {
                 break;
             }
-            let kind = match i.kind {
-                0 => Kind::Video,
-                1 => Kind::Audio,
-                3 => Kind::Subtitle,
-                4 => Kind::Attachment,
-                100 => Kind::Chapter,
-                _ => Kind::Other,
-            };
+            let kind = Kind::from_native(i.kind);
             let t = Track {
                 id: i.id,
                 kind,
                 width: i.width as _,
                 height: i.height as _,
+                sar_num: i.sar_num,
+                sar_den: i.sar_den,
+                rotation: i.rotation,
                 depth: i.depth,
                 primaries: i.primaries,
                 transfer: i.transfer,
@@ -472,6 +509,9 @@ impl Source {
     }
     pub fn select(&mut self, v: i32, a: i32, s: i32) {
         unsafe { video_select(self.0.0, v, a, s) }
+    }
+    pub fn reset_io(&mut self) {
+        unsafe { video_reset_io(self.0.0) }
     }
     pub fn seek(&mut self, us: i64) -> Result<()> {
         check(unsafe { video_seek(self.0.0, us) })?;
@@ -543,6 +583,14 @@ impl Source {
         ensure!(rate > 0 && channels > 0, "invalid output format");
         self.decoder(id, -1, None, rate, channels, None)
     }
+    // Stream IDs index the demuxer's stream table. Validate just the requested
+    // entry without materializing track strings and chapters for every decoder.
+    fn has_track(&self, id: i32, kind: Kind) -> bool {
+        let mut info = Info::default();
+        id >= 0
+            && unsafe { video_info(self.0.0, id, &mut info) } != 0
+            && Kind::from_native(info.kind) == kind
+    }
     fn decoder(
         &self,
         id: i32,
@@ -552,20 +600,10 @@ impl Source {
         channels: u16,
         sidecar: Option<&Self>,
     ) -> Result<Decoder> {
-        let info = self.info();
         let kind = if rate == 0 { Kind::Video } else { Kind::Audio };
+        ensure!(self.has_track(id, kind), "invalid {kind:?} track {id}");
         ensure!(
-            info.tracks.iter().any(|t| t.id == id && t.kind == kind),
-            "invalid {kind:?} track {id}"
-        );
-        ensure!(
-            sub < 0
-                || sidecar
-                    .unwrap_or(self)
-                    .info()
-                    .tracks
-                    .iter()
-                    .any(|t| t.id == sub && t.kind == Kind::Subtitle),
+            sub < 0 || sidecar.unwrap_or(self).has_track(sub, Kind::Subtitle),
             "invalid subtitle track"
         );
         let raw = unsafe {
@@ -610,6 +648,10 @@ impl Drop for Decoder {
     }
 }
 impl Decoder {
+    pub fn flush(&mut self, flush_subs: bool) {
+        self.valid = false;
+        unsafe { video_decoder_flush(self.raw, i32::from(flush_subs)) }
+    }
     pub fn send(&mut self, pkt: Option<&mut Packet>) -> Result<()> {
         if let Some(p) = &pkt {
             if p.stream == self.sub {
@@ -686,7 +728,7 @@ impl Decoder {
                 raw: ptr::null_mut(),
                 device: device.clone(),
             });
-            if unsafe { video_render(self.raw, o, &mut slot.raw, hdr as _, delay) } >= 0 {
+            if unsafe { video_render_gpu(self.raw, o, &mut slot.raw, hdr as _, delay) } >= 0 {
                 out.pixels = Pixels::Gpu(GpuFrame {
                     slot: Some(slot),
                     pool: Arc::downgrade(&self.pool),
@@ -702,15 +744,20 @@ impl Decoder {
                 return Ok(out);
             }
         }
-        check(unsafe { video_render(self.raw, o, ptr::null_mut(), 0, delay) })?;
+        let len = check(unsafe { video_rgba_size(o) })? as usize;
+        // Leave padding for SIMD stores at the end of the last row.
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len + 64)?;
+        // SAFETY: video_rgba_size uses this output's packed RGBA stride.
+        // The native renderer retains no pointer and only succeeds after
+        // sws_scale writes every row. Never expose the trailing padding.
+        unsafe {
+            check(video_render_rgba(self.raw, o, rgba.as_mut_ptr(), delay))?;
+            rgba.set_len(len);
+        }
         out.download_bytes = o.download_bytes;
-        out.upload_bytes = o.width as u64 * o.height as u64 * 4;
-        out.pixels = Pixels::Rgba(
-            unsafe {
-                std::slice::from_raw_parts(o.pixels, o.width as usize * o.height as usize * 4)
-            }
-            .to_vec(),
-        );
+        out.upload_bytes = len as u64;
+        out.pixels = Pixels::Rgba(rgba);
         Ok(out)
     }
 }

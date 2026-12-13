@@ -14,6 +14,7 @@
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/display.h>
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
 #include <libavfilter/avfilter.h>
@@ -41,9 +42,23 @@ typedef struct {
 } Source;
 typedef struct {
     int id, type, width, height, depth, primaries, transfer, matrix, range;
+    int sar_num, sar_den, rotation;
     int64_t start, duration, bitrate;
     const char *name, *language, *title;
 } Info;
+
+static int stream_rotation_turns(const AVStream *st) {
+    const AVPacketSideData *sd = av_packet_side_data_get(
+        st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data,
+        AV_PKT_DATA_DISPLAYMATRIX);
+    if (!sd || sd->size < 9 * (int)sizeof(int32_t))
+        return 0;
+    double rot = av_display_rotation_get((const int32_t *)sd->data);
+    if (rot != rot)
+        return 0;
+    int q = (int)(4.5 - rot / 90.0);
+    return (q % 4 + 4) % 4;
+}
 
 static const char *tag(AVDictionary *dict, const char *key) {
     AVDictionaryEntry *e = av_dict_get(dict, key, NULL, 0);
@@ -103,10 +118,17 @@ int video_info(Source *s, int i, Info *out) {
         AVCodecParameters *p = st->codecpar;
         const AVPixFmtDescriptor *pix =
             p->codec_type == AVMEDIA_TYPE_VIDEO ? av_pix_fmt_desc_get(p->format) : NULL;
+        AVRational sar = p->codec_type == AVMEDIA_TYPE_VIDEO
+                             ? av_guess_sample_aspect_ratio(f, st, NULL)
+                             : (AVRational){0, 1};
+        int rot = p->codec_type == AVMEDIA_TYPE_VIDEO ? stream_rotation_turns(st) * 90 : 0;
         *out = (Info){.id = i,
                       .type = p->codec_type,
                       .width = p->width,
                       .height = p->height,
+                      .sar_num = sar.num > 0 && sar.den > 0 ? sar.num : 1,
+                      .sar_den = sar.num > 0 && sar.den > 0 ? sar.den : 1,
+                      .rotation = rot,
                       .name = avcodec_get_name(p->codec_id),
                       .title = tag(st->metadata, "title"),
                       .language = tag(st->metadata, "language"),
@@ -138,7 +160,16 @@ void video_enable(Source *s, int stream) {
     if ((unsigned)stream < s->fmt->nb_streams)
         s->fmt->streams[stream]->discard = AVDISCARD_DEFAULT;
 }
+void video_reset_io(Source *s) {
+    if (s->fmt && s->fmt->pb) {
+        s->fmt->pb->eof_reached = 0;
+        s->fmt->pb->error = 0;
+    }
+}
 int video_seek(Source *s, int64_t us) {
+    if (interrupted(s))
+        return AVERROR_EXIT;
+    video_reset_io(s);
     int64_t target = av_sat_add64(s->origin, us);
     return avformat_seek_file(s->fmt, -1, INT64_MIN, target, target, AVSEEK_FLAG_BACKWARD);
 }
@@ -193,7 +224,7 @@ typedef struct {
     ASS_Renderer *renderer;
     ASS_Track *track;
     Bitmap *bitmaps;
-    int visible, sub_width, sub_height;
+    int visible, sub_width, sub_height, rotation;
 #ifdef VIDEO_PL
     pl_renderer rr;
     pl_tex planes[4];
@@ -245,23 +276,58 @@ static enum AVPixelFormat choose_format(AVCodecContext *c, const enum AVPixelFor
             return *fmt;
     return AV_PIX_FMT_NONE;
 }
+static bool supports_hw_device(const AVCodec *codec, enum AVHWDeviceType hw_type) {
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
+        if (!cfg)
+            return false;
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+            cfg->device_type == hw_type)
+            return true;
+    }
+}
+static const AVCodec *find_hw_decoder(enum AVCodecID id, enum AVHWDeviceType hw_type) {
+    const AVCodec *codec = avcodec_find_decoder(id);
+    if (codec && supports_hw_device(codec, hw_type))
+        return codec;
+    void *iter = NULL;
+    const AVCodec *candidate;
+    while ((candidate = av_codec_iterate(&iter))) {
+        if (candidate->id == id && av_codec_is_decoder(candidate) &&
+            !(candidate->capabilities & AV_CODEC_CAP_AVOID_PROBING) &&
+            supports_hw_device(candidate, hw_type))
+            return candidate;
+    }
+    return codec;
+}
 static AVCodecContext *open_codec(AVStream *st, Device *d) {
-    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
-    if (!codec)
+    AVBufferRef *hw_ctx = NULL;
+    const AVCodec *codec = NULL;
+    if (d) {
+#ifdef VIDEO_VK
+        hw_ctx = decoder_device(d, st->codecpar->codec_id);
+#else
+        hw_ctx = av_buffer_ref(d->hw);
+#endif
+        if (!hw_ctx)
+            return NULL;
+        AVHWDeviceContext *hw = (void *)hw_ctx->data;
+        codec = find_hw_decoder(st->codecpar->codec_id, hw->type);
+    } else {
+        codec = avcodec_find_decoder(st->codecpar->codec_id);
+    }
+    if (!codec) {
+        av_buffer_unref(&hw_ctx);
         return NULL;
+    }
     AVCodecContext *c = avcodec_alloc_context3(codec);
     if (!c || avcodec_parameters_to_context(c, st->codecpar) < 0)
         goto fail;
     c->pkt_timebase = st->time_base;
     c->thread_count = c->codec_type == AVMEDIA_TYPE_VIDEO ? 4 : 1;
-    if (d) {
-#ifdef VIDEO_VK
-        c->hw_device_ctx = decoder_device(d, st->codecpar->codec_id);
-#else
-        c->hw_device_ctx = av_buffer_ref(d->hw);
-#endif
-        if (!c->hw_device_ctx)
-            goto fail;
+    if (hw_ctx) {
+        c->hw_device_ctx = hw_ctx;
+        hw_ctx = NULL;
 #ifdef VIDEO_PL
         if (c->codec_id == AV_CODEC_ID_AV1)
             c->export_side_data |= AV_CODEC_EXPORT_DATA_FILM_GRAIN;
@@ -274,10 +340,40 @@ static AVCodecContext *open_codec(AVStream *st, Device *d) {
         goto fail;
     return c;
 fail:
+    av_buffer_unref(&hw_ctx);
     avcodec_free_context(&c);
     return NULL;
 }
 
+void video_decoder_flush(Decoder *d, int flush_subs) {
+    if (!d)
+        return;
+    if (d->codec)
+        avcodec_flush_buffers(d->codec);
+    if (d->subtitle)
+        avcodec_flush_buffers(d->subtitle);
+    av_frame_unref(d->frame);
+    av_frame_unref(d->download);
+    av_frame_unref(d->mapped);
+    d->next = 0;
+    d->preroll_pos = 0;
+    if (flush_subs) {
+        while (d->bitmaps)
+            discard_bitmap(&d->bitmaps);
+        d->visible = 0;
+        if (d->track)
+            ass_flush_events(d->track);
+#ifdef VIDEO_PL
+        d->overlay_dirty = true;
+#endif
+    }
+    if (d->swr) {
+        swr_free(&d->swr);
+        av_channel_layout_uninit(&d->swr_layout);
+        d->swr_format = 0;
+        d->swr_rate = 0;
+    }
+}
 void video_decoder_free(Decoder *d) {
     if (!d)
         return;
@@ -335,6 +431,7 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
     d->origin = s->origin;
     d->time = st->time_base;
     d->device = device;
+    d->rotation = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? stream_rotation_turns(st) : 0;
 #ifdef VIDEO_PL
     if (device) {
         device_lock(device, true);
@@ -564,13 +661,14 @@ static ASS_Image *subtitles(Decoder *d, Output *o, int *changed, int64_t delay) 
 // Keep existing mask textures across animation frames. pl_tex_recreate
 // reuses a compatible allocation. On any failure release the complete set
 // and force a retry even if libass reports no change on the next frame.
-static bool upload_overlays(Decoder *d, Output *o, ASS_Image *img) {
+static bool upload_overlays(Decoder *d, Output *o, ASS_Image *img, bool positions_only) {
     pl_gpu gpu = d->device->gpu;
     int count = d->visible;
     for (ASS_Image *m = img; m; m = m->next)
         if (m->w && m->h)
             count++;
     if (count != d->n_overlays) {
+        positions_only = false;
         clear_overlays(d);
         if (!count)
             return true;
@@ -608,16 +706,20 @@ static bool upload_overlays(Decoder *d, Output *o, ASS_Image *img) {
                 p->color[c] = ((img->color >> (24 - 8 * c)) & 255) / 255.f;
             p->color[3] = (255 - (img->color & 255)) / 255.f;
         }
-        pl_fmt fmt = pl_find_named_fmt(gpu, img ? "r8" : "rgba8");
-        if (!fmt ||
-            !pl_tex_recreate(gpu, &layer->tex,
-                             pl_tex_params(.w = w, .h = h, .format = fmt, .host_writable = true,
-                                           .sampleable = true)) ||
-            !pl_tex_upload(gpu, pl_tex_transfer_params(.tex = layer->tex,
-                                                       .ptr = img ? img->bitmap : b->rgba,
-                                                       .row_pitch = img ? img->stride : 4 * w)))
-            return false;
-        o->mask_bytes += (uint64_t)w * h * (img ? 1 : 4);
+        // libass change code 1 preserves mask contents. Bitmap changes,
+        // resizes and invalidated overlays always force a full upload.
+        if (!positions_only) {
+            pl_fmt fmt = pl_find_named_fmt(gpu, img ? "r8" : "rgba8");
+            if (!fmt ||
+                !pl_tex_recreate(gpu, &layer->tex,
+                                 pl_tex_params(.w = w, .h = h, .format = fmt, .host_writable = true,
+                                               .sampleable = true)) ||
+                !pl_tex_upload(gpu, pl_tex_transfer_params(.tex = layer->tex,
+                                                           .ptr = img ? img->bitmap : b->rgba,
+                                                           .row_pitch = img ? img->stride : 4 * w)))
+                return false;
+            o->mask_bytes += (uint64_t)w * h * (img ? 1 : 4);
+        }
         if (img)
             img = img->next;
         else
@@ -629,7 +731,7 @@ static bool upload_overlays(Decoder *d, Output *o, ASS_Image *img) {
 static bool overlay(Decoder *d, Output *o, ASS_Image *img, int changed) {
     if (!changed && !d->overlay_dirty)
         return true;
-    d->overlay_dirty = !upload_overlays(d, o, img);
+    d->overlay_dirty = !upload_overlays(d, o, img, changed == 1 && !d->overlay_dirty);
     if (d->overlay_dirty)
         clear_overlays(d);
     return !d->overlay_dirty;
@@ -678,6 +780,8 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
     if (!input ||
         !pl_map_avframe_ex(gpu, &src, pl_avframe_params(.frame = input, .tex = d->planes)))
         return AVERROR_EXTERNAL;
+    if (src.rotation == PL_ROTATION_0 && d->rotation)
+        src.rotation = d->rotation;
     if (!o->hardware)
         o->upload_bytes =
             av_image_get_buffer_size(d->frame->format, d->frame->width, d->frame->height, 1);
@@ -716,20 +820,24 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
 #include "metal_render.h"
 #endif
 #include "tone_map.h"
-int video_render(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
-    if (d->device && slot) {
+int video_render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
 #ifdef VIDEO_D3D
-        // Serialize the immediate context and shared fence with every decoder
-        // that uses this device, including FFmpeg's own decode operations.
-        AVD3D11VADeviceContext *ctx = ((AVHWDeviceContext *)d->device->hw->data)->hwctx;
-        ctx->lock(ctx->lock_ctx);
-        int rc = render_gpu(d, o, slot, hdr, delay);
-        ctx->unlock(ctx->lock_ctx);
-        return rc;
+    // Serialize the shared immediate context and fence with FFmpeg.
+    device_lock(d->device, true);
+    int rc = render_gpu(d, o, slot, hdr, delay);
+    device_lock(d->device, false);
+    return rc;
 #else
-        return render_gpu(d, o, slot, hdr, delay);
+    return render_gpu(d, o, slot, hdr, delay);
 #endif
-    }
+}
+
+int video_rgba_size(const Output *o) {
+    return av_image_get_buffer_size(AV_PIX_FMT_RGBA, o->width, o->height, 1);
+}
+
+// The caller owns the packed RGBA destination for the lifetime of the frame.
+int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba, int64_t delay) {
     AVFrame *f = d->frame;
     if (f->hw_frames_ctx) {
         av_frame_unref(d->download);
@@ -743,12 +851,6 @@ int video_render(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
     int ret = tone_map(d, &f);
     if (ret < 0 && ret != AVERROR_FILTER_NOT_FOUND)
         return ret;
-    int size = av_image_get_buffer_size(AV_PIX_FMT_RGBA, o->width, o->height, 1);
-    if (size < 0)
-        return size;
-    av_fast_malloc(&d->buf, &d->capacity, size);
-    if (!d->buf)
-        return AVERROR(ENOMEM);
     d->sws = sws_getCachedContext(d->sws, f->width, f->height, f->format, o->width, o->height,
                                   AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->sws)
@@ -758,9 +860,9 @@ int video_render(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
     sws_setColorspaceDetails(d->sws, coeff, f->color_range == AVCOL_RANGE_JPEG, coeff, 1, 0, 65536,
                              65536);
     int stride[4] = {4 * o->width};
-    uint8_t *planes[4] = {d->buf};
+    uint8_t *planes[4] = {rgba};
     if (sws_scale(d->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, planes,
-                  stride) < 0)
+                  stride) != o->height)
         return AVERROR_EXTERNAL;
 #ifdef VIDEO_PL
     // A CPU render consumes libass's change flag too. Refresh cached masks
@@ -769,6 +871,9 @@ int video_render(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
 #endif
     int changed;
     for (ASS_Image *m = subtitles(d, o, &changed, delay); m; m = m->next) {
+        int opacity = 255 - (m->color & 255);
+        if (!opacity)
+            continue;
         for (int y = 0; y < m->h; y++) {
             int dy = y + m->dst_y;
             if ((unsigned)dy >= (unsigned)o->height)
@@ -777,8 +882,10 @@ int video_render(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
                 int dx = x + m->dst_x;
                 if ((unsigned)dx >= (unsigned)o->width)
                     continue;
-                int a = m->bitmap[y * m->stride + x] * (255 - (m->color & 255)) / 255;
-                uint8_t *dst = d->buf + dy * stride[0] + 4 * dx;
+                int a = m->bitmap[(size_t)y * m->stride + x] * opacity / 255;
+                if (!a)
+                    continue;
+                uint8_t *dst = rgba + dy * stride[0] + 4 * dx;
                 for (int c = 0; c < 3; c++)
                     dst[c] =
                         (dst[c] * (255 - a) + ((m->color >> (24 - c * 8)) & 255) * a + 127) / 255;
@@ -800,12 +907,13 @@ int video_render(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
                 if (bx >= b->w)
                     break;
                 const uint8_t *src = b->rgba + 4 * (by * b->w + bx);
-                uint8_t *dst = d->buf + y * stride[0] + 4 * x;
+                if (!src[3])
+                    continue;
+                uint8_t *dst = rgba + y * stride[0] + 4 * x;
                 for (int c = 0; c < 3; c++)
                     dst[c] = (src[c] * src[3] + dst[c] * (255 - src[3]) + 127) / 255;
             }
         }
     }
-    o->pixels = d->buf;
     return 0;
 }

@@ -33,12 +33,45 @@ static void test_overlay_recovery(void) {
     assert(overlay(&d, &o, &first, 0));
     assert(uploads == 4 && !d.overlay_dirty && d.n_overlays == 2);
     assert(overlay(&d, &o, &first, 0) && uploads == 4);
+    o.mask_bytes = 0;
+    first.dst_x = 17;
+    second.dst_y = 9;
+    assert(overlay(&d, &o, &first, 1));
+    assert(d.overlays[0].parts->dst.x0 == 17 && d.overlays[1].parts->dst.y1 == 11);
+    assert(uploads == 4 && o.mask_bytes == 0);
+    d.overlay_dirty = true; // software fallback consumed the previous change
+    assert(overlay(&d, &o, &first, 1) && uploads == 6 && o.mask_bytes == 8);
+    assert(overlay(&d, &o, &first, 2) && uploads == 8 && o.mask_bytes == 16);
     clear_overlays(&d);
     pl_gpu_dummy_destroy(&device.gpu);
 }
 
+static void test_rgba_output(void) {
+    Decoder *d = calloc(1, sizeof(*d));
+    assert(d);
+    AVFrame *f = d->frame = av_frame_alloc();
+    assert(f);
+    f->format = AV_PIX_FMT_RGBA;
+    f->width = 13;
+    f->height = 7;
+    assert(av_frame_get_buffer(f, 0) == 0);
+    for (int y = 0; y < f->height; y++)
+        memset(f->data[0] + y * f->linesize[0], y + 1, f->width * 4);
+    Output o = {.width = f->width, .height = f->height};
+    int len = video_rgba_size(&o);
+    assert(len == 13 * 7 * 4);
+    uint8_t *rgba = malloc(len + 64);
+    assert(rgba && video_render_rgba(d, &o, rgba, 0) == 0);
+    assert(!d->buf);
+    video_decoder_free(d);
+    for (int i = 0; i < len; i++)
+        assert(rgba[i] == i / (13 * 4) + 1);
+    free(rgba);
+}
+
 int main(void) {
     test_overlay_recovery();
+    test_rgba_output();
     Source source = {0};
     AVPacket *packet = NULL;
     int size, key;

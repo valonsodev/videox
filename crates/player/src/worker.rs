@@ -3,10 +3,10 @@ use wgpu_video_native::{Decoder, Packet};
 
 // A permit travels with the compressed packet and returns its budget
 // even when a seek discards an entire channel.
-#[derive(Default)]
 struct Budget {
     bytes: AtomicU64,
     micros: AtomicU64,
+    released: Sender<()>,
 }
 struct Queued {
     packet: Packet,
@@ -14,15 +14,24 @@ struct Queued {
 }
 impl Drop for Queued {
     fn drop(&mut self) {
-        self.budget
-            .bytes
-            .fetch_sub(self.packet.size as u64, Ordering::Relaxed);
-        self.budget
-            .micros
-            .fetch_sub(self.packet.duration.max(0) as u64, Ordering::Relaxed);
+        self.budget.release(self.packet.size, self.packet.duration);
     }
 }
 impl Budget {
+    fn new(released: Sender<()>) -> Self {
+        Self {
+            bytes: 0.into(),
+            micros: 0.into(),
+            released,
+        }
+    }
+    fn release(&self, size: usize, duration: i64) {
+        self.bytes.fetch_sub(size as u64, Ordering::SeqCst);
+        self.micros
+            .fetch_sub(duration.max(0) as u64, Ordering::SeqCst);
+        // One pending wake covers all releases. Never block a decoder.
+        let _ = self.released.try_send(());
+    }
     fn queue(self: &Arc<Self>, packet: Packet) -> Queued {
         self.bytes.fetch_add(packet.size as u64, Ordering::Relaxed);
         self.micros
@@ -35,14 +44,14 @@ impl Budget {
     fn full(&self, other: Option<&Budget>, live: bool) -> bool {
         // Allow limited read-ahead through runs of poorly interleaved
         // packets. The byte and channel capacity limits always apply.
-        let starved = other.is_some_and(|b| b.micros.load(Ordering::Relaxed) < 250_000);
+        let starved = other.is_some_and(|b| b.micros.load(Ordering::SeqCst) < 250_000);
         let limit = match (live, starved) {
             (true, false) => 1_500_000,
             (false, true) => 8_000_000,
             _ => 3_000_000,
         };
-        self.bytes.load(Ordering::Relaxed) >= 32 * 1024 * 1024
-            || self.micros.load(Ordering::Relaxed) >= limit
+        self.bytes.load(Ordering::SeqCst) >= 32 * 1024 * 1024
+            || self.micros.load(Ordering::SeqCst) >= limit
     }
 }
 
@@ -186,6 +195,32 @@ pub(super) enum Message {
     Variant(i32),
     End,
 }
+struct CachedVideo {
+    video: i32,
+    subtitle: i32,
+    device: Option<Arc<Device>>,
+    using_gpu: bool,
+    decoder: Decoder,
+}
+struct CachedAudio {
+    audio: i32,
+    rate: u32,
+    channels: u16,
+    decoder: Decoder,
+}
+#[derive(Default)]
+struct Decoders {
+    video: Option<CachedVideo>,
+    audio: Option<CachedAudio>,
+}
+fn same_device(a: &Option<Arc<Device>>, b: &Option<Arc<Device>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl Job {
     fn notify(&self, msg: Message) {
         // Quality suggestions can be superseded, terminal states cannot.
@@ -206,7 +241,7 @@ impl Job {
         Ok(())
     }
 
-    fn video(&self, mut decoder: Decoder, rx: Receiver<Input>) -> Result<()> {
+    fn video(&self, decoder: &mut Decoder, rx: Receiver<Input>) -> Result<()> {
         let mut errors = Recovery::default();
         loop {
             let mut packet = crossbeam_channel::select! {
@@ -273,7 +308,7 @@ impl Job {
             }
         }
     }
-    fn audio(&self, mut decoder: Decoder, rx: Receiver<Input>) -> Result<()> {
+    fn audio(&self, decoder: &mut Decoder, rx: Receiver<Input>) -> Result<()> {
         let mut errors = Recovery::default();
         let (rate, ch, tx) = self.audio.as_ref().unwrap();
         loop {
@@ -352,7 +387,12 @@ impl Job {
         let mut adaptive = Adaptive::default();
         let mut elapsed = Duration::ZERO;
         let mut bytes = 0;
-        let (video_budget, audio_budget) = (Arc::<Budget>::default(), Arc::<Budget>::default());
+        // Either queue draining can change the read-ahead limit. Buffer a
+        // wake even if a packet drops between the full check and select.
+        let (released, space) = bounded(1);
+        let video_budget = Arc::new(Budget::new(released.clone()));
+        let audio_budget = Arc::new(Budget::new(released));
+        let adaptive_enabled = self.variants.len() > 1;
         let mut sampled = false;
         let mut errors = Recovery::default();
         live.begin(self.start, self.tracks.video, self.target);
@@ -381,12 +421,15 @@ impl Job {
                 requested = desired;
                 source.enable(requested);
             }
-            let start = Instant::now();
             let replaying = live.cursor < live.history.len();
+            let start = (adaptive_enabled && !replaying).then(Instant::now);
             let mut pkt = match live.next(source) {
                 Ok(Some(p)) => p,
                 Ok(None) => break,
                 Err(e) => {
+                    if self.sound.generation.load(Ordering::Acquire) != self.generation {
+                        return Ok(());
+                    }
                     self.recover(&mut errors, "input", e)?;
                     continue;
                 }
@@ -413,21 +456,23 @@ impl Job {
             }
             // Exclude backpressure from the download estimate. Sample at
             // keyframes so fast links still produce regular observations.
-            elapsed += start.elapsed();
-            if !replaying && self.variants.len() > 1 && pkt.stream == self.tracks.video && pkt.key {
-                if sampled && bytes > 0 {
-                    adaptive.observe(bytes, elapsed);
-                    let buffered =
-                        Duration::from_micros(video_budget.micros.load(Ordering::Relaxed));
-                    if let Some(id) = adaptive.choose(&self.variants, self.tracks.video, buffered) {
-                        self.notify(Message::Variant(id));
+            if let Some(start) = start {
+                elapsed += start.elapsed();
+                if pkt.stream == self.tracks.video && pkt.key {
+                    if sampled && bytes > 0 {
+                        adaptive.observe(bytes, elapsed);
+                        let buffered =
+                            Duration::from_micros(video_budget.micros.load(Ordering::Relaxed));
+                        if let Some(id) =
+                            adaptive.choose(&self.variants, self.tracks.video, buffered)
+                        {
+                            self.notify(Message::Variant(id));
+                        }
                     }
+                    sampled = true;
+                    elapsed = Duration::ZERO;
+                    bytes = 0;
                 }
-                sampled = true;
-                elapsed = Duration::ZERO;
-                bytes = 0;
-            }
-            if !replaying {
                 bytes += pkt.size as u64;
             }
             let (tx, budget, other) = if pkt.stream == self.tracks.video
@@ -454,10 +499,9 @@ impl Job {
                 );
             }
             while budget.full(other, self.live) {
-                if self.cancel.recv_timeout(Duration::from_millis(5))
-                    != Err(crossbeam_channel::RecvTimeoutError::Timeout)
-                {
-                    return Ok(());
+                crossbeam_channel::select! {
+                    recv(self.cancel) -> _ => return Ok(()),
+                    recv(space) -> _ => (),
                 }
             }
             let packet = Input::Packet(budget.queue(pkt));
@@ -472,11 +516,12 @@ impl Job {
         }
         Ok(())
     }
-    fn run(&self, source: &mut Source, live: &mut LivePackets) -> Result<()> {
+    fn run(&self, source: &mut Source, live: &mut LivePackets, cache: &mut Decoders) -> Result<()> {
         if self.sound.generation.load(Ordering::Acquire) != self.generation {
             return Ok(());
         }
         source.interrupt().set(false);
+        source.reset_io();
         if self.sound.generation.load(Ordering::Acquire) != self.generation {
             return Ok(());
         }
@@ -485,74 +530,137 @@ impl Job {
             t.subtitle = -1
         }
         source.select(t.video, t.audio, t.subtitle);
-        let open = |device: Option<Arc<Device>>| {
-            if let Some(path) = &self.external {
-                source
-                    .with_subtitles(t.video, path, device.clone())
-                    .or_else(|e| {
-                        self.notify(Message::Warning(format!("external subtitles: {e}")));
-                        source.video(t.video, -1, device.clone())
-                    })
-            } else {
-                source.video(t.video, t.subtitle, device)
+        let (mut decoder, using_gpu) = match cache.video.take() {
+            Some(mut cached)
+                if self.external.is_none()
+                    && cached.video == t.video
+                    && cached.subtitle == t.subtitle
+                    && same_device(&cached.device, &self.device) =>
+            {
+                cached.decoder.flush(true);
+                (cached.decoder, cached.using_gpu)
             }
-        };
-        let (mut decoder, using_gpu) = match open(self.device.clone()) {
-            Ok(d) => (d, self.device.is_some()),
-            Err(e) if self.device.is_some() => {
-                let d = open(None).context("opening video decoder without GPU")?;
-                self.notify(Message::Warning(format!(
-                    "video initialization failed with GPU, using software: {e}"
-                )));
-                (d, false)
-            }
-            Err(e) => return Err(e),
-        };
-        if self.start == Start::Seek {
-            source
-                .seek_video(&mut decoder, self.target)
-                .context("seek")?;
-        }
-        let sound = if let Some((rate, ch, _)) = &self.audio
-            && t.audio >= 0
-        {
-            match source.audio(t.audio, *rate, *ch) {
-                Ok(a) => Some(a),
-                Err(e) => {
-                    self.notify(Message::Warning(e.to_string()));
-                    None
+            _ => {
+                let open = |device: Option<Arc<Device>>| {
+                    if let Some(path) = &self.external {
+                        source
+                            .with_subtitles(t.video, path, device.clone())
+                            .or_else(|e| {
+                                self.notify(Message::Warning(format!("external subtitles: {e}")));
+                                source.video(t.video, -1, device.clone())
+                            })
+                    } else {
+                        source.video(t.video, t.subtitle, device)
+                    }
+                };
+                match open(self.device.clone()) {
+                    Ok(d) => (d, self.device.is_some()),
+                    Err(e) if self.device.is_some() => {
+                        let d = open(None).context("opening video decoder without GPU")?;
+                        self.notify(Message::Warning(format!(
+                            "video initialization failed with GPU, using software: {e}"
+                        )));
+                        (d, false)
+                    }
+                    Err(e) => return Err(e),
                 }
             }
+        };
+        if self.start == Start::Seek
+            && let Err(e) = source.seek_video(&mut decoder, self.target)
+        {
+            if self.external.is_none()
+                && self.sound.generation.load(Ordering::Acquire) != self.generation
+            {
+                cache.video = Some(CachedVideo {
+                    video: t.video,
+                    subtitle: t.subtitle,
+                    device: self.device.clone(),
+                    using_gpu,
+                    decoder,
+                });
+                return Ok(());
+            }
+            return Err(e).context("seek");
+        }
+        let mut sound = if let Some((rate, ch, _)) = &self.audio
+            && t.audio >= 0
+        {
+            match cache.audio.take() {
+                Some(mut cached)
+                    if cached.audio == t.audio
+                        && cached.rate == *rate
+                        && cached.channels == *ch =>
+                {
+                    cached.decoder.flush(false);
+                    Some(cached.decoder)
+                }
+                _ => match source.audio(t.audio, *rate, *ch) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        self.notify(Message::Warning(e.to_string()));
+                        None
+                    }
+                },
+            }
         } else {
+            cache.audio = None;
             None
         };
         let (vtx, vrx) = bounded(512);
         let (atx, arx) = bounded(512);
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                if let Err(e) = self.video(decoder, vrx) {
+        let (video_ok, audio_ok) = std::thread::scope(|scope| {
+            let vh = scope.spawn(|| match self.video(&mut decoder, vrx) {
+                Ok(()) => true,
+                Err(e) => {
                     let detail = format!("video: {e:#}");
                     self.notify(if using_gpu && !e.is::<wgpu_video_native::InvalidData>() {
                         Message::RetrySoftware(detail)
                     } else {
                         Message::Error(detail)
                     });
+                    false
                 }
             });
-            if let Some(sound) = sound {
-                scope.spawn(move || {
-                    if let Err(e) = self.audio(sound, arx) {
-                        self.notify(Message::Warning(format!("audio: {e:#}")))
+            let ah = if let Some(sound) = sound.as_mut() {
+                Some(scope.spawn(|| match self.audio(sound, arx) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        self.notify(Message::Warning(format!("audio: {e:#}")));
+                        false
                     }
-                });
+                }))
             } else {
-                drop(arx)
-            }
-            if let Err(e) = self.demux(source, live, vtx, atx) {
+                drop(arx);
+                None
+            };
+            if let Err(e) = self.demux(source, live, vtx, atx)
+                && self.sound.generation.load(Ordering::Acquire) == self.generation
+            {
                 self.notify(Message::Error(format!("input: {e:#}")));
             }
-            Ok(())
-        })
+            let v_ok = vh.join().unwrap_or(false);
+            let a_ok = ah.is_some_and(|h| h.join().unwrap_or(false));
+            (v_ok, a_ok)
+        });
+        if video_ok && self.external.is_none() {
+            cache.video = Some(CachedVideo {
+                video: t.video,
+                subtitle: t.subtitle,
+                device: self.device.clone(),
+                using_gpu,
+                decoder,
+            });
+        }
+        if audio_ok && let (Some((rate, ch, _)), Some(decoder)) = (&self.audio, sound) {
+            cache.audio = Some(CachedAudio {
+                audio: t.audio,
+                rate: *rate,
+                channels: *ch,
+                decoder,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -562,11 +670,14 @@ pub(super) fn start(mut source: Source) -> (Sender<Job>, std::thread::JoinHandle
     let (tx, rx) = crossbeam_channel::unbounded::<Job>();
     let thread = std::thread::spawn(move || {
         let mut live = LivePackets::default();
+        let mut cache = Decoders::default();
         while let Ok(mut job) = rx.recv() {
             if let Some(newest) = rx.try_iter().last() {
                 job = newest
             }
-            if let Err(e) = job.run(&mut source, &mut live) {
+            if let Err(e) = job.run(&mut source, &mut live, &mut cache)
+                && job.sound.generation.load(Ordering::Acquire) == job.generation
+            {
                 job.notify(Message::Error(format!("{e:#}")))
             }
         }
@@ -579,19 +690,27 @@ mod tests {
     use super::*;
     #[test]
     fn read_ahead_is_bounded_when_one_track_is_starved() {
-        let a = Budget::default();
-        let v = Budget::default();
+        let (released, space) = bounded(1);
+        let a = Budget::new(released.clone());
+        let v = Budget::new(released);
         a.micros.store(3_000_000, Ordering::Relaxed);
         assert!(a.full(None, false));
         assert!(!a.full(Some(&v), false));
         v.micros.store(300_000, Ordering::Relaxed);
         assert!(a.full(Some(&v), false));
-        v.micros.store(0, Ordering::Relaxed);
+        v.release(0, 100_000);
+        v.release(0, 200_000);
+        assert_eq!(space.try_recv(), Ok(()));
+        assert!(space.is_empty());
+        assert!(!a.full(Some(&v), false));
         a.micros.store(8_000_000, Ordering::Relaxed);
         assert!(a.full(Some(&v), false));
         a.micros.store(0, Ordering::Relaxed);
         a.bytes.store(32 * 1024 * 1024, Ordering::Relaxed);
         assert!(a.full(Some(&v), false));
+        a.release(1, 0);
+        assert_eq!(space.try_recv(), Ok(()));
+        assert!(!a.full(Some(&v), false));
     }
     #[test]
     fn corrupt_data_recovery_is_bounded() {

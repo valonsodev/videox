@@ -76,6 +76,8 @@ fn hls() {
     .unwrap();
     let variants = p.variants();
     assert_eq!(variants.len(), 2, "{:?}", p.info());
+    assert!(p.set_quality(Quality::Track(-1)).is_err());
+    assert_eq!(p.quality(), Quality::Auto);
     let first = frame(&mut p);
     assert_eq!(first.width, 320);
     p.seek(Duration::from_secs(3)).unwrap();
@@ -217,6 +219,20 @@ fn live_window() {
 
 #[test]
 #[ignore = "run scripts/fixture.sh first"]
+fn decoder_rejects_invalid_stream_ids() {
+    let source = Source::open("../../fixtures/main10.mkv").unwrap();
+    let info = source.info();
+    let video = info.first(Kind::Video).unwrap();
+    let audio = info.first(Kind::Audio).unwrap();
+    for id in [-1, audio, info.tracks.len() as i32, i32::MAX] {
+        assert!(source.video(id, -1, None).is_err());
+    }
+    assert!(source.video(video, audio, None).is_err());
+    assert!(source.audio(video, 48000, 2).is_err());
+}
+
+#[test]
+#[ignore = "run scripts/fixture.sh first"]
 fn resampled_audio() {
     let mut source = Source::open("../../fixtures/main10.mkv").unwrap();
     let audio = source.info().first(Kind::Audio).unwrap();
@@ -353,6 +369,7 @@ fn host_output_size_and_delay() {
         panic!()
     };
     assert_eq!(styled.len(), 480 * 270 * 4);
+    assert_eq!(f.upload_bytes, styled.len() as u64);
     p.set_subtitle_delay(5_000_000);
     assert!(p.prepare_frame(Default::default()).is_none());
     p.seek(Duration::from_secs(1)).unwrap();
@@ -464,4 +481,442 @@ fn damaged_packet_does_not_end_playback() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(warned && last >= 1_800_000, "warning={warned}, last={last}");
+}
+
+#[test]
+#[ignore = "run scripts/fixture.sh first"]
+fn rapid_seeks_still_play_to_eof() {
+    let mut p = Player::with_options(
+        "../../fixtures/main10.mkv",
+        Options {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    p.play();
+    frame(&mut p);
+    // Interrupt active demux reads repeatedly, then play all the way to EOF.
+    for i in 0..24 {
+        let target_ms = ((i * 230) % 4500) as u64;
+        p.seek(Duration::from_millis(target_ms)).unwrap();
+        std::thread::sleep(Duration::from_millis(4));
+        p.prepare_frame(Default::default());
+        while let Some(e) = p.event() {
+            if let Event::Error(msg) = e {
+                panic!("unexpected error during rapid seeks: {msg}");
+            }
+        }
+    }
+    p.seek(Duration::from_secs(4)).unwrap();
+    let mut last_pts = 0;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !p.ended() {
+        if let Some((_, f)) = p.prepare_frame(Default::default()) {
+            last_pts = f.pts;
+        }
+        while let Some(e) = p.event() {
+            if let Event::Error(msg) = e {
+                panic!("playback failed after seek: {msg}");
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not reach EOF, last_pts={last_pts}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(last_pts >= 5_800_000, "stopped early at {last_pts} us");
+}
+
+#[test]
+#[ignore = "generate fixtures/formats first"]
+fn format_matrix() {
+    let dir = std::path::Path::new("../../fixtures/formats");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("mp4" | "mkv" | "webm" | "ts" | "mov")
+            )
+        })
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for path in files {
+        let label = path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut p = Player::with_options(
+            path.to_str().unwrap(),
+            Options {
+                audio: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: open failed: {e:#}"));
+        p.set_volume(0.0);
+        let first = frame(&mut p);
+        assert!(first.width > 0 && first.height > 0, "{label}: zero size");
+        // Seek to ~40% of duration (or 1.5s) and verify a frame arrives near target.
+        let dur_us = p.info().duration.unwrap_or(3_000_000);
+        let target_us = (dur_us * 2 / 5)
+            .max(500_000)
+            .min(dur_us.saturating_sub(500_000));
+        if p.info().seekable {
+            p.seek(Duration::from_micros(target_us as u64))
+                .unwrap_or_else(|e| panic!("{label}: seek failed: {e:#}"));
+            let s = frame(&mut p);
+            assert!(
+                (s.pts - target_us).abs() < 350_000,
+                "{label}: seek target={target_us}, got={}",
+                s.pts
+            );
+        }
+        // Seek near end and play cleanly to EOF with zero errors.
+        if p.info().seekable && dur_us > 1_000_000 {
+            let near_end = dur_us - 600_000;
+            p.seek(Duration::from_micros(near_end as u64)).unwrap();
+        }
+        p.play();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut played = 0u32;
+        while !p.ended() {
+            if p.prepare_frame(Default::default()).is_some() {
+                played += 1;
+            }
+            while let Some(e) = p.event() {
+                if let Event::Error(msg) = e {
+                    panic!("{label}: playback error: {msg}");
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label}: did not reach EOF (pos={:?}, dur={:?}, played={played})",
+                p.position(),
+                p.info().duration
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!(
+            "OK {label}: format={} tracks={} chapters={} dur={:?} frames_tail={played}",
+            p.info().format,
+            p.info().tracks.len(),
+            p.info().chapters.len(),
+            p.info().duration
+        );
+    }
+}
+
+#[test]
+#[ignore = "generate fixtures/formats first"]
+fn controls_and_metadata() {
+    // 1. Anamorphic SAR and rotation metadata display_aspect.
+    let anamorphic = Source::open("../../fixtures/formats/anamorphic-16x9.mp4").unwrap();
+    let vt = anamorphic
+        .info()
+        .tracks
+        .iter()
+        .find(|t| t.kind == Kind::Video)
+        .unwrap()
+        .clone();
+    assert_eq!((vt.sar_num, vt.sar_den), (32, 27));
+    assert!((vt.display_aspect().unwrap() - (16.0 / 9.0)).abs() < 0.01);
+
+    let rotated = Source::open("../../fixtures/formats/rotated90.mp4").unwrap();
+    let rt = rotated
+        .info()
+        .tracks
+        .iter()
+        .find(|t| t.kind == Kind::Video)
+        .unwrap()
+        .clone();
+    assert_ne!(rt.rotation % 180, 0, "expected 90/270 rotation: {rt:?}");
+    assert!((rt.display_aspect().unwrap() - (9.0 / 16.0)).abs() < 0.01);
+
+    // 2. Multi-track audio + subtitle switching, chapters, frame stepping, and 2x speed.
+    let mut p = Player::with_options(
+        "../../fixtures/formats/multitrack.mkv",
+        Options {
+            audio: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    p.set_volume(0.0);
+    assert_eq!(p.info().chapters.len(), 3);
+    let audios: Vec<_> = p
+        .info()
+        .tracks
+        .iter()
+        .filter(|t| t.kind == Kind::Audio)
+        .map(|t| t.id)
+        .collect();
+    let subs: Vec<_> = p
+        .info()
+        .tracks
+        .iter()
+        .filter(|t| t.kind == Kind::Subtitle)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(audios.len(), 2);
+    assert_eq!(subs.len(), 2);
+
+    let f0 = frame(&mut p);
+    // Frame step forward twice while paused.
+    p.step_forward();
+    let f1 = frame(&mut p);
+    assert!(f1.pts > f0.pts, "step_forward: {} <= {}", f1.pts, f0.pts);
+    p.step_forward();
+    let f2 = frame(&mut p);
+    assert!(f2.pts > f1.pts, "step_forward 2: {} <= {}", f2.pts, f1.pts);
+    // Frame step backward.
+    p.step_backward().unwrap();
+    let fb = frame(&mut p);
+    assert!(fb.pts < f2.pts, "step_backward: {} >= {}", fb.pts, f2.pts);
+
+    // Switch audio track (5.1 AC3 -> stereo Opus) and subtitle track (ASS -> SRT -> Off).
+    p.select(Selection {
+        audio: audios[1],
+        subtitle: subs[1],
+        ..p.selection()
+    })
+    .unwrap();
+    let _ = frame(&mut p);
+    p.set_subtitle_delay(200_000);
+    // Jump to chapter 2 ("Finale", 4.0s) and play to EOF at 2.0x speed.
+    p.chapter(2).unwrap();
+    let chap_frame = frame(&mut p);
+    assert!(
+        chap_frame.pts >= 3_900_000,
+        "chapter 2 pts={}",
+        chap_frame.pts
+    );
+    p.set_speed(2.0);
+    assert!((p.speed() - 2.0).abs() < 1e-4);
+    let started = Instant::now();
+    p.play();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !p.ended() {
+        p.prepare_frame(Default::default());
+        while let Some(e) = p.event() {
+            if let Event::Error(msg) = e {
+                panic!("2x playback error: {msg}");
+            }
+        }
+        assert!(Instant::now() < deadline, "2x playback timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let elapsed = started.elapsed();
+    // Remaining ~2s of media at 2x speed should finish in ~1.0s (well under 1.7s).
+    assert!(
+        elapsed < Duration::from_millis(1700),
+        "2x speed took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+#[ignore = "generate fixtures/formats first"]
+fn speed_changes_drop_no_frames() {
+    for (label, refresh_us, interval_ms, speeds) in [
+        (
+            "144hz-350ms",
+            6944u64,
+            350u64,
+            &[1.25, 1.5, 2.0, 0.25, 0.5, 0.75, 1.0, 2.0, 0.25, 1.0][..],
+        ),
+        (
+            "144hz-fast-clicks",
+            6944u64,
+            65u64,
+            &[
+                1.25, 1.5, 2.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 0.25, 2.0, 0.5, 1.0,
+            ][..],
+        ),
+        (
+            "60hz-250ms",
+            16699u64,
+            250u64,
+            &[1.25, 1.5, 2.0, 0.25, 0.5, 0.75, 1.0, 2.0, 0.25, 1.0][..],
+        ),
+        (
+            "60hz-fast-clicks",
+            16699u64,
+            80u64,
+            &[2.0, 0.25, 2.0, 0.5, 1.5, 0.25, 2.0, 1.0, 2.0, 0.25][..],
+        ),
+    ] {
+        let mut p = Player::with_options(
+            "../../fixtures/formats/multitrack.mkv",
+            Options {
+                audio: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        p.set_volume(0.0);
+        p.play();
+        let _ = frame(&mut p);
+
+        let mut idx = 0usize;
+        let mut next_change = Instant::now() + Duration::from_millis(interval_ms);
+        let refresh = Duration::from_micros(refresh_us);
+        let start_t = Instant::now();
+        let mut prev_dropped = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !p.ended() && idx < speeds.len() {
+            let now = Instant::now();
+            if now >= next_change {
+                eprintln!(
+                    "[{label}] t={:.0}ms set_speed {} -> {} (pos={:.3}s dropped={})",
+                    now.duration_since(start_t).as_secs_f64() * 1000.0,
+                    p.speed(),
+                    speeds[idx],
+                    p.position().as_secs_f64(),
+                    p.stats().dropped
+                );
+                p.set_speed(speeds[idx]);
+                idx += 1;
+                next_change = now + Duration::from_millis(interval_ms);
+            }
+            // Simulate Wayland refresh_after(now) phase
+            let elapsed_us = now.duration_since(start_t).as_micros() as u64;
+            let next_vsync_us = ((elapsed_us / refresh_us) + 1) * refresh_us;
+            let timing = PresentationTiming {
+                predicted: Some(start_t + Duration::from_micros(next_vsync_us)),
+                refresh,
+            };
+            if let Some((id, f)) = p.prepare_frame(timing) {
+                p.report_presented(Feedback {
+                    id,
+                    presented: start_t + Duration::from_micros(next_vsync_us),
+                });
+                if p.stats().dropped > prev_dropped {
+                    eprintln!(
+                        "[{label}] DROP at t={:.0}ms: dropped={} skipped={} pts={:.3}s pos={:.3}s speed={} audio_clk={}",
+                        now.duration_since(start_t).as_secs_f64() * 1000.0,
+                        p.stats().dropped,
+                        p.stats().skipped_before_render,
+                        f.pts as f64 / 1e6,
+                        p.position().as_secs_f64(),
+                        p.speed(),
+                        p.stats().audio_clock
+                    );
+                    prev_dropped = p.stats().dropped;
+                }
+            }
+            while let Some(e) = p.event() {
+                if let Event::Error(msg) = e {
+                    panic!("[{label}] playback error during speed changes: {msg}");
+                }
+            }
+            assert!(Instant::now() < deadline, "[{label}] timed out");
+            let sleep_until = p
+                .next_deadline(timing)
+                .map(|d| d.min(next_change))
+                .unwrap_or(next_change);
+            let wait = sleep_until.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
+        let stats = p.stats();
+        eprintln!("[{label}] final stats: {stats:?}");
+        assert_eq!(
+            stats.dropped, 0,
+            "[{label}] dropped {} frames (skipped_before_render={})",
+            stats.dropped, stats.skipped_before_render
+        );
+    }
+
+    // Simulate Wayland 60Hz Pacer::press() compose-ahead: clicks arrive mid-refresh
+    // while a previous commit already occupies `next_vsync`, so the held frame targets
+    // `next_vsync + refresh`. Also play through EOF and replay at 2x speed.
+    {
+        let mut p = Player::with_options(
+            "../../fixtures/formats/multitrack.mkv",
+            Options {
+                audio: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        p.set_volume(0.0);
+        p.play();
+        let _ = frame(&mut p);
+
+        let refresh_us = 16_699u64;
+        let refresh = Duration::from_micros(refresh_us);
+        let start_t = Instant::now();
+        let speeds = [1.25, 1.5, 2.0, 0.25, 0.5, 1.5, 2.0, 1.0, 2.0];
+        let mut idx = 0usize;
+        let mut committed_refresh = Some(start_t + refresh);
+        let mut next_click = start_t + Duration::from_millis(140);
+        let mut replayed = false;
+        let deadline = Instant::now() + Duration::from_secs(14);
+        while !p.ended() || !replayed {
+            if p.ended() {
+                replayed = true;
+                p.set_speed(2.0);
+                p.play();
+                let _ = frame(&mut p);
+                committed_refresh = Some(Instant::now() + refresh);
+                continue;
+            }
+            let now = Instant::now();
+            let elapsed_us = now.duration_since(start_t).as_micros() as u64;
+            let mut next_vsync =
+                start_t + Duration::from_micros(((elapsed_us / refresh_us) + 1) * refresh_us);
+            let clicked = now >= next_click && idx < speeds.len();
+            if clicked {
+                p.set_speed(speeds[idx]);
+                idx += 1;
+                next_click = now + Duration::from_millis(140);
+            }
+            if let Some(committed) = committed_refresh
+                && next_vsync <= committed + refresh / 2
+            {
+                next_vsync += refresh;
+            }
+            let timing = PresentationTiming {
+                predicted: Some(next_vsync),
+                refresh,
+            };
+            if let Some((id, _)) = p.prepare_frame(timing) {
+                committed_refresh = Some(next_vsync);
+                p.report_presented(Feedback {
+                    id,
+                    presented: next_vsync,
+                });
+            } else if clicked {
+                // Click still commits a UI frame for `next_vsync`.
+                committed_refresh = Some(next_vsync);
+            }
+            while let Some(e) = p.event() {
+                if let Event::Error(msg) = e {
+                    panic!("[60hz-compose-ahead] playback error: {msg}");
+                }
+            }
+            assert!(Instant::now() < deadline, "[60hz-compose-ahead] timed out");
+            // Wake either on the next refresh or mid-refresh for the simulated click.
+            let next_refresh =
+                start_t + Duration::from_micros(((elapsed_us / refresh_us) + 1) * refresh_us);
+            let sleep_until = if idx < speeds.len() {
+                next_refresh.min(next_click)
+            } else {
+                next_refresh
+            };
+            let wait = sleep_until.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
+        let stats = p.stats();
+        eprintln!("[60hz-compose-ahead+replay] final stats: {stats:?}");
+        assert_eq!(
+            stats.dropped, 0,
+            "[60hz-compose-ahead+replay] dropped {} frames (skipped_before_render={})",
+            stats.dropped, stats.skipped_before_render
+        );
+    }
 }

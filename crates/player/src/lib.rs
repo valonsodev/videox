@@ -99,6 +99,9 @@ pub struct Player {
     messages: Receiver<Message>,
     events: VecDeque<Event>,
     anchor: (Instant, i64),
+    speed: f64,
+    step_once: bool,
+    stepped: bool,
     running: bool,
     ready: bool,
     eof: bool,
@@ -120,9 +123,18 @@ impl Player {
         let source = Source::open(url)?;
         let interrupt = source.interrupt();
         let info = source.info();
+        let selection = Selection {
+            video: info.first(Kind::Video).context("no video stream")?,
+            audio: if options.audio {
+                info.first(Kind::Audio).unwrap_or(-1)
+            } else {
+                -1
+            },
+            subtitle: info.first(Kind::Subtitle).unwrap_or(-1),
+        };
         let sound = Arc::<audio::Sound>::default();
         let mut events = VecDeque::new();
-        let sink = if options.audio && info.first(Kind::Audio).is_some() {
+        let sink = if selection.audio >= 0 {
             match audio::Sink::open(sound.clone()) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -132,15 +144,6 @@ impl Player {
             }
         } else {
             None
-        };
-        let selection = Selection {
-            video: info.first(Kind::Video).context("no video stream")?,
-            audio: if options.audio {
-                info.first(Kind::Audio).unwrap_or(-1)
-            } else {
-                -1
-            },
-            subtitle: info.first(Kind::Subtitle).unwrap_or(-1),
         };
         let (jobs, worker) = worker::start(source);
         let mut p = Self {
@@ -161,6 +164,9 @@ impl Player {
             messages: bounded(1).1,
             events,
             anchor: (Instant::now(), 0),
+            speed: 1.0,
+            step_once: false,
+            stepped: false,
             running: false,
             ready: false,
             eof: false,
@@ -187,8 +193,10 @@ impl Player {
             self.interrupt.set(true);
         }
         self.cancel.take();
-        self.sound.offset.store(i64::MIN, Ordering::SeqCst);
+        self.sound.invalidate_clock();
         self.next = None;
+        self.step_once = false;
+        self.stepped = false;
         self.ready = false;
         self.eof = false;
         self.ended = false;
@@ -249,6 +257,8 @@ impl Player {
     pub fn play(&mut self) {
         if self.ended && self.info.seekable {
             self.restart(0, Start::Seek)
+        } else if self.stepped && self.info.seekable {
+            self.restart(self.anchor.1.max(0), Start::Seek)
         }
         if !self.running {
             self.anchor.0 = Instant::now();
@@ -260,8 +270,49 @@ impl Player {
         let now = Instant::now();
         self.anchor = (now, self.time(now));
         self.running = false;
+        self.step_once = false;
         self.sound.playing.store(false, Ordering::SeqCst);
-        self.sound.offset.store(i64::MIN, Ordering::SeqCst);
+        self.sound.invalidate_clock();
+    }
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+    pub fn set_speed(&mut self, speed: f64) {
+        if !speed.is_finite() {
+            return;
+        }
+        let speed = speed.clamp(0.25, 4.0);
+        if (self.speed - speed).abs() < 1e-4 {
+            return;
+        }
+        let now = Instant::now();
+        self.anchor = (now, self.time(now));
+        self.speed = speed;
+        self.sound
+            .speed
+            .store((speed as f32).to_bits(), Ordering::Release);
+    }
+    /// Pause if playing and advance by one decoded video frame.
+    pub fn step_forward(&mut self) {
+        if self.ended {
+            return;
+        }
+        if self.running {
+            self.pause();
+        }
+        self.step_once = true;
+    }
+    /// Pause if playing and step back by one video frame duration.
+    pub fn step_backward(&mut self) -> Result<()> {
+        ensure!(self.info.seekable, "input is not seekable");
+        if self.running {
+            self.pause();
+        }
+        let now_pts = self.anchor.1.max(0);
+        let frame_us = (self.last_end - now_pts).clamp(16_000, 100_000);
+        let target = now_pts.saturating_sub(frame_us + 2_000);
+        self.restart(target, Start::Seek);
+        Ok(())
     }
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.sound.volume.load(Ordering::Relaxed))
@@ -391,24 +442,20 @@ impl Player {
     }
     pub fn set_quality(&mut self, q: Quality) -> Result<()> {
         if let Quality::Track(video) = q {
-            ensure!(
-                self.variants().iter().any(|v| v.0 == video),
-                "unknown variant"
-            );
             self.switch(video)?;
         }
         self.quality = q;
         Ok(())
     }
     fn switch(&mut self, video: i32) -> Result<()> {
+        let rate = self
+            .info
+            .tracks
+            .iter()
+            .find(|t| t.id == video && t.kind == Kind::Video && t.bitrate > 0)
+            .context("unknown variant")?
+            .bitrate;
         if video != self.selection.video {
-            let rate = self
-                .info
-                .tracks
-                .iter()
-                .find(|t| t.id == video)
-                .context("unknown variant")?
-                .bitrate;
             let mut s = self.selection;
             s.video = video;
             if s.audio >= 0
@@ -425,14 +472,16 @@ impl Player {
         }
         Ok(())
     }
+    fn monotonic_time(&self, t: Instant) -> i64 {
+        (self.anchor.1 + (delta(t, self.anchor.0) as f64 * self.speed).round() as i64).max(0)
+    }
     fn time(&self, t: Instant) -> i64 {
         if !self.running || !self.ready {
             return self.anchor.1;
         }
         self.sound
             .time(t)
-            .unwrap_or_else(|| self.anchor.1 + delta(t, self.anchor.0))
-            .max(0)
+            .map_or_else(|| self.monotonic_time(t), |pts| pts.max(0))
     }
     pub fn position(&self) -> Duration {
         Duration::from_micros(self.time(Instant::now()).max(0) as u64)
@@ -445,7 +494,7 @@ impl Player {
         }
         if self.sink.is_some() && self.sound.failed.load(Ordering::Acquire) {
             self.sink.take();
-            self.sound.offset.store(i64::MIN, Ordering::Release);
+            self.sound.invalidate_clock();
             self.events.push_back(Event::Warning(
                 "audio output lost, retrying default device".into(),
             ));
@@ -522,39 +571,55 @@ impl Player {
             self.anchor = (now, first.pts.max(0));
             self.sound.playing.store(self.running, Ordering::Release);
         }
-        let audio = self.sound.time(now);
+        let audio = self.sound.clock(now);
         self.stats.audio_clock = audio.is_some();
         if self.running
-            && let Some(audio) = audio
+            && let Some((audio_pts, _)) = audio
         {
-            self.anchor = (now, audio)
+            self.anchor = (now, audio_pts)
         }
         let predicted = self.predictor.predict(now, timing);
-        let target = self.time(predicted);
+        let (target, active_speed) = if !self.running || !self.ready {
+            (self.anchor.1, self.speed)
+        } else if let Some((pts, sp)) = self.sound.clock(predicted) {
+            (pts.max(0), sp)
+        } else {
+            (self.monotonic_time(predicted), self.speed)
+        };
         if self.ready && self.running {
-            self.control
-                .playhead
-                .store(self.time(now), Ordering::Release);
+            let playhead = audio.map_or_else(|| self.monotonic_time(now), |(pts, _)| pts.max(0));
+            self.control.playhead.store(playhead, Ordering::Release);
         }
         let mut due = None;
-        while self.next.as_ref().is_some_and(|f| {
-            if starting || !self.running {
-                return due.is_none() && f.pts <= target;
-            }
-            wgpu_video_core::frame_due(f.pts, target, f.duration, timing.refresh, due.is_some())
-        }) {
-            if due.is_some() {
-                self.stats.dropped += 1
-            }
-            due = self.next.take();
+        let step_once = self.step_once && !self.running && !starting;
+        if step_once && let Some(next) = self.next.take() {
+            self.step_once = false;
+            self.stepped = true;
+            self.anchor = (now, next.pts.max(0));
+            due = Some(next);
             self.next = self.rx.try_recv().ok();
+        } else {
+            let scaled_refresh =
+                Duration::from_secs_f64(timing.refresh.as_secs_f64() * active_speed);
+            while self.next.as_ref().is_some_and(|f| {
+                if starting || !self.running {
+                    return due.is_none() && f.pts <= target;
+                }
+                wgpu_video_core::frame_due(f.pts, target, f.duration, scaled_refresh, due.is_some())
+            }) {
+                if due.is_some() {
+                    self.stats.dropped += 1
+                }
+                due = self.next.take();
+                self.next = self.rx.try_recv().ok();
+            }
         }
         self.stats.queued = self.rx.len() + usize::from(self.next.is_some());
         if self.eof
             && self.stats.queued == 0
             && due.is_none()
             && !self.ended
-            && self.time(now) >= self.last_end
+            && (self.time(now) >= self.last_end || self.step_once)
         {
             if self.drain.load(Ordering::Acquire) >= 0 {
                 self.restart(self.last_end, Start::Drain);
@@ -601,11 +666,17 @@ impl Player {
         }
         let now = Instant::now();
         let pts = self.next.as_ref().map(|f| f.pts).unwrap_or(self.last_end);
-        Some(
-            now + Duration::from_micros(
-                (pts - self.time(self.predictor.predict(now, timing))).clamp(1000, 100000) as u64,
-            ),
-        )
+        let predicted = self.predictor.predict(now, timing);
+        let (media, active_speed) = self
+            .sound
+            .clock(predicted)
+            .unwrap_or_else(|| (self.monotonic_time(predicted), self.speed));
+        let remaining = (pts - media).max(0) as f64;
+        // Use the faster of current speaker speed and newly requested speed so
+        // we never oversleep across a pending speed transition.
+        let rate = active_speed.max(self.speed);
+        let wait_us = (remaining / rate).clamp(1000.0, 100_000.0) as u64;
+        Some(now + Duration::from_micros(wait_us))
     }
 }
 impl Drop for Player {
