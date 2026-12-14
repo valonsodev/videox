@@ -46,4 +46,6 @@ Compressed queues use byte, duration and packet limits. The demuxer can read far
 
 ## Diagnostics
 
+Drain `player.event()` after each `prepare_frame` call. A warning can accompany a successful fallback. `Event::Error` pauses playback and carries a `PlaybackError`. Match `Setup`, `Input`, `Video` or `WorkerStopped` to decide whether to retry. The first three variants keep the underlying `MediaError`.
+
 `stats()` reports the decoder, path, clock, frame drops, transfers and timing. `skipped_before_render` counts late frames skipped before color conversion and composition and is included in `dropped`. The workers skip isolated FFmpeg invalid-data errors and escalate after 16 consecutive failures. Hardware decode can still require a download on an incompatible device. Software decoding can feed either the GPU renderer or the RGBA path. Missing codecs, corrupt inputs and failed network reads can still report errors.

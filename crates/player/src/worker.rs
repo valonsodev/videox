@@ -190,7 +190,7 @@ pub(super) struct Job {
 
 pub(super) enum Message {
     Warning(String),
-    Error(String),
+    Error(PlaybackError),
     RetrySoftware(String),
     Variant(i32),
     End,
@@ -611,11 +611,10 @@ impl Job {
             let vh = scope.spawn(|| match self.video(&mut decoder, vrx) {
                 Ok(()) => true,
                 Err(e) => {
-                    let detail = format!("video: {e:#}");
                     self.notify(if using_gpu && !e.is::<wgpu_video_native::InvalidData>() {
-                        Message::RetrySoftware(detail)
+                        Message::RetrySoftware(format!("video: {e:#}"))
                     } else {
-                        Message::Error(detail)
+                        Message::Error(PlaybackError::Video(MediaError(e)))
                     });
                     false
                 }
@@ -635,7 +634,7 @@ impl Job {
             if let Err(e) = self.demux(source, live, vtx, atx)
                 && self.sound.generation.load(Ordering::Acquire) == self.generation
             {
-                self.notify(Message::Error(format!("input: {e:#}")));
+                self.notify(Message::Error(PlaybackError::Input(MediaError(e))));
             }
             let v_ok = vh.join().unwrap_or(false);
             let a_ok = ah.is_some_and(|h| h.join().unwrap_or(false));
@@ -676,7 +675,7 @@ pub(super) fn start(mut source: Source) -> (Sender<Job>, std::thread::JoinHandle
             if let Err(e) = job.run(&mut source, &mut live, &mut cache)
                 && job.sound.generation.load(Ordering::Acquire) == job.generation
             {
-                job.notify(Message::Error(format!("{e:#}")))
+                job.notify(Message::Error(PlaybackError::Setup(MediaError(e))))
             }
         }
     });

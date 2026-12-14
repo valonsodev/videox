@@ -129,3 +129,39 @@ impl std::error::Error for MediaError {
         self.0.source()
     }
 }
+
+/// A fatal failure reported by [`Event::Error`](crate::Event::Error).
+///
+/// The media error keeps the original cause, including FFmpeg invalid-data errors.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PlaybackError {
+    /// The worker could not configure or restart playback.
+    #[error("starting playback: {0:#}")]
+    Setup(#[source] MediaError),
+    /// The demuxer failed while reading the source.
+    #[error("input: {0:#}")]
+    Input(#[source] MediaError),
+    /// Video decoding or rendering failed after any available fallback.
+    #[error("video: {0:#}")]
+    Video(#[source] MediaError),
+    /// The demux worker exited before accepting a command.
+    #[error("demux worker stopped")]
+    WorkerStopped,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_error_preserves_context_and_cause() {
+        let cause = anyhow::Error::new(wgpu_video_native::InvalidData).context("frame 7");
+        let failure = PlaybackError::Video(MediaError(cause));
+        assert_eq!(failure.to_string(), "video: frame 7: invalid media data");
+        let PlaybackError::Video(error) = failure else {
+            unreachable!()
+        };
+        assert!(error.is_invalid_data());
+    }
+}

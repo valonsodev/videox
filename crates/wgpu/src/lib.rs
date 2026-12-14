@@ -3,7 +3,8 @@
 //! Enable the feature matching your application's `wgpu` major version
 //! (`wgpu30` or `wgpu31`) and import from the corresponding module:
 //!
-//! ```ignore
+//! ```
+//! # #[cfg(feature = "wgpu31")]
 //! use wgpu_video_wgpu::wgpu31::{Blitter, Output, wgpu};
 //! ```
 //!

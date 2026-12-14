@@ -73,7 +73,7 @@ pub mod thumbnail;
 mod time;
 mod track;
 mod worker;
-pub use error::{Error, MediaError};
+pub use error::{Error, MediaError, PlaybackError};
 pub use location::{Headers, Location};
 pub use time::{SubtitleDelay, Timestamp};
 pub use track::{AudioTrackId, MediaInfoExt, Selection, SubtitleTrackId, TrackId, VideoTrackId};
@@ -140,13 +140,13 @@ pub enum DecodePath {
 }
 
 /// Asynchronous notifications. Drain with [`Player::event`] after each poll.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
     /// A recoverable problem, such as a skipped corrupt packet.
     Warning(String),
     /// Playback stopped and paused because of a fatal failure.
-    Error(String),
+    Error(PlaybackError),
     /// The last frame was presented.
     Ended,
     /// The decode path changed.
@@ -429,8 +429,9 @@ impl Player {
             live: !self.info.seekable,
         };
         if self.jobs.as_ref().unwrap().send(job).is_err() {
+            self.pause();
             self.events
-                .push_back(Event::Error("demux worker stopped".into()));
+                .push_back(Event::Error(PlaybackError::WorkerStopped));
         }
     }
     /// The location this player was opened from.
