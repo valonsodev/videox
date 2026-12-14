@@ -10,6 +10,7 @@ git_release_enable = false
 
 [[package]]
 name = "wgpu-video"
+git_tag_name = "v{{ version }}"
 version_group = "wgpu-video"
 changelog_update = true
 changelog_path = "CHANGELOG.md"
