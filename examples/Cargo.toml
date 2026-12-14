@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["common", "egui-player", "hdr-player", "zgui-player"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+videox = { path = "../crates/player" }
+videox-wgpu = { path = "../crates/wgpu", features = ["wgpu30"] }
+videox-examples = { path = "common" }
+anyhow = "1"
+pollster = "0.4"
+winit = "0.30"
+
+[profile.dev]
+debug = 0

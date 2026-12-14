@@ -1,0 +1,13 @@
+[package]
+name = "hdr-player"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pollster.workspace = true
+videox-wgpu.workspace = true
+videox.workspace = true
+videox-examples.workspace = true
+winit.workspace = true

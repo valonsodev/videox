@@ -1,0 +1,20 @@
+[package]
+name = "zgui-player"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pollster.workspace = true
+videox-wgpu.workspace = true
+videox.workspace = true
+videox-examples.workspace = true
+zgui = { git = "https://github.com/zortax/zgui" }
+zgui-render-wgpu = { git = "https://github.com/zortax/zgui" }
+zgui-platform = { git = "https://github.com/zortax/zgui" }
+zgui-render-vector-vello = { git = "https://github.com/zortax/zgui" }
+
+[dev-dependencies]
+wgpu = { version = "30", default-features = false, features = ["noop"] }
+zgui-view = { git = "https://github.com/zortax/zgui", features = ["stub-backend"] }

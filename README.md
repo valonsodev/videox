@@ -4,7 +4,7 @@ Play video inside a Rust application that owns its window and render loop. On re
 
 The player uses FFmpeg for demuxing and decoding, CPAL for audio output, and `libass` for styled subtitles. It handles local files, HTTP streams, and HLS. A separate [thumbnail decoder](docs/thumbnails.md) generates seek-bar previews without moving the playhead.
 
-This library is experimental. Linux, Windows (MSYS2 UCRT64), and macOS builds, unit tests, and example compilation pass CI, and GPU playback has been verified on Linux with NVIDIA hardware. See [platform support](#platform-support-and-testing-status) for details.
+This library is experimental. Linux, Windows (MSYS2 UCRT64), and macOS builds, unit tests, and library example compilation pass CI, and GPU playback has been verified on Linux with NVIDIA hardware. See [platform support](#platform-support-and-testing-status) for details.
 
 ## Add it to your app
 
@@ -31,6 +31,14 @@ This snippet starts playback with software RGBA output and default audio. Call `
 
 Opening a source blocks while FFmpeg probes it, so move that call to a loader thread for network streams. To import GPU textures, [set up the device and wake callback](docs/integration.md) before starting playback. Upgrading from earlier versions is covered in the [migration guide](docs/migration.md).
 
+## Desktop players
+
+The [examples workspace](examples/README.md) includes an [egui player](examples/egui-player/src/main.rs), a [zgui player with seek previews](examples/zgui-player/src/main.rs), and an [HDR player](examples/hdr-player/src/main.rs). They use this checkout of videox with `wgpu` 30. Run one from the repository root with a local file or URL.
+
+```sh
+cargo run --locked --manifest-path examples/Cargo.toml -p egui-player -- movie.mkv
+```
+
 ## Try it without a window
 
 From the repository root, generate the synthetic test media and run the [thumbnail example](crates/player/examples/thumbnails.rs). It builds a six-position filmstrip and prints the timestamps of fast and accurate previews.
@@ -46,9 +54,9 @@ See the [playback guide](docs/playback.md) for controls, orientation, HDR, error
 
 | Host | GPU path | Current verification |
 | --- | --- | --- |
-| Linux (Wayland and X11) | Vulkan 1.3+ with two graphics queues or an internally synchronized shared queue. NVDEC on NVIDIA, Vulkan Video (H.264, HEVC, AV1, VP9) or VA-API on other adapters, rendered through `libplacebo`. | Arch Linux native builds, unit tests, doctests, ASan/UBSan C tests, loopback HTTP/HLS tests, and example builds pass CI. On an NVIDIA RTX 3060 Ti (driver 620.85), the current revision passes `cargo xtask probe`, `validate --trace`, and `cuda-trace` with `wgpu` 30 and 31. NVDEC playback, HDR, thumbnails, concurrent players, and the shared queue run with zero host pixel transfers. Vulkan Video and VA-API on other adapters need runtime hardware validation. |
-| Windows | D3D11VA decode, `libplacebo` D3D11 render, shared DX12 texture and fence on the host adapter. `wgpu` 31 pools retired textures. `wgpu` 30 allocates a fresh texture per frame. | MSYS2 UCRT64 native builds, unit tests, DLL load checks, and example builds pass CI. DX12 runtime playback needs hardware validation. |
-| macOS | VideoToolbox IOSurface, Core Image, and Metal on the host device. | Native macOS builds, unit tests, and example builds pass CI. Metal runtime playback needs hardware validation. |
+| Linux (Wayland and X11) | Vulkan 1.3+ with two graphics queues or an internally synchronized shared queue. NVDEC on NVIDIA, Vulkan Video (H.264, HEVC, AV1, VP9) or VA-API on other adapters, rendered through `libplacebo`. | Arch Linux native builds, unit tests, doctests, ASan/UBSan C tests, loopback HTTP/HLS tests, and library example builds pass CI. On an NVIDIA RTX 3060 Ti (driver 620.85), the current revision passes `cargo xtask probe`, `validate --trace`, and `cuda-trace` with `wgpu` 30 and 31. NVDEC playback, HDR, thumbnails, concurrent players, and the shared queue run with zero host pixel transfers. Vulkan Video and VA-API on other adapters need runtime hardware validation. |
+| Windows | D3D11VA decode, `libplacebo` D3D11 render, shared DX12 texture and fence on the host adapter. `wgpu` 31 pools retired textures. `wgpu` 30 allocates a fresh texture per frame. | MSYS2 UCRT64 native builds, unit tests, DLL load checks, and library example builds pass CI. DX12 runtime playback needs hardware validation. |
+| macOS | VideoToolbox IOSurface, Core Image, and Metal on the host device. | Native macOS builds, unit tests, and library example builds pass CI. Metal runtime playback needs hardware validation. |
 
 Zero host pixel copies (`DecodePath::Hardware`) occur only when the negotiated device, driver, codec, and surface interop support direct GPU transfer. Setting `VIDEOX_QUEUE=shared` forces Linux Vulkan single-queue mode, and `VIDEOX_DECODER=software` forces software decoding. When required synchronization is missing, `Output::negotiate` returns an error so the host can fall back to `request_device` and `Output::attach` for CPU RGBA uploads.
 
