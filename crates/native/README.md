@@ -1,5 +1,7 @@
 # wgpu-video-native
 
-Native decoding, audio resampling, subtitle composition and GPU interoperability for [wgpu-video](https://github.com/valonsodev/wgpu-video). The build uses pkg-config to find FFmpeg, libass and platform libraries. See the [build guide](https://github.com/valonsodev/wgpu-video/blob/main/docs/build.md) for the full list.
+FFmpeg demuxing and decoding, audio resampling, `libass` and bitmap subtitle composition, and platform GPU interop for [wgpu-video](https://github.com/valonsodev/wgpu-video).
 
-Most applications should use the `wgpu-video` player. This lower-level crate leaves packet scheduling, clock management and device synchronization to the caller.
+The build script uses `pkg-config` to locate FFmpeg, `libass`, and platform graphics libraries (`libplacebo` and Vulkan on Linux, `libplacebo` and D3D on Windows, Metal and Core Image frameworks on macOS). See the [build guide](https://github.com/valonsodev/wgpu-video/blob/main/docs/build.md) for system package names and environment options.
+
+Most applications should depend on `wgpu-video`. This lower-level crate exposes `Source`, `Interrupt`, `Packet`, `Device`, `VideoDecoder`, `AudioDecoder`, and `ThumbnailVideo`, leaving scheduling, clocks, and host synchronization to the caller. Raw FFI bindings stay crate-private.

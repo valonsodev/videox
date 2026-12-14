@@ -1,6 +1,6 @@
-//! Internal ownership boundary for FFmpeg, libass and libplacebo.
+//! Ownership boundary for FFmpeg, `libass`, `libplacebo`, and native GPU interop.
 //!
-//! Raw FFI declarations remain crate-private:
+//! Raw FFI declarations remain crate-private.
 //!
 //! ```compile_fail,E0603
 //! let _ = wgpu_video_native::ffi::av_packet_alloc;
@@ -62,6 +62,9 @@ fn check(n: c_int) -> Result<c_int> {
     Ok(n)
 }
 
+/// Shared native GPU device backing hardware video decoding and rendering.
+///
+/// `Device` keeps its host graphics owner alive until native teardown completes.
 pub struct Device {
     raw: NonNull<NativeDevice>,
     handle: u64,
@@ -87,6 +90,8 @@ unsafe impl Send for Device {}
 // and documents its host-queue exclusivity requirement).
 unsafe impl Sync for Device {}
 impl Device {
+    /// Create a Vulkan video device from host handles and enabled extensions.
+    ///
     /// # Safety
     /// - `instance` and `physical` must be valid, live Vulkan handles (`VkInstance`,
     ///   `VkPhysicalDevice`) from the same Vulkan instance.
@@ -157,6 +162,8 @@ impl Device {
             _owner: Box::new(owner),
         }))
     }
+    /// Attach native video rendering to an existing Windows DX12 or macOS Metal device.
+    ///
     /// # Safety
     /// - On Windows, `device` must be a valid `ID3D12Device*` and `queue` must be its
     ///   matching `ID3D12CommandQueue*`.
@@ -183,9 +190,11 @@ impl Device {
             _owner: Box::new(owner),
         }))
     }
+    /// Lock native media queues and call `vkDeviceWaitIdle`.
+    ///
     /// # Safety
-    /// The caller must hold exclusive access to the host Vulkan queue (matching
-    /// `vkDeviceWaitIdle` external synchronization rules for the host queue).
+    /// The caller must hold exclusive access to the host Vulkan queue, matching
+    /// `vkDeviceWaitIdle` external synchronization rules for the host queue.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub unsafe fn wait_idle(&self) -> i32 {
         // SAFETY: `self.raw` is a live `NativeDevice`. Caller guarantees exclusive
@@ -193,13 +202,16 @@ impl Device {
         // before invoking `vkDeviceWaitIdle`.
         unsafe { ffi::video_device_wait_idle(self.raw.as_ptr()) }
     }
+    /// Raw native device handle (`VkDevice`, `ID3D12Device*`, or `id<MTLDevice>`).
     pub fn handle(&self) -> u64 {
         self.handle
     }
+    /// Queue index reserved for the host on the chosen Vulkan graphics family.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn host_queue(&self) -> u32 {
         self.host_queue
     }
+    /// Whether the Vulkan device uses `VK_KHR_internally_synchronized_queues`.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn internally_synchronized(&self) -> bool {
         self.internally_synchronized
@@ -209,6 +221,7 @@ impl Device {
         vulkan::select_decoder_backend_from_env(self.vendor_id, self.video_decode_caps, codec_name)
             .as_native()
     }
+    /// Chosen Vulkan graphics queue family index, or `0` on Windows and macOS.
     pub fn family(&self) -> u32 {
         self.family
     }
@@ -246,6 +259,7 @@ unsafe extern "C" fn source_is_aborted(ctx: *const c_void) -> c_int {
 #[derive(Clone)]
 pub struct Interrupt(Weak<AtomicBool>);
 impl Interrupt {
+    /// Set or clear the FFmpeg I/O interrupt flag. A dropped source turns this into a no-op.
     pub fn set(&self, flag: bool) {
         if let Some(abort) = self.0.upgrade() {
             abort.store(flag, Ordering::Release);
@@ -312,9 +326,9 @@ impl Drop for UnopenedSource {
 
 /// Owned, opened media demuxer (`AVFormatContext`).
 ///
-/// `Source` is `Send` (may be moved to a demuxer worker) and `!Sync` (FFmpeg's
-/// `AVFormatContext` is not safe for concurrent shared access; use [`Interrupt`]
-/// for cross-thread cancellation):
+/// `Source` is `Send` (it can move to a demux worker) and `!Sync` because FFmpeg's
+/// `AVFormatContext` cannot be shared across threads. Use [`Interrupt`] for
+/// cross-thread cancellation.
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
@@ -341,15 +355,16 @@ impl Drop for Source {
     }
 }
 impl Source {
+    /// Open and probe `url` with default FFmpeg options.
     pub fn open(url: &str) -> Result<Self> {
         Self::open_with_headers(url, None)
     }
-    /// Opens `url`. For HTTP(S) sources, `headers` holds extra request header
+    /// Open `url`. For HTTP(S) sources, `headers` holds extra request header
     /// lines, each terminated by CRLF.
     pub fn open_with_headers(url: &str, headers: Option<&str>) -> Result<Self> {
         Self::open_interruptible(url, headers, |_| {})
     }
-    /// Register the interrupt before opening or probing a potentially slow source.
+    /// Register an [`Interrupt`] before opening or probing a potentially slow source.
     pub fn open_interruptible(
         url: &str,
         headers: Option<&str>,
@@ -367,6 +382,7 @@ impl Source {
             .context("opening input")?;
         Ok(pending.into_opened())
     }
+    /// Create a cross-thread cancellation handle for this source.
     pub fn interrupt(&self) -> Interrupt {
         Interrupt(Arc::downgrade(&self.abort))
     }
@@ -376,6 +392,7 @@ impl Source {
         // a valid writable `RawInfo`.
         unsafe { ffi::video_info(self.raw.as_ptr(), index, out) != 0 }
     }
+    /// Query container metadata, tracks, and chapters from the opened demuxer.
     pub fn info(&self) -> MediaInfo {
         metadata::build_media_info(self)
     }
@@ -384,14 +401,17 @@ impl Source {
         // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
         unsafe { ffi::video_enable(self.raw.as_ptr(), stream) }
     }
+    /// Mark active video, audio, and subtitle stream indices (`-1` disables a stream).
     pub fn select(&mut self, v: i32, a: i32, s: i32) {
         // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
         unsafe { ffi::video_select(self.raw.as_ptr(), v, a, s) }
     }
+    /// Clear EOF and error flags on the underlying FFmpeg I/O context.
     pub fn reset_io(&mut self) {
         // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
         unsafe { ffi::video_reset_io(self.raw.as_ptr()) }
     }
+    /// Seek to `us` microseconds relative to stream start.
     pub fn seek(&mut self, us: i64) -> Result<()> {
         // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
         check(unsafe { ffi::video_seek(self.raw.as_ptr(), us) })?;
@@ -406,6 +426,7 @@ impl Source {
         })?;
         Ok((got != 0).then_some(meta))
     }
+    /// Read the next compressed packet, or `None` at end of input.
     pub fn read(&mut self) -> Result<Option<Packet>> {
         let mut raw = AvPacket::alloc()?;
         let Some(meta) = self.read_into(&mut raw)? else {

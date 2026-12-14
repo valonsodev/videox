@@ -1,14 +1,15 @@
-//! Host device negotiation, texture import and blitting for `wgpu-video`.
+//! Host device negotiation, texture import, and blitting for `wgpu-video`.
 //!
 //! Enable the feature matching your application's `wgpu` major version
-//! (`wgpu30` or `wgpu31`) and import from the corresponding module:
+//! (`wgpu30` or `wgpu31`) and import from the corresponding module.
 //!
 //! ```
 //! # #[cfg(feature = "wgpu31")]
 //! use wgpu_video_wgpu::wgpu31::{Blitter, Output, wgpu};
 //! ```
 //!
-//! Features are additive and both modules can be enabled together.
+//! Features are additive and both modules can be enabled together. Neither
+//! feature is enabled by default.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]

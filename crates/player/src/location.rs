@@ -12,12 +12,12 @@ enum Inner {
     File(PathBuf),
 }
 
-/// Where to read media from: a URL understood by FFmpeg or a local file.
+/// A media input, either a URL understood by FFmpeg or a local file path.
 ///
 /// Strings are passed to FFmpeg unchanged, so plain path strings keep working.
 /// [`Path`] and [`PathBuf`] values always open a local file, even when the
 /// name looks like a URL or contains a colon. `Debug` hides URL credentials,
-/// query strings and fragments.
+/// query strings, and fragments.
 ///
 /// ```no_run
 /// use std::path::Path;

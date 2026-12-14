@@ -143,7 +143,7 @@ impl<T> SlotPool<T> {
     }
 }
 
-/// Validates an explicit caller-requested render target size.
+/// Validate a requested render target size in `1..=16384`.
 pub fn validate_size(w: u32, h: u32) -> Result<()> {
     ensure!(
         (1..=MAX_OUTPUT_DIMENSION).contains(&w) && (1..=MAX_OUTPUT_DIMENSION).contains(&h),

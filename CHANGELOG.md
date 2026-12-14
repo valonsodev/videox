@@ -1,10 +1,17 @@
 # Changelog
 
+All notable changes are recorded here. See the [migration guide](docs/migration.md) for code examples covering upgrades from earlier revisions.
+
 ## [Unreleased]
 
-- Use `Player::builder` to configure audio, HTTP headers, GPU output and redraws.
-- Select tracks with typed IDs. Pass `None` to turn off audio or embedded subtitles.
-- Import textures through `wgpu-video-wgpu`. Enable `wgpu30`, `wgpu31` or both.
-- Request seek previews independently of playback, with optional preview tracks and a host cache.
-- Keep FFmpeg cancellation separate from source ownership so a worker can interrupt a read without sharing the demuxer.
-- Cancel a pending frame step when playback resumes.
+- Replaced `Options` and `Player::with_options` with `Player::builder` accepting `Location` (`&str`, `String`, `&Path`, `PathBuf`), validated `Headers`, audio toggle, HDR mode, native device, and wake callback. `Debug` on `Location` and `Headers` redacts credentials, query strings, fragments, and header values.
+- Replaced raw `i32` track indices and `-1` sentinels with `VideoTrackId`, `AudioTrackId`, `SubtitleTrackId`, `Selection` with `Option` audio and subtitle fields, `MediaInfoExt`, `Variant`, and `Quality::Fixed`.
+- Added signed `Timestamp` and `SubtitleDelay` types for seeking, playhead reporting, subtitle offsets, and thumbnail requests.
+- Replaced `anyhow::Error` on public `wgpu-video` APIs with typed `Error`, `MediaError`, and `PlaybackError` on `Event::Error`. Renamed `Path` to `DecodePath` and `Event::Path` to `Event::DecodePath`. Marked public result, event, stat, and option enums and structs `#[non_exhaustive]`.
+- Unified `wgpu-video-gpu`, `wgpu-video-wgpu30`, and `wgpu-video-wgpu31` into `wgpu-video-wgpu` with empty default features and additive `wgpu30` and `wgpu31` modules.
+- Split the native `Decoder` into `VideoDecoder`, `AudioDecoder`, and `ThumbnailVideo`, made `Packet::stream()` a read-only getter with source-origin validation, changed `send` to borrow `Option<&Packet>` immutably, and moved embedded subtitle routing to `VideoDecoder::send_subtitle`.
+- Decoupled FFmpeg `Interrupt` from `Source` ownership using a `Weak<AtomicBool>` so workers can cancel blocking reads without sharing `AVFormatContext`.
+- Moved Vulkan 1.3 queue and decoder selection policy and cross-platform GPU slot pooling into Rust, retaining up to 8 retired slots per decoder keyed by dimensions and SDR or HDR format.
+- Bounded pending playback restarts to a single coalesced slot, cancelled pending frame steps on `play()` or restart, kept failed pipelines paused after `Event::Error` until a new pipeline starts, and allowed enabling audio later via `select_audio` or `select` after opening with `audio(false)`.
+- Added independent seek-bar thumbnail builders (`ThumbnailDecoder::builder`, `Player::thumbnails`), optional preview tracks, `PreparedThumbnail` host cache keys, and typed worker cancellation (`Error::Cancelled`, `Cancellation::check`).
+- Added `DOCS_RS=1` documentation build support, CI checks for Arch Linux, macOS, and Windows (MSYS2 UCRT64), `cargo-deny`, `cargo-semver-checks`, and manual `Release PR` and `Release` workflows.

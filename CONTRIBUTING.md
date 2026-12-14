@@ -2,11 +2,11 @@
 
 ## Prerequisites
 
-Install stable Rust (edition 2024), a C11 compiler, `pkg-config`, and the platform native libraries (FFmpeg, `libass`, and `libplacebo` on Linux/Windows). See [docs/build.md](docs/build.md) for distribution details and package versions.
+Install stable Rust with edition 2024 support, a C11 compiler, `pkg-config`, and the native libraries for your platform (FFmpeg, `libass`, and `libplacebo` on Linux and Windows). See [docs/build.md](docs/build.md) for system package names and tested versions.
 
 ## Local checks before opening a PR
 
-Run the checks from the repository root. Cargo verifies the archives from a clean checkout.
+Run these commands from the repository root. Pass a clean temporary target directory when running `cargo package` or `cargo publish --dry-run` so Cargo's temporary registry cannot pick up a stale archive built earlier at the same version.
 
 ```sh
 cargo fmt --all --check
@@ -14,10 +14,10 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p wgpu-video-wgpu --no-default-features --all-targets -- -D warnings
 .github/scripts/feature-matrix.sh
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
-cargo package --locked --workspace --all-features
+cargo package --locked --workspace --all-features --target-dir "$(mktemp -d)"
 ```
 
-On Linux, generate the fixtures and run the media and network tests. Keep generated files under `fixtures/` and `target/` out of commits.
+On Linux, generate the synthetic fixtures and run the full media, doctest, sanitizer, and loopback network suites. Keep generated files under `fixtures/` and `target/` out of commits.
 
 ```sh
 SIZE=640x360 scripts/fixture.sh
@@ -25,11 +25,12 @@ scripts/formats.sh
 scripts/hdr.sh
 scripts/hls.sh
 cargo test --locked --workspace --all-features -- --include-ignored
+cargo test --locked --workspace --all-features --doc
 scripts/native-test.sh
 python3 scripts/network.py
 ```
 
-CI also runs these optional tools. The semver check skips crates that have no published or tagged version yet.
+CI also runs these tools. The semver check skips crates that have no published crates.io release or matching git tag yet.
 
 ```sh
 cargo nextest run --locked --workspace --all-features --run-ignored all
@@ -37,16 +38,24 @@ cargo deny --locked --all-features check
 .github/scripts/semver-check.sh
 ```
 
-On MSYS2 UCRT64, run the DLL diagnostic if a test exits with `0xc0000135`.
+On Windows with MSYS2 UCRT64, run the DLL preflight script if a test executable exits with `0xc0000135`.
 
 ```sh
 .github/scripts/check-windows-dlls.sh --verbose
 ```
 
-## Releases
+## Manual release workflow
 
-Run **Release PR** from GitHub Actions to prepare a draft version update with release-plz. Review the shared version and [changelog](CHANGELOG.md) before merging. GitHub Actions needs permission to open pull requests, or you can configure a `RELEASE_PLZ_TOKEN` with that permission.
+Releases are triggered manually from GitHub Actions. No workflow publishes crates or creates tags automatically on push.
 
-Run **Release** from `main` to repeat CI and check the workspace with `cargo publish --dry-run`. The default mode stops there.
+1. Run the `Release PR` workflow (`workflow_dispatch`) to let `release-plz` open or update a draft pull request bumping the shared workspace version and updating [CHANGELOG.md](CHANGELOG.md). GitHub Actions needs permission to create pull requests, or you can configure `RELEASE_PLZ_TOKEN` with that permission. Review the version bump and changelog diff before merging.
+2. Verify local packaging and dry-run publication against a fresh temporary target directory so stale same-version archives cannot mask packaging regressions.
 
-To create a draft GitHub release, choose `github-release-only` and enter the workspace version with a leading `v`. To publish all four crates and prepare the draft in one run, choose `publish-crates-io` instead. That mode needs a crates.io token in the `release` environment as `CARGO_REGISTRY_TOKEN`. Review the draft before making it public.
+```sh
+cargo package --locked --workspace --all-features --target-dir "$(mktemp -d)"
+cargo publish --dry-run --locked --workspace --all-features --target-dir "$(mktemp -d)"
+```
+
+3. Run the `Release` workflow (`workflow_dispatch`) from `main`. Every run repeats the full CI workflow first and executes `cargo publish --locked --workspace --all-features --dry-run`. The default `dry-run` mode stops there.
+4. To create a draft GitHub release without publishing to crates.io, select `github-release-only` and enter the exact workspace version with a leading `v` (such as `v0.1.0`) in the `confirm` input.
+5. To publish all four workspace crates and prepare the draft GitHub release in one run, select `publish-crates-io` and enter the same `v` tag in `confirm`. Configure `CARGO_REGISTRY_TOKEN` in the `release` GitHub environment first. Review the draft release before publishing it.

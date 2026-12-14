@@ -1,4 +1,5 @@
-//! Headless hover, idle refinement and caller-scheduled filmstrip examples.
+//! Headless seek-bar thumbnail example covering filmstrips, hover coalescing,
+//! idle accurate refinement, and host-owned caching.
 use anyhow::{Context, Result};
 use std::{
     collections::HashMap,

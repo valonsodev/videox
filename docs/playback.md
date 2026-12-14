@@ -2,13 +2,15 @@
 
 ## Controls and timing
 
-`play`, `pause`, `seek`, `position`, `set_volume` and `chapter` control playback. `seek` accepts a `Duration` or signed `Timestamp`. `position()` returns a `Timestamp`. Frame timestamps and chapter start times are in microseconds. Use `SubtitleDelay` for signed subtitle offsets. `set_speed` clamps finite rates to 0.25× through 4× and ignores nonfinite values. Both stepping methods pause playback. `step_forward` advances one decoded frame. `step_backward` seeks back by an estimated frame duration, so it requires a seekable input and can miss the previous frame on variable-rate video.
+Use `play`, `pause`, `seek`, `position`, `set_volume`, `set_speed`, and `chapter` to control playback. `seek` accepts a `Duration` or a signed `Timestamp` and clamps to the container duration. `position()` returns a nonnegative `Timestamp`. Frame timestamps (`FrameLease.pts`) and chapter start times stay in plain `i64` microseconds. Use `SubtitleDelay` for signed subtitle offsets, clamped to plus or minus 24 hours. `set_speed` clamps finite rates to 0.25 through 4.0 and ignores nonfinite values.
 
-The playback clock follows CPAL's predicted audio playback timestamp and falls back to monotonic time if audio is unavailable. If CPAL reports a failed device, the player retries the default output in the background. Recovery can rebuffer. The resampler follows changes to the decoded sample format, rate and channel layout.
+Both stepping methods pause playback. `step_forward` advances by one decoded video frame. Calling `play()` or restarting playback cancels a pending step. `step_backward` seeks back by an estimated frame duration, so it needs a seekable source and can miss the previous frame on variable-rate streams.
+
+The playback clock follows CPAL's predicted audio playback timestamp and falls back to monotonic time when audio is disabled or unavailable. `PlayerBuilder::audio(false)` skips initial audio track selection and audio device opening. Calling `select_audio(Some(id))` or `select(selection)` with an audio track later lets the player open the default audio output asynchronously during playback. When CPAL reports a lost output device, the player switches to the monotonic clock and retries the default audio output in the background. Recovery can rebuffer. The audio resampler tracks changes in decoded sample format, rate, and channel layout.
 
 ## Tracks and subtitles
 
-Import `MediaInfoExt` to enumerate tracks by kind. Each iterator pairs a typed ID with the track metadata. For example, to switch to the second audio track when available and turn off embedded subtitles, use the following calls.
+Import `MediaInfoExt` to list tracks by kind. Each iterator yields `(TypedId, &Track)` in container order.
 
 ```rust
 use wgpu_video::MediaInfoExt;
@@ -20,32 +22,36 @@ if let Some(id) = second {
 player.select_subtitle(None)?;
 ```
 
-Pass `None` to `select_audio` to disable audio. To change several tracks at once, edit the value returned by `selection()` and pass it to `select`.
+Pass `None` to `select_audio` for silent playback or to `select_subtitle` to turn off embedded subtitles. To update multiple tracks in one reconfiguration, edit the `Selection` returned by `selection()` and pass it to `select`.
 
-The player passes embedded fonts to libass. `set_subtitle_delay` takes effect on subsequent renders and leaves already queued frames intact. Replacing a subtitle track or file reconfigures the decoder. `set_external_subtitles` accepts a local file up to 32 MiB. Call `clear_external_subtitles` to remove it. The native decoder also accepts bitmap subtitles. When seeking within a local Matroska file, the player scans up to 30 seconds of preceding packets to recover active dialogue. It stops at 64 MiB or 8,192 packets. Cues outside that window can be missed.
+Embedded fonts are passed to `libass`. `set_subtitle_delay` applies to subsequent renders and leaves already queued frames unchanged. Changing the subtitle track or external file reconfigures the video decoder. `set_external_subtitles` loads a local file up to 32 MiB and clears the embedded subtitle selection. Call `clear_external_subtitles` to remove it. The video decoder also composites bitmap subtitle tracks. When seeking in a local Matroska file, the demuxer scans up to 30 seconds of earlier packets (capped at 64 MiB or 8,192 packets) to restore active cues. Cues starting outside that window can be missed.
+
+## Orientation
+
+Normal playback renders coded pixels without baking stream rotation into the frame. Inspect `Track::rotation` and `Track::display_aspect()` from `player.info()` for the selected video track, and apply rotation and display aspect ratio in your host renderer.
 
 ## HTTP and HLS
 
-Build headers with `Headers::new().with("Authorization", value)?` and pass them to `Player::builder(url).headers(headers).open()?`. FFmpeg also sends them to HLS playlists and segments. Check where those URLs point before sending credentials.
+Build request headers with `Headers::new().with("Authorization", value)?` and pass them to `Player::builder(url).headers(headers).open()?`. FFmpeg also sends those headers when fetching HLS playlists and media segments. Check where playlists point before attaching credentials. `Debug` on `Location` and `Headers` redacts URL credentials, query strings, fragments, and header values.
 
-`variants()` lists advertised bitrates. Choose `Quality::Fixed(variant.track)` or leave the default `Quality::Auto`. Automatic selection uses bytes and time spent reading between keyframes, buffered duration and upgrade hysteresis. Seekable inputs restart at the current position when changing tracks. For a live switch the player continues decoding the current playlist until a keyframe arrives on the requested variant, then drains buffered video before replacing the decoders. This can delay the switch. Live windows and unaligned playlists can still cause discontinuities. Ordinary HTTP files need seek support from the server even when the duration is known.
+`variants()` returns video tracks that advertise a bitrate. Pass `Quality::Fixed(variant.track)` to lock a rendition or keep the default `Quality::Auto`. Automatic selection uses bytes and time measured between keyframes, buffered duration, and three consecutive observations before upgrading. Seekable sources restart at the current position on track changes. Live streams keep decoding the current playlist until a keyframe arrives on the requested variant, drain buffered video, and then swap decoders. Live windows and unaligned playlists can still cause brief discontinuities. Plain HTTP files need range-request support from the server to seek even when duration is known.
 
 ## Replacing a device
 
-After device loss, rebuild the host device and pass the replacement to `set_output`. Replacing the output discards textures tied to the old device. For non-seekable inputs, the player retains references to up to 1,024 compressed packets with a 32 MiB payload limit. The replacement decoder replays from a retained keyframe and skips frames preceding the playhead. If the required keyframe has already been evicted, playback can jump to the next available one.
+After GPU device loss, recreate the host device and pass it to `set_output(device, hdr)`. Replacing the output discards textures tied to the old device. On non-seekable inputs, the demux worker keeps reference-counted clones of up to 1,024 compressed packets within a 32 MiB payload cap, without copying packet bytes. The new decoder replays from a retained keyframe and skips pictures before the playhead. If that keyframe was already evicted, playback resumes at the next incoming keyframe.
 
 ## Color and HDR
 
-SDR textures use sRGB-encoded RGBA8 UNORM. Use `Player::builder(url).hdr(true)` only with a BT.2100 PQ presentation path. GPU output then uses PQ-encoded RGBA16F. If a frame falls back to software RGBA, switch the target to SDR. The caller owns display configuration.
+SDR GPU frames use sRGB-encoded `Rgba8Unorm`. Enable `Player::builder(url).hdr(true)` only when your presentation surface uses BT.2100 PQ. GPU frames then render as PQ-encoded `Rgba16Float`. If playback falls back to software RGBA (`Pixels::Rgba`), present the frame as SDR. Display configuration remains owned by the host.
 
-## Frame selection
+## Frame selection, queues, and cancellation
 
-If frame and refresh periods differ by at most 1 ms, the scheduler chooses the nearest frame and uses up to 1.5 ms of hysteresis around the midpoint. This can display a frame slightly early. For other rates it selects the latest frame due at the predicted display time.
+When frame duration and scaled refresh period differ by at most 1 ms, the scheduler picks the closest frame with up to 1.5 ms of dead-band hysteresis around the midpoint so jitter does not cause alternating repeats and drops. For other ratios it picks the latest frame due at the predicted display time.
 
-Compressed queues use byte, duration and packet limits. The demuxer can read farther ahead when one track is starved, up to 8 seconds for seekable media or 3 seconds for live sources, subject to a 32 MiB threshold and 512 packets per queue. Four decoded frames can wait in the player channel. Seeks replace pending work and invalidate old audio and frame queues. A host may retain an older imported texture during this transition.
+Compressed packet queues enforce byte, duration, and packet bounds. When one track is starved, the demuxer can read ahead up to 8 seconds for seekable inputs or 3 seconds for live inputs, bounded by 32 MiB and 512 packets per queue. Up to 4 decoded frames wait in the player channel. Rapid seeks and track changes overwrite a single pending job slot and cancel active decode work so superseded requests never pile up. Demux cancellation uses an independent `Interrupt` atomic flag so blocking FFmpeg reads abort without sharing `AVFormatContext`. Hosts can keep showing an older imported texture across a seek until the new frame arrives.
 
-## Diagnostics
+## Diagnostics and fallbacks
 
-Drain `player.event()` after each `prepare_frame` call. A warning can accompany a successful fallback. `Event::Error` pauses playback and carries a `PlaybackError`. Match `Setup`, `Input`, `Video` or `WorkerStopped` to decide whether to retry. The first three variants keep the underlying `MediaError`.
+Drain `player.event()` after each `prepare_frame` call. A warning can accompany a recoverable fallback, and `Event::DecodePath` reports decode path changes. Fatal failures pause playback and emit `Event::Error(PlaybackError)` with variants `Setup`, `Input`, `Video`, and `WorkerStopped`. The first three carry the underlying `MediaError`, including `is_invalid_data()`. After `Event::Error`, the failed pipeline stays paused, and `play()` and `step_forward()` do nothing until a new pipeline starts (such as after a seek on a seekable source or reopening the player).
 
-`stats()` reports the decoder, path, clock, frame drops, transfers and timing. `skipped_before_render` counts late frames skipped before color conversion and composition and is included in `dropped`. The workers skip isolated FFmpeg invalid-data errors and escalate after 16 consecutive failures. Hardware decode can still require a download on an incompatible device. Software decoding can feed either the GPU renderer or the RGBA path. Missing codecs, corrupt inputs and failed network reads can still report errors.
+`stats()` reports the active `DecoderKind`, `DecodePath`, audio clock status, frame counts, transfer byte totals, and presentation timing error. `skipped_before_render` counts late frames dropped before color conversion and subtitle composition and is included in `dropped`. Workers skip isolated FFmpeg invalid-data packets and escalate after 16 consecutive failures. Zero host pixel copies (`DecodePath::Hardware`) happen only when hardware decode and GPU surface interop are supported for that device and codec. Hardware decode can download to host memory (`DecodePath::HardwareDownload`), and software decode can upload to the GPU renderer (`DecodePath::SoftwareGpu`) or output CPU RGBA8 (`DecodePath::Software`).

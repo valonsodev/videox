@@ -1,20 +1,20 @@
 # wgpu-video
 
-Play video inside a Rust application that already owns its window and render loop. On redraw, call `Player::prepare_frame` to get the frame due at the next refresh. You can draw it alongside your UI or work with RGBA bytes directly.
+Play video inside a Rust application that owns its window and render loop. On redraw, call `Player::prepare_frame` to get the frame due at the next refresh. Draw it as a `wgpu` texture alongside your UI or work with owned RGBA bytes directly.
 
-The player uses FFmpeg for decoding, CPAL for audio and libass for styled subtitles. It supports local files, HTTP and HLS. A separate [thumbnail decoder](docs/thumbnails.md) lets you preview a seek without moving the playhead.
+The player uses FFmpeg for demuxing and decoding, CPAL for audio output, and `libass` for styled subtitles. It handles local files, HTTP streams, and HLS. A separate [thumbnail decoder](docs/thumbnails.md) generates seek-bar previews without moving the playhead.
 
-This is an experimental library. Linux on NVIDIA has had the most testing.
+This library is experimental. Linux, Windows (MSYS2 UCRT64), and macOS builds, unit tests, and example compilation pass CI, while GPU playback on the current revision still needs runtime hardware testing.
 
 ## Add it to your app
 
-Install the [native dependencies](docs/build.md) first. Enable the feature that matches your renderer, either `wgpu30` or `wgpu31`. For CPU output, omit `wgpu-video-wgpu`.
+Install the [native dependencies](docs/build.md) first. Enable the feature in `wgpu-video-wgpu` that matches your renderer, `wgpu30` or `wgpu31`. For CPU RGBA output without `wgpu`, depend only on `wgpu-video`.
 
 ```toml
 [dependencies]
 anyhow = "1"
 wgpu-video = { git = "https://github.com/valonsodev/wgpu-video.git" }
-wgpu-video-wgpu = { features = ["wgpu31"], git = "https://github.com/valonsodev/wgpu-video.git" }
+wgpu-video-wgpu = { git = "https://github.com/valonsodev/wgpu-video.git", features = ["wgpu31"] }
 ```
 
 ```rust
@@ -27,42 +27,44 @@ fn start(path: &str) -> anyhow::Result<Player> {
 }
 ```
 
-This example starts playback with software output. Call `prepare_frame` on redraw to receive frames and drain `event()` for errors.
+This snippet starts playback with software RGBA output and default audio. Call `prepare_frame` on redraw to receive frames and drain `event()` for errors and warnings.
 
-Opening a source can block while FFmpeg probes it. For network streams, open it on a loader thread. To import textures, [set up the device and redraw callback](docs/integration.md) before starting playback.
+Opening a source blocks while FFmpeg probes it, so move that call to a loader thread for network streams. To import GPU textures, [set up the device and wake callback](docs/integration.md) before starting playback. Upgrading from earlier versions is covered in the [migration guide](docs/migration.md).
 
 ## Try it without a window
 
-From the repository root, generate a four-second clip and run the [thumbnail example](crates/player/examples/thumbnails.rs). It builds a six-position filmstrip and prints the timestamps of fast and accurate previews.
+From the repository root, generate a four-second test clip and run the [thumbnail example](crates/player/examples/thumbnails.rs). It builds a six-position filmstrip and prints the timestamps of fast and accurate previews.
 
 ```sh
 scripts/thumbnails.sh
 cargo run --locked -p wgpu-video --example thumbnails -- fixtures/thumbnail.mp4
 ```
 
-For playback controls, frame timing and streaming, see the [playback guide](docs/playback.md). The [build guide](docs/build.md) covers the test suite and GPU probes for both wgpu versions.
+See the [playback guide](docs/playback.md) for controls, orientation, HDR, error recovery, and streaming. See the [build guide](docs/build.md) for dependencies, environment overrides, tests, and GPU probes.
 
-## Platform support
+## Platform support and testing status
 
-| Host | Accelerated implementation | Verification |
+| Host | GPU path | Current verification |
 | --- | --- | --- |
-| Linux, Wayland and X11 | Vulkan 1.3 with separate queues or an internally synchronized shared queue. NVDEC matches the Vulkan UUID on NVIDIA. Other drivers can use Vulkan Video or VA-API on the corresponding DRM render node. libplacebo renders into sampled images. | Both queue modes tested on NVIDIA with wgpu 30 and 31. Wayland and XWayland tested. Other vendors need hardware validation. |
-| Windows | D3D11VA decode, libplacebo D3D11 render, shared DX12 texture and fence on the host adapter. wgpu 31 recycles textures on retirement. wgpu 30 requires a fresh allocation per frame. | Both probes cross-linked for x86-64 Windows with MSYS2 libraries. DX12 runtime tests are pending. |
-| macOS | VideoToolbox IOSurface, Core Image and Metal on the host device | Rust type-checked for Apple Silicon. The Objective-C shim needs a native build and runtime tests. |
+| Linux (Wayland and X11) | Vulkan 1.3+ with two graphics queues or an internally synchronized shared queue. NVDEC on NVIDIA, Vulkan Video (H.264, HEVC, AV1, VP9) or VA-API on other adapters, rendered through `libplacebo`. | Arch Linux native builds, unit tests, doctests, ASan/UBSan C tests, loopback HTTP/HLS tests, and example builds pass CI. Earlier revisions passed NVIDIA probes with `wgpu` 30 and 31 on Wayland and XWayland. No GPU playback test has run on the current revision, and non-NVIDIA adapters need runtime hardware validation. |
+| Windows | D3D11VA decode, `libplacebo` D3D11 render, shared DX12 texture and fence on the host adapter. `wgpu` 31 pools retired textures. `wgpu` 30 allocates a fresh texture per frame. | MSYS2 UCRT64 native builds, unit tests, DLL load checks, and example builds pass CI. DX12 runtime playback needs hardware validation. |
+| macOS | VideoToolbox IOSurface, Core Image, and Metal on the host device. | Native macOS builds, unit tests, and example builds pass CI. Metal runtime playback needs hardware validation. |
 
-`WGPU_VIDEO_QUEUE=shared` forces the single-queue path for validation. Negotiation fails safely when required synchronization is unavailable. Use the upload fallback in the [integration guide](docs/integration.md) in that case.
+Zero host pixel copies (`DecodePath::Hardware`) occur only when the negotiated device, driver, codec, and surface interop support direct GPU transfer. Setting `WGPU_VIDEO_QUEUE=shared` forces Linux Vulkan single-queue mode, and `WGPU_VIDEO_DECODER=software` forces software decoding. When required synchronization is missing, `Output::negotiate` returns an error so the host can fall back to `request_device` and `Output::attach` for CPU RGBA uploads.
+
+Normal playback delivers coded orientation so the host applies `Track::rotation` and `Track::display_aspect()`. Seek-bar thumbnails bake stream rotation into the rendered pixels on every backend.
 
 ## Workspace
 
-| Crate | Responsibility |
+| Crate | Scope |
 | --- | --- |
-| `wgpu-video` | Player, demux and decode workers, CPAL playback, seeking and track changes |
-| `wgpu-video-core` | Presentation predictor and adaptive quality policy, with no external dependencies |
-| `wgpu-video-native` | FFmpeg, libass and the platform GPU implementation behind an ownership boundary |
-| `wgpu-video-wgpu` | Optional host device negotiation, texture import and blit |
+| [`wgpu-video`](crates/player/README.md) | Player, demux and decode workers, CPAL audio, seeking, track switches, and thumbnails. No UI or `wgpu` dependency. |
+| [`wgpu-video-core`](crates/core/README.md) | Presentation timing predictor and adaptive bitrate policy with zero external dependencies. |
+| [`wgpu-video-native`](crates/native/README.md) | FFmpeg, `libass`, `libplacebo`, and platform GPU interop behind an ownership boundary. |
+| [`wgpu-video-wgpu`](crates/wgpu/README.md) | Optional `wgpu` device negotiation, texture import, and blitter with additive `wgpu30` and `wgpu31` features. |
 
-The bridge has no default features. If your application uses both wgpu versions, enable both features and import each version from its own module.
+`wgpu-video-wgpu` has no default features. Applications using both `wgpu` 30 and `wgpu` 31 can enable both features and import each version from its own module.
 
 ## License
 
-Choose [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Check the licenses and build options of the native dependencies before distributing binaries. The fixture encoders only run in the test scripts.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Review the licenses and build options of your native FFmpeg, `libass`, and `libplacebo` packages before distributing binaries. Fixture encoders run only inside the test scripts.

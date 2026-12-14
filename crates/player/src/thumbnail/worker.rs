@@ -112,7 +112,7 @@ impl<T, E> fmt::Debug for ThumbnailWorker<T, E> {
 }
 
 impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
-    /// Run a caller-defined source, e.g. an atlas lookup or image service.
+    /// Run a caller-defined source such as an atlas lookup or image service.
     /// Check cancellation between expensive operations. An uncooperative
     /// provider can delay subsequent requests and outlive the worker handle.
     pub fn with_provider(

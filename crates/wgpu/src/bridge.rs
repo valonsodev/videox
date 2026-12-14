@@ -52,7 +52,7 @@ fn non_null_handle_addr(handle: u64, kind: &str) -> Result<usize> {
         .with_context(|| format!("empty {kind}"))
 }
 
-/// A host's graphics handles and the optional matching video device.
+/// Host `wgpu` device and queue paired with an optional native video [`Device`](Native).
 #[derive(Clone)]
 pub struct Output {
     device: wgpu::Device,
@@ -61,6 +61,7 @@ pub struct Output {
 }
 
 impl Output {
+    /// Wrap an existing host `wgpu` device and queue for CPU RGBA texture uploads.
     pub fn attach(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         Self {
             device: device.clone(),
@@ -68,18 +69,23 @@ impl Output {
             native: None,
         }
     }
+    /// The host `wgpu` device.
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
+    /// The host `wgpu` queue.
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
+    /// Native video device to pass to `Player::builder(...).device(...)`, or
+    /// `None` when attached for CPU uploads only.
     pub fn native(&self) -> Option<Arc<Native>> {
         self.native.clone()
     }
 
-    /// Request a shared device before the framework initializes its renderer.
-    /// On failure the host can use request_device and attach for CPU uploads.
+    /// Negotiate a shared Vulkan device before the host creates its renderer.
+    /// On failure, request a regular device from `adapter` and call
+    /// [`Self::attach`] for CPU RGBA uploads.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn negotiate(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -> Result<Self> {
         use ash::vk::{self, Handle};
@@ -171,8 +177,11 @@ impl Output {
         })
     }
 
-    /// Imports a lease as a read-only sampled texture. Cloning the texture or
-    /// retaining a bind group extends its lifetime, even across a seek.
+    /// Import a [`FrameLease`] as a read-only sampled `wgpu::Texture`, or upload
+    /// packed CPU RGBA bytes when `frame.pixels` is [`Pixels::Rgba`]. Cloning the
+    /// texture or retaining a bind group extends the underlying lease lifetime,
+    /// including across seeks. Release replaced views so GPU slots can return to
+    /// the decoder pool.
     pub fn texture(&self, frame: FrameLease) -> Result<wgpu::Texture> {
         validate_frame_extent(
             frame.width,
@@ -293,12 +302,16 @@ impl Output {
 
 #[cfg(any(windows, target_os = "macos"))]
 impl Output {
+    /// Request a device from `adapter` and attach native DX12 or Metal video
+    /// rendering. On failure, call `adapter.request_device` and [`Self::attach`]
+    /// for CPU RGBA uploads.
     pub fn negotiate(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -> Result<Self> {
         let (device, queue) = pollster::block_on(adapter.request_device(desc))?;
         Self::try_attach(&device, &queue)
     }
 
-    /// Accelerate an existing host on Metal or DX12.
+    /// Attach native video rendering to an existing Windows DX12 or macOS Metal
+    /// `wgpu` device and queue.
     pub fn try_attach(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self> {
         let native = Self::platform(device)?;
         let (device, queue) = (device.clone(), queue.clone());
@@ -404,10 +417,14 @@ impl Output {
     }
 }
 
-/// Encodes a GPU blit into a host render attachment. The target must use
-/// the negotiated transfer function (sRGB-encoded UNORM or BT.2100 PQ).
+/// Encodes a linear-sampled GPU blit into a host render attachment.
+///
+/// The target must use the negotiated transfer function (sRGB-encoded UNORM or
+/// BT.2100 PQ). `Blitter` copies coded orientation directly and does not apply
+/// stream rotation.
 pub struct Blitter(wgpu::util::TextureBlitter);
 impl Blitter {
+    /// Create a blitter targeting `target_format`.
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         Self(
             wgpu::util::TextureBlitterBuilder::new(device, target_format)
@@ -415,6 +432,7 @@ impl Blitter {
                 .build(),
         )
     }
+    /// Record a render pass copying `source` into `target`.
     pub fn draw(
         &self,
         device: &wgpu::Device,

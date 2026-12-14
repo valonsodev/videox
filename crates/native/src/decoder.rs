@@ -1,15 +1,15 @@
 //! Typed decoders over one private FFmpeg codec owner.
 //!
-//! [`VideoDecoder`] is the only decoder that renders pictures, accepts subtitle
-//! packets or seeks with subtitle preroll. [`AudioDecoder`] is the only decoder
-//! that yields samples. [`ThumbnailVideo`] renders a held picture while a
-//! lookahead picture stays decoded. All three share the private `Codec`.
+//! [`VideoDecoder`] renders pictures, accepts subtitle packets, and seeks with
+//! subtitle preroll. [`AudioDecoder`] yields interleaved `f32` samples.
+//! [`ThumbnailVideo`] renders a held picture while keeping a lookahead picture
+//! decoded. All three share the private `Codec`.
 //!
-//! Subtitles have no decoder of their own: libass and bitmap cues are composited
-//! by the video decoder that owns the renderer, so subtitle packets are sent to
-//! [`VideoDecoder::send_subtitle`].
+//! Subtitles have no decoder of their own because `libass` and bitmap cues are
+//! composited by the video decoder that owns the renderer. Route embedded
+//! subtitle packets to [`VideoDecoder::send_subtitle`].
 //!
-//! The shared implementation and the old generic decoder are not public:
+//! The shared implementation and the removed generic decoder are not public.
 //!
 //! ```compile_fail,E0432
 //! use wgpu_video_native::Decoder;
@@ -19,7 +19,7 @@
 //! let _ = std::mem::size_of::<wgpu_video_native::decoder::Codec>();
 //! ```
 //!
-//! Audio decoders cannot render, seek with a video decoder or accept subtitles:
+//! Audio decoders cannot render, seek with a video decoder, or accept subtitles.
 //!
 //! ```compile_fail,E0599
 //! fn render(audio: &mut wgpu_video_native::AudioDecoder) {
@@ -39,7 +39,7 @@
 //! }
 //! ```
 //!
-//! Video and thumbnail decoders never yield audio samples:
+//! Video and thumbnail decoders never yield audio samples.
 //!
 //! ```compile_fail,E0308
 //! fn samples(video: &mut wgpu_video_native::VideoDecoder) {
@@ -59,7 +59,7 @@
 //! }
 //! ```
 //!
-//! Constructors return the typed decoder for their media kind:
+//! Constructors return the typed decoder for their media kind.
 //!
 //! ```compile_fail,E0308
 //! fn open(source: &wgpu_video_native::Source) {
@@ -114,6 +114,10 @@ impl Drop for Slot {
         }
     }
 }
+/// Lease on one rendered native GPU texture slot.
+///
+/// Keep this value alive until every GPU read of the underlying texture has
+/// retired. Dropping it returns compatible slots to the decoder's pool.
 pub struct GpuFrame {
     slot: Option<Slot>,
     pool: Weak<SlotPool<Slot>>,
@@ -123,24 +127,31 @@ pub struct GpuFrame {
     value: u64,
 }
 impl GpuFrame {
-    /// For hosts which hold their own COM reference but cannot signal when
-    /// the resource has retired. The decoder must never write to it again.
+    /// Prevent this slot from returning to the decoder pool on drop.
+    ///
+    /// Used by hosts that hold a COM reference without a GPU retirement callback
+    /// so the decoder never overwrites the texture while the host reads it.
     #[cfg(windows)]
     pub fn disable_reuse(&mut self) {
         self.pool = Weak::new();
     }
+    /// Whether the texture uses HDR10 PQ `RGBA16F` format (`false` means sRGB `RGBA8`).
     pub fn hdr(&self) -> bool {
         self.spec.format.is_hdr()
     }
+    /// Rendered texture dimensions `(width, height)` in physical pixels.
     pub fn size(&self) -> (u32, u32) {
         (self.spec.width, self.spec.height)
     }
+    /// Raw native texture handle (`VkImage`, `ID3D12Resource*`, or `id<MTLTexture>`).
     pub fn image(&self) -> u64 {
         self.image
     }
+    /// Vulkan timeline semaphore handle and wait value that signal render completion.
     pub fn ready(&self) -> (u64, u64) {
         (self.sem, self.value)
     }
+    /// Native device that owns this GPU texture.
     pub fn device(&self) -> &Arc<Device> {
         &self
             .slot
@@ -158,24 +169,39 @@ impl Drop for GpuFrame {
         }
     }
 }
+/// Pixel storage for a rendered [`Frame`].
 pub enum Pixels {
+    /// Native GPU texture lease on the configured [`Device`].
     Gpu(GpuFrame),
+    /// Packed 8-bit SDR RGBA bytes (`width * height * 4`).
     Rgba(Vec<u8>),
 }
 
-/// Decoded output. PTS and duration use microseconds relative to stream start.
+/// Rendered video frame. PTS and duration use microseconds relative to stream start.
 pub struct Frame {
+    /// Hardware or software decoder that produced this frame.
     pub decoder: DecoderKind,
+    /// Original bit depth and FFmpeg color metadata before conversion.
     pub source_color: SourceColor,
+    /// Presentation timestamp in microseconds.
     pub pts: i64,
+    /// Frame duration in microseconds, when known.
     pub duration: i64,
+    /// Rendered width in pixels.
     pub width: u32,
+    /// Rendered height in pixels.
     pub height: u32,
+    /// Whether decoding ran on hardware.
     pub hardware: bool,
+    /// GPU texture lease or packed CPU RGBA bytes.
     pub pixels: Pixels,
+    /// GPU color-conversion pass time in nanoseconds.
     pub pass_ns: u64,
+    /// Subtitle mask bytes uploaded for this frame.
     pub mask_bytes: u64,
+    /// Pixel bytes uploaded to the GPU for this frame.
     pub upload_bytes: u64,
+    /// Pixel bytes downloaded from hardware memory for this frame.
     pub download_bytes: u64,
 }
 
@@ -468,7 +494,7 @@ enum Subtitles {
 /// Exclusive single-thread video decoder. It owns the subtitle renderer, so
 /// embedded subtitle packets go to [`send_subtitle`](Self::send_subtitle).
 ///
-/// `VideoDecoder` is `Send` and `!Sync`:
+/// `VideoDecoder` is `Send` and `!Sync`.
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
@@ -479,8 +505,9 @@ pub struct VideoDecoder {
     subtitles: Subtitles,
 }
 impl VideoDecoder {
-    /// Discard decoded pictures. Embedded subtitle cues are discarded too;
-    /// cues loaded from a sidecar file are kept because they cannot be re-read.
+    /// Discard decoded pictures. Embedded subtitle cues are also discarded,
+    /// while cues loaded from a sidecar file stay available because they cannot
+    /// be re-read from the stream.
     pub fn flush(&mut self) {
         let flush_subs = !matches!(self.subtitles, Subtitles::Sidecar);
         self.codec.flush(flush_subs);
@@ -504,17 +531,22 @@ impl VideoDecoder {
         unsafe { ffi::video_sub(self.codec.raw.as_ptr(), packet.as_ptr()) };
         Ok(())
     }
-    /// Receive the next picture's presentation time; render it before receiving again.
+    /// Receive the next picture's presentation time in microseconds. Render it
+    /// before calling `receive` again.
     pub fn receive(&mut self) -> Result<Option<i64>> {
         self.codec.receive()
     }
+    /// Duration of the last received picture in microseconds.
     pub fn frame_duration(&self) -> i64 {
         self.codec.out.duration
     }
+    /// Render the last received picture at coded resolution and coded orientation.
+    /// The host applies [`Track::rotation`](crate::Track::rotation) during display.
     pub fn render(&mut self, hdr: bool, delay: i64) -> Result<Frame> {
         self.codec.render_at(hdr, delay, None)
     }
-    /// Scale to the host's content box before rasterizing subtitles.
+    /// Render the last received picture at `size` (or coded resolution on `None`)
+    /// in coded orientation, rasterizing ASS subtitles at that size.
     pub fn render_at(&mut self, hdr: bool, delay: i64, size: Option<(u32, u32)>) -> Result<Frame> {
         self.codec.render_at(hdr, delay, size)
     }
@@ -523,7 +555,7 @@ impl VideoDecoder {
 /// Exclusive single-thread audio decoder producing interleaved `f32` samples
 /// at the rate and channel count it was opened with.
 ///
-/// `AudioDecoder` is `Send` and `!Sync`:
+/// `AudioDecoder` is `Send` and `!Sync`.
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
@@ -550,9 +582,9 @@ impl AudioDecoder {
     }
 }
 
-/// Single-owner decoder with one retained picture and one lookahead picture.
+/// Single-owner thumbnail decoder with one retained picture and one lookahead picture.
 ///
-/// `ThumbnailVideo` is `Send` and `!Sync`:
+/// `ThumbnailVideo` is `Send` and `!Sync`.
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
@@ -566,16 +598,20 @@ pub struct ThumbnailVideo {
 // video-only `Output` metadata (`held.pixels` is never populated for video).
 unsafe impl Send for ThumbnailVideo {}
 impl ThumbnailVideo {
+    /// Discard both the held picture and decoder state.
     pub fn flush(&mut self) {
         self.held = None;
         self.decoder.flush(false);
     }
+    /// Send a video packet from this decoder's track, or `None` to drain at EOF.
     pub fn send(&mut self, packet: Option<&Packet>) -> Result<()> {
         self.decoder.send(packet)
     }
+    /// Receive the next lookahead picture's presentation time in microseconds.
     pub fn receive(&mut self) -> Result<Option<i64>> {
         self.decoder.receive()
     }
+    /// Promote the last received picture into the held slot without copying pixels.
     pub fn hold(&mut self) -> Result<()> {
         ensure!(self.decoder.valid, "no decoded picture");
         self.held = Some(self.decoder.out);
@@ -585,7 +621,8 @@ impl ThumbnailVideo {
         unsafe { ffi::video_swap_picture(self.decoder.raw.as_ptr()) };
         Ok(())
     }
-    /// Render the held picture without consuming the lookahead or copying input pixels.
+    /// Render the held picture at `size`, baking stream rotation into the output
+    /// pixels without consuming the lookahead picture.
     pub fn render(&mut self, size: (u32, u32)) -> Result<Frame> {
         /// Restores the swapped `AVFrame` headers and lookahead metadata even on unwind.
         struct SwapGuard<'a> {

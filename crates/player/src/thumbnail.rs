@@ -1,7 +1,8 @@
 //! Independent, video-only seek previews. Use [`ThumbnailDecoder`] on your own
 //! thread for filmstrips or [`ThumbnailWorker`] for coalesced hover requests.
 //! Cache completed images or imported textures in the host, scoped to a source
-//! and track. Neither API changes the playback position.
+//! and track. Neither API changes the playback position. Every backend bakes
+//! stream rotation into the rendered thumbnail pixels.
 
 mod worker;
 pub use worker::{Cancellation, RequestId, ThumbnailResult, ThumbnailWorker, Wake};
@@ -197,9 +198,10 @@ impl ThumbnailBuilder {
     }
     /// Route fast requests to an aligned, pregenerated video track. Use the
     /// same location and another video ID for an embedded track. Accurate
-    /// requests always use the original input. The preview's headers, device
-    /// and threads are independent; its own preview track is ignored. Errors
-    /// are returned without silently fetching the full-resolution video.
+    /// requests always use the original input. The preview's headers, device,
+    /// and threads are configured independently, and its own preview track is
+    /// ignored. Errors return without silently fetching the full-resolution
+    /// video.
     pub fn preview_track(mut self, preview: ThumbnailBuilder) -> Self {
         self.preview = Some(preview.main);
         self

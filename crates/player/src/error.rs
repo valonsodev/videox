@@ -99,7 +99,7 @@ impl Error {
 pub struct MediaError(pub(crate) anyhow::Error);
 
 impl MediaError {
-    /// Whether FFmpeg rejected damaged media data, as opposed to a fatal failure.
+    /// Whether FFmpeg rejected damaged media data.
     #[must_use]
     pub fn is_invalid_data(&self) -> bool {
         self.0

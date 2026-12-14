@@ -1,3 +1,4 @@
+/// Re-export of the matching `wgpu` 31 crate.
 pub use ::wgpu31 as wgpu;
 
 macro_rules! descriptor {

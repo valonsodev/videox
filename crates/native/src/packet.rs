@@ -75,7 +75,7 @@ pub(crate) struct Origin {
 /// }
 /// ```
 ///
-/// `Packet` is `Send` (packets may be moved to a decoder thread) and `!Sync`:
+/// `Packet` is `Send` (packets can move to a decoder thread) and `!Sync`.
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
@@ -85,8 +85,11 @@ pub struct Packet {
     raw: AvPacket,
     pos: i64,
     origin: Origin,
+    /// Compressed payload size in bytes.
     pub size: usize,
+    /// Packet duration in microseconds, when known.
     pub duration: i64,
+    /// Whether this packet is marked as a keyframe.
     pub key: bool,
     /// Stream presentation time relative to the source origin, in microseconds.
     pub pts: Option<i64>,

@@ -1,9 +1,9 @@
 //! Video playback for applications that own their render loop.
 //!
-//! Open a file or URL with [`Player::open`] for CPU frames, or use
-//! [`Player::builder`] to pass a native device, HTTP headers or a wake
+//! Open a file or URL with [`Player::open`] for CPU RGBA frames, or use
+//! [`Player::builder`] to pass a native GPU device, HTTP headers, or a wake
 //! callback. Call [`Player::prepare_frame`] on redraw. Use [`thumbnail`] for
-//! previews that leave the playhead in place.
+//! seek previews that leave the playhead in place.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -16,14 +16,14 @@
 //!     println!("{}x{} at {} µs", frame.width, frame.height, frame.pts);
 //! }
 //! while let Some(event) = player.event() {
-//!     if let Event::Error(message) = event {
-//!         anyhow::bail!(message);
+//!     if let Event::Error(error) = event {
+//!         anyhow::bail!(error);
 //!     }
 //! }
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
-//! Track IDs are typed by kind, so an audio ID cannot select video:
+//! Track IDs are typed by kind, so an audio ID cannot select video.
 //!
 //! ```compile_fail
 //! # fn f(player: &mut wgpu_video::Player) {
@@ -41,7 +41,7 @@
 //! };
 //! ```
 //!
-//! Statistics and events may grow, so they cannot be built or matched exhaustively:
+//! Statistics and events can grow, so they cannot be built or matched exhaustively.
 //!
 //! ```compile_fail
 //! let _ = wgpu_video::PlaybackStats { frames: 0, ..Default::default() };
@@ -145,7 +145,9 @@ pub enum DecodePath {
 pub enum Event {
     /// A recoverable problem, such as a skipped corrupt packet.
     Warning(String),
-    /// Playback stopped and paused because of a fatal failure.
+    /// Playback stopped because of a fatal failure. The failed pipeline stays
+    /// paused, and [`Player::play`] and [`Player::step_forward`] do nothing
+    /// until a new pipeline starts, such as after a seek or reopening the player.
     Error(PlaybackError),
     /// The last frame was presented.
     Ended,
@@ -226,12 +228,17 @@ impl PlayerBuilder {
         self.config.device = device.into();
         self
     }
-    /// Request HDR output when the device and source support it. Defaults to `false`.
+    /// Request BT.2100 PQ HDR GPU output (`RGBA16F`) when the device and source
+    /// support it. Software RGBA fallbacks remain SDR. Defaults to `false`.
     pub fn hdr(mut self, hdr: bool) -> Self {
         self.config.hdr = hdr;
         self
     }
-    /// Decode audio and use the default output device as the clock. Defaults to `true`.
+    /// Select the first audio track and open the default audio output on startup.
+    /// Passing `false` skips initial audio selection and output creation. Calling
+    /// [`Player::select_audio`] with `Some(id)` or [`Player::select`] with an
+    /// audio track later lets the player open audio output asynchronously during
+    /// playback. Defaults to `true`.
     pub fn audio(mut self, audio: bool) -> Self {
         self.config.audio = audio;
         self
@@ -311,7 +318,7 @@ impl fmt::Debug for Player {
 }
 
 impl Player {
-    /// Open a file or URL with defaults: CPU frames and audio playback.
+    /// Open a file or URL with CPU RGBA frames and default audio playback.
     /// Equivalent to `Player::builder(location).open()`.
     pub fn open(location: impl Into<Location>) -> Result<Self, Error> {
         Self::builder(location).open()
@@ -524,13 +531,15 @@ impl Player {
     pub fn playing(&self) -> bool {
         self.state.running()
     }
-    /// Whether the last frame was presented. Cleared by [`play`](Self::play), which rewinds.
+    /// Whether the last frame was presented. On seekable sources, [`play`](Self::play) rewinds.
     #[must_use]
     pub fn ended(&self) -> bool {
         self.state.ended()
     }
-    /// Start or resume playback. After the end, restart from the beginning on
-    /// seekable sources; non-seekable sources stay ended.
+    /// Start or resume playback, cancelling any pending [`step_forward`](Self::step_forward).
+    /// After the end, restarts from the beginning on seekable sources while
+    /// non-seekable sources stay ended. After an [`Event::Error`], does nothing
+    /// until a new pipeline starts (such as after a seek or reopening).
     pub fn play(&mut self) {
         if self.cancel.is_none() {
             return;
@@ -572,7 +581,9 @@ impl Player {
                 .store((speed as f32).to_bits(), Ordering::Release);
         }
     }
-    /// Pause if playing and advance by one decoded video frame.
+    /// Pause if playing and advance by one decoded video frame. Calling
+    /// [`play`](Self::play) or restarting playback cancels a pending step. After
+    /// an [`Event::Error`], does nothing until a new pipeline starts.
     pub fn step_forward(&mut self) {
         if self.state.running() && !self.state.ended() {
             self.pause();
@@ -633,8 +644,10 @@ impl Player {
             .ok_or(Error::UnknownChapter(index))?;
         self.seek(Timestamp::from_micros(chapter.start.max(0)))
     }
-    /// Change the decoded streams, keeping the playhead. Fails without side
-    /// effects if any track is unknown.
+    /// Change the decoded streams while keeping the playhead. Fails without side
+    /// effects if any track is unknown. Selecting an audio track after opening
+    /// with `audio(false)` lets the player open audio output asynchronously
+    /// during playback.
     pub fn select(&mut self, selection: Selection) -> Result<(), Error> {
         selection.validate(&self.info)?;
         let target = self.time(Instant::now());
@@ -658,7 +671,9 @@ impl Player {
             ..self.selection
         })
     }
-    /// Switch audio track, or disable audio with `None`.
+    /// Switch the audio track, or disable audio with `None`. Passing `Some(id)`
+    /// after opening with `audio(false)` lets the player open audio output
+    /// asynchronously during playback.
     pub fn select_audio(&mut self, audio: Option<AudioTrackId>) -> Result<(), Error> {
         self.select(self.selection.with_audio(audio))
     }
@@ -713,8 +728,9 @@ impl Player {
     pub fn subtitle_delay(&self) -> SubtitleDelay {
         SubtitleDelay::from_micros(self.control.delay.load(Ordering::Acquire))
     }
-    /// Set the physical size of the video content box. The host chooses
-    /// the aspect ratio. None restores source resolution on subsequent renders.
+    /// Set the physical size of the coded video content box in `1..=16384`.
+    /// The host applies [`Track::rotation`] and aspect ratio during display.
+    /// Passing `None` restores source resolution on subsequent renders.
     pub fn set_output_size(&self, size: Option<(u32, u32)>) -> Result<(), Error> {
         let packed = if let Some((w, h)) = size {
             Error::size(w, h)?;
@@ -757,7 +773,7 @@ impl Player {
             self.restart(resume, Start::Replay);
         }
     }
-    /// Adaptive streaming renditions: video tracks with an advertised bitrate.
+    /// Adaptive streaming renditions for video tracks with an advertised bitrate.
     #[must_use]
     pub fn variants(&self) -> Vec<Variant> {
         self.raw_variants()
@@ -880,10 +896,12 @@ impl Player {
             }
         }
     }
-    /// Poll on the render thread. Retain the last texture on None. Associate
-    /// the returned ID with the host surface commit for report_presented.
-    /// Process worker messages and return the frame due at the predicted refresh.
-    /// Keep the previous image on `None` and drain [`Self::event`] in either case.
+    /// Poll on the render thread, process worker messages, and return the frame
+    /// due at the predicted refresh. Keep showing the previous image on `None`
+    /// and drain [`Self::event`] after each call. Associate the returned frame
+    /// ID with the surface commit for [`Self::report_presented`]. Frames use
+    /// coded orientation so the host applies [`Track::rotation`] and
+    /// [`Track::display_aspect`].
     pub fn prepare_frame(&mut self, timing: PresentationTiming) -> Option<(u64, FrameLease)> {
         self.cancel.as_ref()?;
         self.recover_output();

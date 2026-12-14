@@ -1,12 +1,15 @@
-//! Timing and adaptation policy. Media coordinates are signed microseconds.
+//! Presentation timing prediction, refresh cadence matching, and adaptive
+//! bitrate selection. Media coordinates use signed microseconds.
 #![forbid(unsafe_code)]
 
 use std::time::{Duration, Instant};
 
+/// Host display timing passed to [`Predictor::predict`] and playback frame selection.
 #[derive(Clone, Copy, Debug)]
 pub struct PresentationTiming {
-    /// Host estimate for the next visible refresh, if known.
+    /// Host estimate for the next visible refresh, when known.
     pub predicted: Option<Instant>,
+    /// Display refresh interval. Defaults to 60 Hz (`16.667 ms`).
     pub refresh: Duration,
 }
 impl Default for PresentationTiming {
@@ -17,16 +20,21 @@ impl Default for PresentationTiming {
         }
     }
 }
+/// Actual display presentation time reported for a previously prepared frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Feedback {
+    /// Frame identifier returned when the frame was prepared.
     pub id: u64,
+    /// Monotonic instant when the frame first became visible.
     pub presented: Instant,
 }
+/// Tracks host presentation latency and compares predicted and actual display times.
 #[derive(Default)]
 pub struct Predictor {
     latency: Option<Duration>,
     pending: std::collections::VecDeque<(u64, Instant, Instant, i64)>,
 }
+/// Signed difference `a - b` in microseconds.
 pub fn delta(a: Instant, b: Instant) -> i64 {
     if a >= b {
         a.duration_since(b).as_micros() as i64
@@ -34,10 +42,11 @@ pub fn delta(a: Instant, b: Instant) -> i64 {
         -(b.duration_since(a).as_micros() as i64)
     }
 }
-/// Select one frame per refresh when their periods nearly match. Small
-/// timestamp fluctuations around a refresh boundary otherwise cause a
-/// repeated frame followed by a drop. Choose the closest frame with a
-/// dead band around the midpoint to preserve cadence under clock jitter.
+/// Decide whether a frame at `pts` is due for `target`.
+///
+/// When `period` and `refresh` differ by at most 1 ms, selects the closest frame
+/// with a dead band up to 1.5 ms around the midpoint so clock jitter does not
+/// cause alternating repeats and drops. For other ratios, returns `pts <= target`.
 pub fn frame_due(pts: i64, target: i64, period: i64, refresh: Duration, replacing: bool) -> bool {
     let us = refresh.as_micros().min(i64::MAX as u128) as i64;
     if period <= 0 || us == 0 || period.abs_diff(us) > 1_000 {
@@ -49,19 +58,22 @@ pub fn frame_due(pts: i64, target: i64, period: i64, refresh: Duration, replacin
 }
 
 impl Predictor {
+    /// Predict the next presentation instant from host estimates or smoothed latency.
     pub fn predict(&self, now: Instant, t: PresentationTiming) -> Instant {
         t.predicted.filter(|p| *p >= now).unwrap_or_else(|| {
             now.checked_add(self.latency.unwrap_or(t.refresh))
                 .unwrap_or(now)
         })
     }
+    /// Record a prepared frame so later [`feedback`](Self::feedback) can measure latency.
     pub fn record(&mut self, id: u64, now: Instant, predicted: Instant, skew: i64) {
         if self.pending.len() >= 128 {
             self.pending.pop_front();
         }
         self.pending.push_back((id, now, predicted, skew));
     }
-    /// Returns prediction error and media skew at actual display time.
+    /// Match presentation feedback to a recorded frame, returning prediction error
+    /// and media skew at actual display time in microseconds.
     pub fn feedback(&mut self, f: Feedback) -> Option<(i64, i64)> {
         let i = self.pending.iter().position(|x| x.0 == f.id)?;
         let (_, now, pred, skew) = self.pending.remove(i)?;
@@ -75,14 +87,15 @@ impl Predictor {
     }
 }
 
-/// Throughput in bits/s, smoothed over download samples. A conservative
-/// upgrade requires three consecutive observations and enough buffered data.
+/// Smoothed download throughput estimator in bits per second. Upgrades require
+/// three consecutive observations with sufficient buffered duration.
 #[derive(Default)]
 pub struct Adaptive {
     bps: f64,
     up: usize,
 }
 impl Adaptive {
+    /// Update the smoothed throughput estimate from one completed read window.
     pub fn observe(&mut self, bytes: u64, elapsed: Duration) {
         if elapsed.is_zero() {
             return;
@@ -94,6 +107,8 @@ impl Adaptive {
             self.bps * 0.65 + sample * 0.35
         };
     }
+    /// Suggest a variant switch from `(track_id, bitrate_bps)` pairs, the current
+    /// track, and buffered duration. Returns `None` to stay on `current`.
     pub fn choose(
         &mut self,
         variants: &[(i32, i64)],

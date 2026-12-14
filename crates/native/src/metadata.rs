@@ -8,13 +8,20 @@ use crate::Source;
 use crate::ffi::RawInfo;
 use std::ffi::{CStr, c_char, c_int};
 
+/// Hardware or software decoder backend reported on a rendered frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderKind {
+    /// CPU software decoder.
     Software,
+    /// Vulkan Video hardware decoder.
     VulkanVideo,
+    /// NVIDIA NVDEC hardware decoder.
     Nvdec,
+    /// Linux VA-API hardware decoder.
     Vaapi,
+    /// Windows Direct3D 11 Video Acceleration decoder.
     D3d11va,
+    /// macOS VideoToolbox hardware decoder.
     VideoToolbox,
 }
 
@@ -31,23 +38,35 @@ impl DecoderKind {
     }
 }
 
-/// Original bit depth and FFmpeg colour identifiers, before conversion.
+/// Original bit depth and FFmpeg color identifiers before conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceColor {
+    /// Component bit depth reported by the decoder.
     pub depth: i32,
+    /// FFmpeg `AVColorPrimaries` value.
     pub primaries: i32,
+    /// FFmpeg `AVColorTransferCharacteristic` value.
     pub transfer: i32,
+    /// FFmpeg `AVColorSpace` matrix value.
     pub matrix: i32,
+    /// FFmpeg `AVColorRange` value.
     pub range: i32,
 }
 
+/// Kind of stream or entry reported in [`MediaInfo`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// Video stream.
     Video,
+    /// Audio stream.
     Audio,
+    /// Subtitle stream.
     Subtitle,
+    /// Embedded attachment such as a font.
     Attachment,
+    /// Chapter marker entry.
     Chapter,
+    /// Any other container stream kind.
     Other,
 }
 
@@ -64,25 +83,44 @@ impl Kind {
     }
 }
 
+/// Metadata for one stream or chapter reported by FFmpeg.
 #[derive(Debug, Clone)]
 pub struct Track {
+    /// Container stream index or chapter index.
     pub id: i32,
+    /// Entry kind.
     pub kind: Kind,
+    /// Coded width in pixels (`0` for non-video tracks).
     pub width: u32,
+    /// Coded height in pixels (`0` for non-video tracks).
     pub height: u32,
+    /// Sample aspect ratio numerator.
     pub sar_num: i32,
+    /// Sample aspect ratio denominator.
     pub sar_den: i32,
+    /// Clockwise display rotation in degrees (`0`, `90`, `180`, or `270`).
     pub rotation: i32,
+    /// Source component bit depth.
     pub depth: i32,
+    /// FFmpeg `AVColorPrimaries` value.
     pub primaries: i32,
+    /// FFmpeg `AVColorTransferCharacteristic` value.
     pub transfer: i32,
+    /// FFmpeg `AVColorSpace` matrix value.
     pub matrix: i32,
+    /// FFmpeg `AVColorRange` value.
     pub range: i32,
+    /// Start timestamp in microseconds (used for chapters).
     pub start: i64,
+    /// Duration in microseconds, when known.
     pub duration: i64,
+    /// Bitrate in bits per second, including parsed HLS `variant_bitrate` tags.
     pub bitrate: i64,
+    /// FFmpeg codec name.
     pub codec: String,
+    /// Language tag from stream metadata.
     pub language: String,
+    /// Title tag from stream or chapter metadata.
     pub title: String,
 }
 
@@ -106,17 +144,25 @@ impl Track {
     }
 }
 
+/// Container metadata, streams, and chapters probed from a [`Source`].
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
+    /// Container title metadata, if present.
     pub title: String,
+    /// FFmpeg demuxer format name.
     pub format: String,
+    /// Container duration in microseconds, when known.
     pub duration: Option<i64>,
+    /// Whether the input supports random-access seeking.
     pub seekable: bool,
+    /// Streams in container order.
     pub tracks: Vec<Track>,
+    /// Chapter entries in container order.
     pub chapters: Vec<Track>,
 }
 
 impl MediaInfo {
+    /// Stream index of the first track matching `kind`.
     pub fn first(&self, kind: Kind) -> Option<i32> {
         self.tracks.iter().find(|t| t.kind == kind).map(|t| t.id)
     }

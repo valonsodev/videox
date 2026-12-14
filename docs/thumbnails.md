@@ -1,21 +1,21 @@
 # Seek-bar thumbnails
 
-Use `wgpu_video::thumbnail` to preview a seekable file, HTTP resource or HLS VOD without moving the playhead. Creating a player starts no thumbnail work. `player.thumbnail_decoder()` takes a snapshot of the current video ID, native device and HTTP headers. It prefers hardware decoding on that device and supports software fallback. Create a new decoder after changing tracks or devices.
+Use `wgpu_video::thumbnail` to preview a seekable file, HTTP resource, or HLS VOD stream without moving the playhead. Opening a `Player` starts no thumbnail work. `player.thumbnail_decoder()` and `player.thumbnails()` copy the current location, video track ID, native device, and HTTP headers. The decoder prefers hardware decoding on that device and falls back to software decoding or CPU RGBA8 when needed. Create a fresh thumbnail decoder after switching tracks or replacing the graphics device.
 
 ```rust
 use std::time::Duration;
 use wgpu_video::thumbnail::{Size, ThumbnailRequest};
 
-// Once, on a loader thread. The first render can initialize GPU pipelines.
+// Run once on a loader thread. The first render initializes GPU pipelines.
 let mut decoder = player.thumbnail_decoder();
 decoder.prewarm(Duration::ZERO, Size::default())?;
 let mut previews = decoder.into_worker(wake)?;
 
-// On pointer movement. The UI never waits for a seek.
+// On pointer movement. The UI thread never blocks on a seek.
 let request = ThumbnailRequest::at(Duration::from_millis(42_500));
 let id = previews.request(request)?;
 
-// On redraw. Retain the previous texture if nothing is ready.
+// On redraw. Keep showing the previous texture when nothing new is ready.
 if let Some(done) = previews.poll().filter(|done| done.id == id) {
     let frame = done.result?;
     let actual_us = frame.pts;
@@ -23,18 +23,18 @@ if let Some(done) = previews.poll().filter(|done| done.id == id) {
     // Store the texture in your UI state.
 }
 
-// Optional, once the pointer settles.
+// Optional accurate pass once the pointer settles.
 let id = previews.request(request.accurate())?;
 
-// On pointer leave, hide the preview and invalidate unfinished work.
+// On pointer leave, hide the preview and discard unfinished work.
 previews.cancel();
 ```
 
-For lazy startup, omit `prewarm`. To warm up without a loader thread, send an initial `request` to the worker before the first hover and use the returned image. `open()` alone probes the original source without rendering. For standalone use, use `ThumbnailDecoder::new(url)` for CPU output or `ThumbnailDecoder::builder(url).device(output.native()).build()` for the bridge's device. With no device the output is packed SDR RGBA8. Software decoding defaults to four slice threads for parallel work within one picture. Call `.threads(std::num::NonZeroU16::MIN)` on the builder to limit CPU use. Codec and bitstream support determine the speedup.
+Skip `prewarm` for lazy startup. To warm up without a loader thread, submit an initial `request` to the worker before the first hover and display the returned image. Calling `open()` probes metadata without decoding or rendering a picture. For standalone previews without a player, call `ThumbnailDecoder::new(location)` for CPU output, or `ThumbnailDecoder::builder(location).device(output.native()).build()` for GPU output. Without a device, frames are packed SDR RGBA8. Software decoding defaults to 4 slice threads. Call `.threads(std::num::NonZeroU16::MIN)` to restrict CPU usage. Actual parallel speedup depends on the codec and bitstream.
 
-## Pregenerated previews
+## Pregenerated preview tracks
 
-For frequent scrubbing, supply a small seekable video whose timeline matches the original. The helper below makes a Matroska file of independent JPEG pictures from the first video's keyframes. It fits the images inside 240 × 135, preserves variable keyframe spacing and refuses to overwrite an existing file. Use an SDR source for this helper.
+For fast scrubbing on high-bitrate media, pass a smaller seekable video with a matching timeline. The helper script below builds a Matroska file containing independent JPEG pictures from the first video track's keyframes, fitted inside 240 by 135 while preserving variable keyframe spacing. It refuses to overwrite an existing output file and expects an SDR source.
 
 ```sh
 scripts/thumbnail-track.sh movie.mkv movie-previews.mkv
@@ -44,36 +44,35 @@ cargo run -p wgpu-video --example thumbnails -- movie.mkv movie-previews.mkv
 ```rust
 use wgpu_video::thumbnail::ThumbnailDecoder;
 
-let decoder = player.thumbnails()
+let decoder = player
+    .thumbnails()
     .preview_track(ThumbnailDecoder::builder("movie-previews.mkv"))
     .build();
 let mut previews = decoder.into_worker(wake)?;
 ```
 
-`Fast` now reads only the preview input. `Accurate` uses the original video. Both open independently on demand, so a failed preview returns an error without fetching the original. For an embedded preview stream, pass `ThumbnailDecoder::builder(url).video(preview_id)` to `preview_track`. Preview headers and device are configured separately. Supplying another URL never forwards the original's credentials. A remote preview uses additional bandwidth.
+`Precision::Fast` reads only the preview track, and `Precision::Accurate` reads the original video. Both inputs open lazily and independently, so a failed preview returns an error without fetching the original stream. For an embedded preview stream in the same file, pass `ThumbnailDecoder::builder(location).video(preview_id)` to `preview_track`. Preview headers, device, and thread count are configured on the preview builder itself so credentials from the main stream are never forwarded to another URL. A remote preview track uses extra bandwidth.
 
-## Reusing pictures and caching
+## Reusing pictures and host caching
 
-Fast requests landing on the same identifiable key packet automatically reuse the last decoded picture, including across output sizes. Each call still produces an independent frame lease. To skip rendering as well, call `prepare` on a loader thread, check `prepared.key()` against a host cache, and call `prepared.render()` only on a miss. Preparation can seek and read a compressed packet. Rendering resumes from that packet. The [headless example](../crates/player/examples/thumbnails.rs) shares a bounded cache between a filmstrip and an interactive worker via `prepare_with_cancel`.
+Fast requests landing on the same identifiable key packet reuse the held decoded picture automatically, even when the requested output size changes. Every call returns an independent `FrameLease`. To skip rendering on repeated hits as well, call `prepare` on a loader thread, check `prepared.key()` in a host cache, and call `prepared.render()` only on a miss. `prepare` can seek and read one compressed packet, and `render` continues from that packet. The [headless example](../crates/player/examples/thumbnails.rs) shares a bounded cache between a filmstrip and a worker via `prepare_with_cancel`.
 
-A `ThumbnailKey` includes the stream ID, packet PTS, file offset and resolved dimensions. Scope the cache to the source version, preview track and device. Accurate requests and packets lacking a reliable key return `None` and should be rendered normally. Cache CPU images, imported textures or atlas entries in the host. A 240 × 135 RGBA image uses 129,600 bytes before texture or allocator overhead. Bound retained textures to allow GPU slots to recycle.
+`ThumbnailKey` holds the `VideoTrackId`, packet `Timestamp`, byte offset, and resolved dimensions. Scope host caches to the source version, preview track, and device. Accurate requests and packets without a reliable key return `None` and should be rendered directly. Hosts can cache CPU images, imported textures, or atlas entries. A 240 by 135 RGBA image uses 129,600 bytes before texture allocator overhead. Bound retained GPU textures so underlying GPU slots can return to the pool.
 
-## Scheduling
+## Scheduling and cancellation
 
-One worker runs one provider call and keeps one replaceable pending position and one unread result. Fast requests finish during continuous dragging. A new position cancels outdated accurate work. Identical pending or active requests reuse their ID. IDs can be skipped. The wake callback runs outside the worker lock and can race cancellation, so always check `poll()`. Call `player.seek()` separately when the user commits.
+Each `ThumbnailWorker` runs one provider call at a time and holds one replaceable pending request and one unread result. Fast requests finish during continuous pointer movement so dragging does not starve previews. A new position replaces the pending request and cancels an active `Accurate` request. Submitting the same request that is already pending or active reuses its `RequestId`. Superseded IDs produce no completion. The wake callback runs outside the worker lock and can race `cancel()`, so always check `poll()`. Call `player.seek()` separately when the user commits a seek.
 
-## Precision
+## Precision, sizing, and rotation
 
-`Fast` returns the first decodable picture from a backward seek. Keyframe spacing can put it seconds from the pointer. `Accurate` decodes through the requested time and uses the next presentation timestamp to resolve variable frame durations. It returns the first or last available picture outside the video interval. Requests accept `Duration` or `Timestamp` and the actual frame PTS uses microseconds.
+`Precision::Fast` returns the first decodable picture after a backward seek, which can sit seconds from the target when keyframes are sparse. `Precision::Accurate` decodes through the target position and uses a lookahead picture to handle variable frame durations. Positions before the first picture or after the last return the nearest available picture. Requests accept `Duration` or `Timestamp`, and `FrameLease.pts` is in microseconds.
 
-## Sizing
+The default `Size::Fit(240, 135)` preserves display aspect ratio with no padding. `Size::Exact(w, h)` stretches to exact dimensions. `Size::Original` computes native dimensions adjusted for sample aspect ratio and rotation. Output dimensions must be in `1..=16384`.
 
-The default `Size::Fit(240, 135)` preserves display aspect ratio without padding. `Size::Exact(w, h)` stretches to the requested dimensions. `Size::Original` corrects the selected input's dimensions for non-square pixels and rotation. Dimensions are physical pixels in 1..=16384. Thumbnails exclude audio and subtitles.
+Thumbnails omit audio and subtitles and bake stream rotation into the rendered pixels on every backend (Vulkan, Direct3D 11, Metal, and CPU RGBA). Preview widgets can draw the resulting image upright without inspecting `Track::rotation`.
 
-## Prefetch
+## Prefetch and custom providers
 
-Run `decoder.extract(request)?` on your own thread in the order you want. Nearby accurate requests can share decoded pictures. `stats()` combines seeks, received pictures, renders and keyframe reuse across both inputs.
+For filmstrips, call `decoder.extract(request)?` on your own thread in ascending timestamp order so nearby accurate requests can reuse decoded pictures. `decoder.stats()` counts seeks, decoded frames, rendered frames, and keyframe reuse across both inputs.
 
-## Custom sources
-
-`ThumbnailWorker::with_provider(wake, move |request, cancel| { ... })` accepts a stateful provider returning `Result<T, E>` with `Send + 'static` output and error types. Return a sprite-sheet index, shared image or remote preview for sources that cannot seek. Check `cancel.is_cancelled()` between expensive steps, or call `decoder.extract_with_cancel(request, cancel)` inside a wrapper. Dropping the worker signals shutdown without waiting for a running provider.
+`ThumbnailWorker::with_provider(wake, move |request, cancel| { ... })` runs a custom stateful provider returning `Result<T, E>` where `T` and `E` are `Send + 'static`. Use it for sprite sheets, remote preview services, or host-side caching. Call `cancel.check()?` or inspect `cancel.is_cancelled()` between expensive steps, or pass `cancel` into `decoder.extract_with_cancel` or `decoder.prepare_with_cancel`. Dropping the worker signals cancellation and shutdown without blocking on an uncooperative provider thread.

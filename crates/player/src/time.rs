@@ -14,11 +14,11 @@ fn write_signed(f: &mut fmt::Formatter<'_>, us: i64) -> fmt::Result {
 
 /// A presentation time in microseconds relative to the source origin.
 ///
-/// Timestamps are signed because containers may place pictures before the
+/// Timestamps are signed because containers can place pictures before the
 /// origin. Durations convert losslessly up to `i64::MAX` microseconds and
 /// saturate beyond. Raw frame metadata such as
-/// [`FrameLease::pts`](crate::FrameLease) remains plain microseconds:
-/// wrap it with [`Timestamp::from_micros`].
+/// [`FrameLease::pts`](crate::FrameLease) stays in plain microseconds, which
+/// you can wrap with [`Timestamp::from_micros`].
 ///
 /// ```
 /// use std::time::Duration;
