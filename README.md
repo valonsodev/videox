@@ -33,10 +33,10 @@ Opening a source blocks while FFmpeg probes it, so move that call to a loader th
 
 ## Try it without a window
 
-From the repository root, generate a four-second test clip and run the [thumbnail example](crates/player/examples/thumbnails.rs). It builds a six-position filmstrip and prints the timestamps of fast and accurate previews.
+From the repository root, generate the synthetic test media and run the [thumbnail example](crates/player/examples/thumbnails.rs). It builds a six-position filmstrip and prints the timestamps of fast and accurate previews.
 
 ```sh
-scripts/thumbnails.sh
+cargo xtask fixtures --size 640x360
 cargo run --locked -p wgpu-video --example thumbnails -- fixtures/thumbnail.mp4
 ```
 
@@ -46,7 +46,7 @@ See the [playback guide](docs/playback.md) for controls, orientation, HDR, error
 
 | Host | GPU path | Current verification |
 | --- | --- | --- |
-| Linux (Wayland and X11) | Vulkan 1.3+ with two graphics queues or an internally synchronized shared queue. NVDEC on NVIDIA, Vulkan Video (H.264, HEVC, AV1, VP9) or VA-API on other adapters, rendered through `libplacebo`. | Arch Linux native builds, unit tests, doctests, ASan/UBSan C tests, loopback HTTP/HLS tests, and example builds pass CI. Earlier revisions passed NVIDIA probes with `wgpu` 30 and 31 on Wayland and XWayland. No GPU playback test has run on the current revision, and non-NVIDIA adapters need runtime hardware validation. |
+| Linux (Wayland and X11) | Vulkan 1.3+ with two graphics queues or an internally synchronized shared queue. NVDEC on NVIDIA, Vulkan Video (H.264, HEVC, AV1, VP9) or VA-API on other adapters, rendered through `libplacebo`. | Arch Linux native builds, unit tests, doctests, ASan/UBSan C tests, loopback HTTP/HLS tests, and example builds pass CI. On an NVIDIA RTX 3060 Ti (driver 620.85), the current revision passes `cargo xtask probe`, `validate --trace`, and `cuda-trace` with `wgpu` 30 and 31. NVDEC playback, HDR, thumbnails, concurrent players, and the shared queue run with zero host pixel transfers. Vulkan Video and VA-API on other adapters need runtime hardware validation. |
 | Windows | D3D11VA decode, `libplacebo` D3D11 render, shared DX12 texture and fence on the host adapter. `wgpu` 31 pools retired textures. `wgpu` 30 allocates a fresh texture per frame. | MSYS2 UCRT64 native builds, unit tests, DLL load checks, and example builds pass CI. DX12 runtime playback needs hardware validation. |
 | macOS | VideoToolbox IOSurface, Core Image, and Metal on the host device. | Native macOS builds, unit tests, and example builds pass CI. Metal runtime playback needs hardware validation. |
 
@@ -67,4 +67,4 @@ Normal playback delivers coded orientation so the host applies `Track::rotation`
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Review the licenses and build options of your native FFmpeg, `libass`, and `libplacebo` packages before distributing binaries. Fixture encoders run only inside the test scripts.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Review the licenses and build options of your native FFmpeg, `libass`, and `libplacebo` packages before distributing binaries. Fixture encoders run only inside `cargo xtask fixtures`.

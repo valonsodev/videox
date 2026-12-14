@@ -17,7 +17,7 @@ fn frame(p: &mut Player) -> FrameLease {
     }
 }
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn playback() {
     let path = std::path::Path::new("../../fixtures/main10.mkv");
     let mut p = Player::builder(path).audio(false).open().unwrap();
@@ -67,7 +67,7 @@ fn bad_input() {
     }
 }
 #[test]
-#[ignore = "run scripts/hls.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn hls() {
     let source =
         std::env::var("VIDEO_TEST_HLS").unwrap_or_else(|_| "../../fixtures/hls/master.m3u8".into());
@@ -100,7 +100,7 @@ fn hls() {
 }
 
 #[test]
-#[ignore = "run scripts/hdr.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn hdr_sdr_fallback() {
     let mut p = Player::builder("../../fixtures/hdr.mkv")
         .audio(false)
@@ -120,7 +120,7 @@ fn hdr_sdr_fallback() {
     );
 }
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn external_subtitles() {
     let mut p = Player::builder("../../fixtures/main10.mkv")
         .audio(false)
@@ -142,7 +142,7 @@ fn external_subtitles() {
     }
 }
 #[test]
-#[ignore = "run scripts/hls.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn hls_automatic() {
     let source =
         std::env::var("VIDEO_TEST_HLS").unwrap_or_else(|_| "../../fixtures/hls/master.m3u8".into());
@@ -158,7 +158,7 @@ fn hls_automatic() {
     assert_eq!(p.quality(), Quality::Auto);
 }
 #[test]
-#[ignore = "run scripts/network.py for a sliding playlist"]
+#[ignore = "run `cargo xtask network` for a sliding playlist"]
 fn live_window() {
     let Ok(source) = std::env::var("VIDEO_TEST_HLS") else {
         return;
@@ -205,7 +205,7 @@ fn live_window() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn decoder_rejects_invalid_stream_ids() {
     let source = Source::open("../../fixtures/main10.mkv").unwrap();
     let info = source.info();
@@ -219,7 +219,7 @@ fn decoder_rejects_invalid_stream_ids() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn resampled_audio() {
     let mut source = Source::open("../../fixtures/main10.mkv").unwrap();
     let audio = source.info().first(Kind::Audio).unwrap();
@@ -253,7 +253,7 @@ fn resampled_audio() {
 }
 
 #[test]
-#[ignore = "run scripts/hdr.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn replay_and_stale_feedback() {
     let mut p = Player::builder("../../fixtures/hdr.mkv")
         .audio(false)
@@ -309,7 +309,7 @@ fn replay_and_stale_feedback() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn subtitles_survive_seek_across_keyframe() {
     let mut p = Player::builder("../../fixtures/main10.mkv")
         .audio(false)
@@ -328,7 +328,7 @@ fn subtitles_survive_seek_across_keyframe() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn host_output_size_and_delay() {
     let mut p = Player::builder("../../fixtures/main10.mkv")
         .audio(false)
@@ -366,7 +366,7 @@ fn host_output_size_and_delay() {
 }
 
 #[test]
-#[ignore = "run scripts/network.py for HTTP without Range"]
+#[ignore = "run `cargo xtask network` for HTTP without Range"]
 fn no_range() {
     let Ok(url) = std::env::var("VIDEO_TEST_HLS") else {
         return;
@@ -410,7 +410,7 @@ fn no_range() {
 }
 
 #[test]
-#[ignore = "run scripts/hls.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn late_frames_skip_composition() {
     let mut p = Player::builder("../../fixtures/hls/variant0.m3u8")
         .audio(false)
@@ -429,7 +429,7 @@ fn late_frames_skip_composition() {
 }
 
 #[test]
-#[ignore = "run scripts/hls.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn damaged_packet_does_not_end_playback() {
     let mut p = Player::builder("../../fixtures/hls/damaged.avi")
         .audio(false)
@@ -457,7 +457,7 @@ fn damaged_packet_does_not_end_playback() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn rapid_seeks_still_play_to_eof() {
     let mut p = Player::builder("../../fixtures/main10.mkv")
         .audio(false)
@@ -499,7 +499,7 @@ fn rapid_seeks_still_play_to_eof() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh and scripts/formats.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn format_matrix() {
     let dir = std::path::Path::new("../../fixtures/formats");
     let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -574,7 +574,7 @@ fn format_matrix() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh and scripts/formats.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn controls_and_metadata() {
     // 1. Anamorphic SAR and rotation metadata display_aspect.
     let anamorphic = Source::open("../../fixtures/formats/anamorphic-16x9.mp4").unwrap();
@@ -666,7 +666,7 @@ fn controls_and_metadata() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh and scripts/formats.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn speed_changes_drop_no_frames() {
     for (label, refresh_us, interval_ms, speeds) in [
         (
@@ -864,7 +864,7 @@ fn speed_changes_drop_no_frames() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn step_backward_mid_frame_and_extreme_refresh() {
     let mut p = Player::builder("../../fixtures/main10.mkv")
         .audio(false)

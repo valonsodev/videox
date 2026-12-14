@@ -24,7 +24,7 @@ jobs:
           pacman -Syu --noconfirm --needed
           git curl rust llvm ffmpeg libplacebo libass alsa-lib
           vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu
-          python x264 x265
+          x264 x265
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
@@ -34,11 +34,7 @@ jobs:
           tool: cargo-nextest,cargo-llvm-cov
 
       - name: Generate synthetic test fixtures
-        run: >-
-          SIZE=640x360 scripts/fixture.sh
-          && scripts/formats.sh
-          && scripts/hdr.sh
-          && scripts/hls.sh
+        run: cargo xtask fixtures --size 640x360
 
       - name: Collect workspace coverage
         env:
@@ -47,7 +43,7 @@ jobs:
         run: |
           mkdir -p target/coverage
           cargo llvm-cov nextest \
-            --locked --workspace --all-features \
+            --locked --workspace --exclude xtask --all-features \
             --run-ignored all --no-fail-fast \
             --lcov --output-path target/coverage/lcov.info
           cargo llvm-cov report --html --output-dir target/coverage/html

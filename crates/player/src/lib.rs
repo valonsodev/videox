@@ -1084,7 +1084,7 @@ impl Drop for Player {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "run scripts/fixture.sh first"]
+    #[ignore = "run `cargo xtask fixtures` first"]
     fn fatal_error_freezes_the_clock_until_restart() {
         let mut p = Player::builder("../../fixtures/main10.mkv")
             .audio(false)
@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "run scripts/fixture.sh first"]
+    #[ignore = "run `cargo xtask fixtures` first"]
     fn audio_can_be_selected_after_opening_silently() {
         let mut p = Player::builder("../../fixtures/main10.mkv")
             .audio(false)
@@ -1126,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an active audio output and scripts/fixture.sh"]
+    #[ignore = "requires an active audio output and `cargo xtask fixtures`"]
     fn recover_audio_device() {
         if std::env::var_os("VIDEO_TEST_AUDIO").is_none() {
             return;

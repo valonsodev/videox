@@ -264,7 +264,7 @@ fn rgba(frame: FrameLease) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "run scripts/thumbnails.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn accurate_matches_linear_decode_and_reuses_lookahead() {
     let mut source = Source::open(VFR).unwrap();
     let id = source.info().first(Kind::Video).unwrap();
@@ -324,7 +324,7 @@ fn accurate_matches_linear_decode_and_reuses_lookahead() {
 }
 
 #[test]
-#[ignore = "run scripts/thumbnails.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn rotation_sizing_and_warmed_worker() {
     let mut decoder =
         ThumbnailDecoder::new(std::path::Path::new("../../fixtures/thumbnail-rotated.mp4"));
@@ -359,7 +359,7 @@ fn rotation_sizing_and_warmed_worker() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn previews_do_not_move_or_reconfigure_playback() {
     let path = "../../fixtures/main10.mkv";
     let mut player = Player::builder(path).audio(false).open().unwrap();
@@ -388,7 +388,7 @@ fn previews_do_not_move_or_reconfigure_playback() {
 }
 
 #[test]
-#[ignore = "run scripts/hdr.sh and scripts/hls.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn hdr_corruption_and_variant_selection() {
     let mut decoder = ThumbnailDecoder::new("../../fixtures/hdr.mkv");
     rgba(decoder.extract(accurate(320)).unwrap());
@@ -426,7 +426,7 @@ fn hdr_corruption_and_variant_selection() {
 }
 
 #[test]
-#[ignore = "run scripts/network.py for authenticated HTTP and HLS"]
+#[ignore = "run `cargo xtask network` for authenticated HTTP and HLS"]
 fn thumbnail_network() {
     let Ok(base) = std::env::var("VIDEO_TEST_THUMBNAIL") else {
         return;
@@ -507,7 +507,7 @@ fn cancel_interrupts_blocked_probe() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh and scripts/formats.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn thumbnail_formats() {
     let dir = std::path::Path::new("../../fixtures/formats");
     for path in std::fs::read_dir(dir).unwrap().map(|p| p.unwrap().path()) {
@@ -539,7 +539,7 @@ fn thumbnail_formats() {
 }
 
 #[test]
-#[ignore = "run scripts/thumbnails.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn prepared_keys_and_automatic_reuse() {
     let mut decoder = ThumbnailDecoder::new(VFR);
     let first = decoder.prepare(at(1100)).unwrap();
@@ -573,7 +573,7 @@ fn prepared_keys_and_automatic_reuse() {
 }
 
 #[test]
-#[ignore = "run scripts/thumbnails.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn preview_tracks_are_lazy_and_accurate_uses_original() {
     let preview = "../../fixtures/thumbnail-preview.mkv";
     let embedded = "../../fixtures/thumbnail-embedded.mkv";
@@ -617,7 +617,7 @@ fn preview_tracks_are_lazy_and_accurate_uses_original() {
 }
 
 #[test]
-#[ignore = "run scripts/fixture.sh first"]
+#[ignore = "run `cargo xtask fixtures` first"]
 fn slice_threads_match_single_thread_and_prewarm() {
     let path = "../../fixtures/main10.mkv";
     let mut single = ThumbnailDecoder::builder(path)

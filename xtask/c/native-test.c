@@ -13,7 +13,7 @@ static bool upload_stub(pl_gpu gpu, const struct pl_tex_transfer_params *params)
 static int read_result;
 static int read_stub(AVFormatContext *fmt, AVPacket *packet) { return read_result; }
 #define av_read_frame read_stub
-#include "../crates/native/src/media.c"
+#include "../../crates/native/src/media.c"
 #undef av_read_frame
 #undef pl_tex_upload
 #include <assert.h>

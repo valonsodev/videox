@@ -28,7 +28,7 @@ jobs:
           pacman -Syu --noconfirm --needed
           git curl rust ffmpeg libplacebo libass alsa-lib
           vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu
-          python x264 x265
+          x264 x265
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
@@ -46,7 +46,7 @@ jobs:
           cargo clippy --locked -p wgpu-video-wgpu --no-default-features --all-targets -- -D warnings
 
       - name: Check feature matrix and player independence
-        run: .github/scripts/feature-matrix.sh
+        run: cargo xtask features
 
       - name: Build documentation
         env:
@@ -55,14 +55,10 @@ jobs:
 
       - name: Verify packaged crate archives
         # A reused temporary registry can resolve an older archive at the same version.
-        run: cargo package --locked --workspace --all-features --target-dir "$(mktemp -d)"
+        run: cargo package --locked --workspace --exclude xtask --all-features --target-dir "$(mktemp -d)"
 
       - name: Generate synthetic test fixtures
-        run: >-
-          SIZE=640x360 scripts/fixture.sh
-          && scripts/formats.sh
-          && scripts/hdr.sh
-          && scripts/hls.sh
+        run: cargo xtask fixtures --size 640x360
 
       - name: Run test suite (nextest)
         run: cargo nextest run --locked --workspace --all-features --run-ignored all --no-fail-fast
@@ -71,10 +67,10 @@ jobs:
         run: cargo test --locked --workspace --all-features --doc
 
       - name: Run native C tests (ASan/UBSan)
-        run: scripts/native-test.sh
+        run: cargo xtask native-test
 
       - name: Run loopback HTTP/HLS tests
-        run: python3 scripts/network.py
+        run: cargo xtask network
 
   macos:
     name: macOS
@@ -87,7 +83,7 @@ jobs:
         with:
           prefix-key: macos
       - name: Check feature matrix and player independence
-        run: .github/scripts/feature-matrix.sh
+        run: cargo xtask features
       - name: Build workspace and examples
         run: cargo build --locked --workspace --all-features --examples
       - name: Run tests
@@ -138,7 +134,7 @@ jobs:
       - name: Check feature matrix and player independence
         run: |
           export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
-          .github/scripts/feature-matrix.sh --check-only
+          cargo xtask features --check-only
 
       - name: Build workspace and examples
         run: |
@@ -190,4 +186,4 @@ jobs:
         with:
           tool: cargo-semver-checks
       - name: Run cargo-semver-checks when baseline exists
-        run: .github/scripts/semver-check.sh
+        run: cargo xtask semver

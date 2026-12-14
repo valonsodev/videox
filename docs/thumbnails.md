@@ -34,10 +34,10 @@ Skip `prewarm` for lazy startup. To warm up without a loader thread, submit an i
 
 ## Pregenerated preview tracks
 
-For fast scrubbing on high-bitrate media, pass a smaller seekable video with a matching timeline. The helper script below builds a Matroska file containing independent JPEG pictures from the first video track's keyframes, fitted inside 240 by 135 while preserving variable keyframe spacing. It refuses to overwrite an existing output file and expects an SDR source.
+For fast scrubbing on high-bitrate media, pass a smaller seekable video with a matching timeline. The xtask below builds a Matroska file containing independent JPEG pictures from the first video track's keyframes, fitted inside 240 by 135 while preserving variable keyframe spacing. It refuses to overwrite an existing output file and expects an SDR source.
 
 ```sh
-scripts/thumbnail-track.sh movie.mkv movie-previews.mkv
+cargo xtask thumbnail-track movie.mkv movie-previews.mkv
 cargo run -p wgpu-video --example thumbnails -- movie.mkv movie-previews.mkv
 ```
 

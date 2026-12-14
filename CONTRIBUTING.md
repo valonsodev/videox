@@ -12,22 +12,19 @@ Run these commands from the repository root. Pass a clean temporary target direc
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p wgpu-video-wgpu --no-default-features --all-targets -- -D warnings
-.github/scripts/feature-matrix.sh
+cargo xtask features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
-cargo package --locked --workspace --all-features --target-dir "$(mktemp -d)"
+cargo package --locked --workspace --exclude xtask --all-features --target-dir "$(mktemp -d)"
 ```
 
 On Linux, generate the synthetic fixtures and run the full media, doctest, sanitizer, and loopback network suites. Keep generated files under `fixtures/` and `target/` out of commits.
 
 ```sh
-SIZE=640x360 scripts/fixture.sh
-scripts/formats.sh
-scripts/hdr.sh
-scripts/hls.sh
+cargo xtask fixtures --size 640x360
 cargo test --locked --workspace --all-features -- --include-ignored
 cargo test --locked --workspace --all-features --doc
-scripts/native-test.sh
-python3 scripts/network.py
+cargo xtask native-test
+cargo xtask network
 ```
 
 CI also runs these tools. The semver check skips crates that have no published crates.io release or matching git tag yet.
@@ -35,7 +32,7 @@ CI also runs these tools. The semver check skips crates that have no published c
 ```sh
 cargo nextest run --locked --workspace --all-features --run-ignored all
 cargo deny --locked --all-features check
-.github/scripts/semver-check.sh
+cargo xtask semver
 ```
 
 On Windows with MSYS2 UCRT64, run the DLL preflight script if a test executable exits with `0xc0000135`.
@@ -43,6 +40,8 @@ On Windows with MSYS2 UCRT64, run the DLL preflight script if a test executable 
 ```sh
 .github/scripts/check-windows-dlls.sh --verbose
 ```
+
+Run `cargo xtask help` to list every development task. On a machine with a hardware decoder, run the GPU probes described in [docs/build.md](docs/build.md#gpu-probes) before changing interop, synchronization, or decoder selection.
 
 ## Manual release workflow
 
@@ -52,7 +51,7 @@ Releases are triggered manually from GitHub Actions. No workflow publishes crate
 2. Verify local packaging and dry-run publication against a fresh temporary target directory so stale same-version archives cannot mask packaging regressions.
 
 ```sh
-cargo package --locked --workspace --all-features --target-dir "$(mktemp -d)"
+cargo package --locked --workspace --exclude xtask --all-features --target-dir "$(mktemp -d)"
 cargo publish --dry-run --locked --workspace --all-features --target-dir "$(mktemp -d)"
 ```
 
