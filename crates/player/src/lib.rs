@@ -25,10 +25,12 @@ pub use wgpu_video_gpu::*;
 pub use wgpu_video_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
 
 mod audio;
+mod state;
 pub mod thumbnail;
 mod worker;
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
+use state::{Clock, Finish, Resume, State};
 use std::{
     collections::VecDeque,
     sync::{
@@ -127,14 +129,8 @@ pub struct Player {
     rx: Receiver<FrameLease>,
     messages: Receiver<Message>,
     events: VecDeque<Event>,
-    anchor: (Instant, i64),
-    speed: f64,
-    step_once: bool,
-    stepped: bool,
-    running: bool,
-    ready: bool,
-    eof: bool,
-    ended: bool,
+    clock: Clock,
+    state: State,
     next: Option<FrameLease>,
     predictor: Predictor,
     stats: PlaybackStats,
@@ -143,9 +139,9 @@ pub struct Player {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Player {
-    /// Opens and probes the source synchronously. Call on a loader thread for
-    /// network sources. Decoding, seeking and subsequent reads are asynchronous.
     /// Probe the source synchronously and create a paused player with CPU output.
+    /// Call on a loader thread for network sources. Decoding, seeking and
+    /// subsequent reads are asynchronous.
     pub fn open(url: &str) -> Result<Self> {
         Self::with_options(url, Options::default())
     }
@@ -195,14 +191,8 @@ impl Player {
             rx: bounded(1).1,
             messages: bounded(1).1,
             events,
-            anchor: (Instant::now(), 0),
-            speed: 1.0,
-            step_once: false,
-            stepped: false,
-            running: false,
-            ready: false,
-            eof: false,
-            ended: false,
+            clock: Clock::new(Instant::now()),
+            state: State::default(),
             next: None,
             predictor: Predictor::default(),
             stats: PlaybackStats::default(),
@@ -227,13 +217,9 @@ impl Player {
         self.cancel.take();
         self.sound.invalidate_clock();
         self.next = None;
-        self.step_once = false;
-        self.stepped = false;
-        self.ready = false;
-        self.eof = false;
-        self.ended = false;
+        self.state.restart();
         self.last_end = target;
-        self.anchor = (Instant::now(), target);
+        self.clock.set(Instant::now(), target);
         self.predictor = Predictor::default();
         let (cancel, stop) = bounded(0);
         self.cancel = Some(cancel);
@@ -296,67 +282,57 @@ impl Player {
         self.events.pop_front()
     }
     pub fn playing(&self) -> bool {
-        self.running
+        self.state.running()
     }
     pub fn ended(&self) -> bool {
-        self.ended
+        self.state.ended()
     }
     pub fn play(&mut self) {
-        if self.ended && self.info.seekable {
-            self.restart(0, Start::Seek)
-        } else if self.stepped && self.info.seekable {
-            self.restart(self.anchor.1.max(0), Start::Seek)
+        match self.state.resume(self.info.seekable) {
+            Resume::InPlace => {}
+            Resume::Rewind => self.restart(0, Start::Seek),
+            Resume::Resync => self.restart(self.clock.position().max(0), Start::Seek),
         }
-        if !self.running {
-            self.anchor.0 = Instant::now();
-            self.running = true;
-            self.sound.playing.store(self.ready, Ordering::Release)
+        if self.state.play() {
+            self.clock.rebase(Instant::now());
+            self.sound
+                .playing
+                .store(self.state.ready(), Ordering::Release)
         }
     }
     pub fn pause(&mut self) {
         let now = Instant::now();
-        self.anchor = (now, self.time(now));
-        self.running = false;
-        self.step_once = false;
+        self.clock.set(now, self.time(now));
+        self.state.pause();
         self.sound.playing.store(false, Ordering::SeqCst);
         self.sound.invalidate_clock();
     }
     pub fn speed(&self) -> f64 {
-        self.speed
+        self.clock.speed
     }
     /// Clamp finite playback rates to 0.25 through 4.0. Ignore nonfinite rates.
     pub fn set_speed(&mut self, speed: f64) {
-        if !speed.is_finite() {
-            return;
-        }
-        let speed = speed.clamp(0.25, 4.0);
-        if (self.speed - speed).abs() < 1e-4 {
-            return;
-        }
         let now = Instant::now();
-        self.anchor = (now, self.time(now));
-        self.speed = speed;
-        self.sound
-            .speed
-            .store((speed as f32).to_bits(), Ordering::Release);
+        if let Some(speed) = self.clock.set_speed(now, self.time(now), speed) {
+            self.sound
+                .speed
+                .store((speed as f32).to_bits(), Ordering::Release);
+        }
     }
     /// Pause if playing and advance by one decoded video frame.
     pub fn step_forward(&mut self) {
-        if self.ended {
-            return;
-        }
-        if self.running {
+        if self.state.running() && !self.state.ended() {
             self.pause();
         }
-        self.step_once = true;
+        self.state.step();
     }
     /// Pause if playing and step back by one video frame duration.
     pub fn step_backward(&mut self) -> Result<()> {
         ensure!(self.info.seekable, "input is not seekable");
-        if self.running {
+        if self.state.running() {
             self.pause();
         }
-        let now_pts = self.anchor.1.max(0);
+        let now_pts = self.clock.position().max(0);
         let frame_us = (self.last_end - now_pts).clamp(16_000, 100_000);
         let target = now_pts.saturating_sub(frame_us + 2_000);
         self.restart(target, Start::Seek);
@@ -469,7 +445,7 @@ impl Player {
             self.restart(target, Start::Seek);
         } else {
             // A predicted refresh may have selected a frame ahead of the clock.
-            let resume = if self.running && self.ready {
+            let resume = if self.state.advancing() {
                 target.max(self.last_end)
             } else {
                 target
@@ -520,16 +496,13 @@ impl Player {
         }
         Ok(())
     }
-    fn monotonic_time(&self, t: Instant) -> i64 {
-        (self.anchor.1 + (delta(t, self.anchor.0) as f64 * self.speed).round() as i64).max(0)
-    }
     fn time(&self, t: Instant) -> i64 {
-        if !self.running || !self.ready {
-            return self.anchor.1;
+        if !self.state.advancing() {
+            return self.clock.position();
         }
         self.sound
             .time(t)
-            .map_or_else(|| self.monotonic_time(t), |pts| pts.max(0))
+            .map_or_else(|| self.clock.monotonic(t), |pts| pts.max(0))
     }
     pub fn position(&self) -> Duration {
         Duration::from_micros(self.time(Instant::now()).max(0) as u64)
@@ -537,7 +510,7 @@ impl Player {
     // Let video continue on the monotonic clock while a failed audio
     // output is replaced. Opening a default device can block for seconds.
     fn recover_output(&mut self) {
-        if !self.options.audio || self.ended {
+        if !self.options.audio || self.state.ended() {
             return;
         }
         if self.sink.is_some() && self.sound.failed.load(Ordering::Acquire) {
@@ -563,7 +536,7 @@ impl Player {
         }
         if self.sink.is_none()
             && self.selection.audio >= 0
-            && self.running
+            && self.state.running()
             && Instant::now() >= self.retry_audio
         {
             let sound = self.sound.clone();
@@ -601,58 +574,64 @@ impl Player {
                     self.pause();
                 }
                 Message::Variant(id) => {
-                    if self.running
+                    if self.state.running()
                         && self.quality == Quality::Auto
                         && self.drain.load(Ordering::Acquire) < 0
                     {
                         let _ = self.switch(id);
                     }
                 }
-                Message::End => self.eof = true,
+                Message::End => self.state.end_of_input(),
             }
         }
         let now = Instant::now();
         if self.next.is_none() {
             self.next = self.rx.try_recv().ok()
         }
-        let starting = !self.ready;
-        if starting && let Some(first) = &self.next {
-            self.ready = true;
-            self.anchor = (now, first.pts.max(0));
-            self.sound.playing.store(self.running, Ordering::Release);
+        let starting = !self.state.ready();
+        if starting
+            && let Some(first) = &self.next
+            && self.state.first_frame()
+        {
+            self.clock.set(now, first.pts.max(0));
+            self.sound
+                .playing
+                .store(self.state.running(), Ordering::Release);
         }
         let audio = self.sound.clock(now);
         self.stats.audio_clock = audio.is_some();
-        if self.running
+        if self.state.running()
             && let Some((audio_pts, _)) = audio
         {
-            self.anchor = (now, audio_pts)
+            self.clock.set(now, audio_pts)
         }
         let predicted = self.predictor.predict(now, timing);
-        let (target, active_speed) = if !self.running || !self.ready {
-            (self.anchor.1, self.speed)
+        let (target, active_speed) = if !self.state.advancing() {
+            (self.clock.position(), self.clock.speed)
         } else if let Some((pts, sp)) = self.sound.clock(predicted) {
             (pts.max(0), sp)
         } else {
-            (self.monotonic_time(predicted), self.speed)
+            (self.clock.monotonic(predicted), self.clock.speed)
         };
-        if self.ready && self.running {
-            let playhead = audio.map_or_else(|| self.monotonic_time(now), |(pts, _)| pts.max(0));
+        if self.state.advancing() {
+            let playhead = audio.map_or_else(|| self.clock.monotonic(now), |(pts, _)| pts.max(0));
             self.control.playhead.store(playhead, Ordering::Release);
         }
         let mut due = None;
-        let step_once = self.step_once && !self.running && !starting;
-        if step_once && let Some(next) = self.next.take() {
-            self.step_once = false;
-            self.stepped = true;
-            self.anchor = (now, next.pts.max(0));
+        let running = self.state.running();
+        if self.state.step_pending()
+            && !starting
+            && let Some(next) = self.next.take()
+        {
+            self.state.stepped();
+            self.clock.set(now, next.pts.max(0));
             due = Some(next);
             self.next = self.rx.try_recv().ok();
         } else {
             let scaled_refresh =
                 Duration::from_secs_f64(timing.refresh.as_secs_f64() * active_speed);
             while self.next.as_ref().is_some_and(|f| {
-                if starting || !self.running {
+                if starting || !running {
                     return due.is_none() && f.pts <= target;
                 }
                 wgpu_video_core::frame_due(f.pts, target, f.duration, scaled_refresh, due.is_some())
@@ -665,19 +644,22 @@ impl Player {
             }
         }
         self.stats.queued = self.rx.len() + usize::from(self.next.is_some());
-        if self.eof
-            && self.stats.queued == 0
-            && due.is_none()
-            && !self.ended
-            && (self.time(now) >= self.last_end || self.step_once)
-        {
-            if self.drain.load(Ordering::Acquire) >= 0 {
+        let idle = self.stats.queued == 0 && due.is_none();
+        match self.state.finish(
+            idle,
+            idle && self.time(now) >= self.last_end,
+            self.drain.load(Ordering::Acquire) >= 0,
+        ) {
+            Finish::No => {}
+            Finish::Drain => {
                 self.restart(self.last_end, Start::Drain);
                 return None;
             }
-            self.pause();
-            self.ended = true;
-            self.events.push_back(Event::Ended);
+            Finish::End => {
+                self.pause();
+                self.state.end();
+                self.events.push_back(Event::Ended);
+            }
         }
         let f = due?;
         self.last_end = f.pts + f.duration.max(1);
@@ -713,7 +695,7 @@ impl Player {
     }
     /// Return the next redraw time. Worker wakeups can request an earlier redraw.
     pub fn next_deadline(&self, timing: PresentationTiming) -> Option<Instant> {
-        if !self.running || !self.ready {
+        if !self.state.advancing() {
             return None;
         }
         let now = Instant::now();
@@ -722,11 +704,11 @@ impl Player {
         let (media, active_speed) = self
             .sound
             .clock(predicted)
-            .unwrap_or_else(|| (self.monotonic_time(predicted), self.speed));
+            .unwrap_or_else(|| (self.clock.monotonic(predicted), self.clock.speed));
         let remaining = (pts - media).max(0) as f64;
         // Use the faster of current speaker speed and newly requested speed so
         // we never oversleep across a pending speed transition.
-        let rate = active_speed.max(self.speed);
+        let rate = active_speed.max(self.clock.speed);
         let wait_us = (remaining / rate).clamp(1000.0, 100_000.0) as u64;
         Some(now + Duration::from_micros(wait_us))
     }
