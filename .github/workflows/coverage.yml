@@ -1,0 +1,68 @@
+name: Coverage
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  coverage:
+    name: LLVM Coverage (Linux)
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install native dependencies, Rust and LLVM tools
+        run: >-
+          pacman -Syu --noconfirm --needed
+          git curl rust llvm ffmpeg libplacebo libass alsa-lib
+          vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu
+          python x264 x265
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: linux-coverage
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-llvm-cov
+
+      - name: Generate synthetic test fixtures
+        run: >-
+          SIZE=640x360 scripts/fixture.sh
+          && scripts/formats.sh
+          && scripts/hdr.sh
+          && scripts/hls.sh
+
+      - name: Collect workspace coverage
+        env:
+          LLVM_COV: /usr/bin/llvm-cov
+          LLVM_PROFDATA: /usr/bin/llvm-profdata
+        run: |
+          mkdir -p target/coverage
+          cargo llvm-cov nextest \
+            --locked --workspace --all-features \
+            --run-ignored all --no-fail-fast \
+            --lcov --output-path target/coverage/lcov.info
+          cargo llvm-cov report --html --output-dir target/coverage/html
+          {
+            echo "### Workspace LLVM coverage summary"
+            echo '```text'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-linux
+          path: |
+            target/coverage/lcov.info
+            target/coverage/html
+          retention-days: 14

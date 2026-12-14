@@ -1,0 +1,44 @@
+name: Release PR
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-pr-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-pr:
+    name: Prepare draft release PR
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install native build dependencies and Rust
+        run: >-
+          pacman -Syu --noconfirm --needed
+          git curl rust ffmpeg libplacebo libass alsa-lib
+          vulkan-headers vulkan-icd-loader
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: linux-release-pr
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: release-plz,cargo-semver-checks
+
+      - name: Open or update draft release PR
+        env:
+          # Optional PAT/App token allows CI workflows to trigger on the PR.
+          # Falls back to GITHUB_TOKEN with zero required setup.
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
+        run: release-plz release-pr --git-token "$GITHUB_TOKEN"

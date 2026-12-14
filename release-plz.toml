@@ -1,0 +1,29 @@
+# release-plz prepares the version PR. The manual release workflow uses Cargo.
+[workspace]
+dependencies_update = false
+pr_draft = true
+semver_check = true
+changelog_update = false
+publish = false
+git_tag_enable = false
+git_release_enable = false
+
+[[package]]
+name = "wgpu-video"
+version_group = "wgpu-video"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = ["wgpu-video-core", "wgpu-video-native", "wgpu-video-wgpu"]
+
+[[package]]
+name = "wgpu-video-core"
+version_group = "wgpu-video"
+
+[[package]]
+name = "wgpu-video-native"
+version_group = "wgpu-video"
+
+[[package]]
+name = "wgpu-video-wgpu"
+version_group = "wgpu-video"
+semver_check_features = [["wgpu30"], ["wgpu31"], ["wgpu30", "wgpu31"]]

@@ -1,0 +1,60 @@
+name: Benchmarks (CPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: Synthetic benchmark clip resolution
+        type: choice
+        default: 640x360
+        options:
+          - 640x360
+          - 1280x720
+          - 1920x1080
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  thumbnail-cpu:
+    name: Headless CPU thumbnail benchmarks
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install native dependencies and Rust
+        run: >-
+          pacman -Syu --noconfirm --needed
+          git rust ffmpeg libplacebo libass alsa-lib
+          vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu
+          python x264 x265
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: linux-bench
+
+      - name: Generate synthetic benchmark clip
+        env:
+          SIZE: ${{ inputs.size }}
+        run: scripts/bench-media.sh
+
+      - name: Run headless CPU thumbnail benchmark suite
+        shell: bash
+        run: |
+          mkdir -p target/benchmarks
+          python3 scripts/thumbnail-bench.py fixtures/bench-24.mkv | tee target/benchmarks/thumbnail-cpu.txt
+          {
+            echo "### Headless CPU thumbnail benchmarks (${{ inputs.size }})"
+            echo '```text'
+            cat target/benchmarks/thumbnail-cpu.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark output
+        uses: actions/upload-artifact@v4
+        with:
+          name: thumbnail-cpu-bench-${{ inputs.size }}
+          path: target/benchmarks/thumbnail-cpu.txt
+          retention-days: 30

@@ -1,30 +1,99 @@
-name: Playback
-on: [push, pull_request]
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   linux:
+    name: Linux (Arch)
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
-      - run: pacman -Syu --noconfirm --needed git rust ffmpeg libplacebo libass alsa-lib vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu python x264 x265
+      - name: Install native dependencies and Rust
+        run: >-
+          pacman -Syu --noconfirm --needed
+          git curl rust ffmpeg libplacebo libass alsa-lib
+          vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu
+          python x264 x265
       - uses: actions/checkout@v4
-      - run: cargo fmt --all --check && rustfmt --edition 2024 --check crates/bridge/*.rs
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Check player independence
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: linux-arch
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
         run: |
-          cargo tree --locked -p wgpu-video --prefix none > deps.txt
-          if grep -E '^(egui|wgpu|winit|zgui|iced|gpui|bevy) v' deps.txt; then exit 1; fi
-      - run: SIZE=640x360 scripts/fixture.sh && scripts/formats.sh && scripts/hdr.sh && scripts/hls.sh
-      - run: cargo test --locked --workspace -- --include-ignored
-      - run: scripts/native-test.sh
-      - run: python3 scripts/network.py
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p wgpu-video-wgpu --no-default-features --all-targets -- -D warnings
+
+      - name: Check feature matrix and player independence
+        run: .github/scripts/feature-matrix.sh
+
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --all-features --no-deps
+
+      - name: Verify packaged crate archives
+        run: cargo package --locked --workspace --all-features
+
+      - name: Generate synthetic test fixtures
+        run: >-
+          SIZE=640x360 scripts/fixture.sh
+          && scripts/formats.sh
+          && scripts/hdr.sh
+          && scripts/hls.sh
+
+      - name: Run test suite (nextest)
+        run: cargo nextest run --locked --workspace --all-features --run-ignored all --no-fail-fast
+
+      - name: Run documentation tests
+        run: cargo test --locked --workspace --all-features --doc
+
+      - name: Run native C tests (ASan/UBSan)
+        run: scripts/native-test.sh
+
+      - name: Run loopback HTTP/HLS tests
+        run: python3 scripts/network.py
+
   macos:
+    name: macOS
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: brew install pkgconf ffmpeg libass
-      - run: cargo build --locked --workspace --examples
-      - run: cargo test --locked --workspace
+      - name: Install native dependencies
+        run: brew install pkgconf ffmpeg libass
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: macos
+      - name: Check feature matrix and player independence
+        run: .github/scripts/feature-matrix.sh
+      - name: Build workspace and examples
+        run: cargo build --locked --workspace --all-features --examples
+      - name: Run tests
+        run: cargo test --locked --workspace --all-features
+
   windows:
+    name: Windows (MSYS2 UCRT64)
     runs-on: windows-latest
     defaults:
       run:
@@ -42,5 +111,81 @@ jobs:
             mingw-w64-ucrt-x86_64-ffmpeg
             mingw-w64-ucrt-x86_64-libass
             mingw-w64-ucrt-x86_64-libplacebo
-      - run: cargo build --locked --workspace --examples
-      - run: cargo test --locked --workspace
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-opencl-icd
+            mingw-w64-ucrt-x86_64-ntldd
+
+      - name: Configure UCRT64 runtime DLL search path
+        run: |
+          rust_target_libdir=$(cygpath -w "$(rustc --print target-libdir)")
+          ucrt_bin=$(cygpath -w /ucrt64/bin)
+          {
+            echo "$ucrt_bin"
+            echo "$rust_target_libdir"
+          } >> "$GITHUB_PATH"
+          echo "Added to GITHUB_PATH:"
+          echo "  $ucrt_bin"
+          echo "  $rust_target_libdir"
+
+      - name: Check feature matrix and player independence
+        run: |
+          export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
+          .github/scripts/feature-matrix.sh --check-only
+
+      - name: Build workspace and examples
+        run: |
+          export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
+          cargo build --locked --workspace --all-features --examples
+
+      - name: Compile tests and run DLL preflight
+        run: |
+          export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
+          cargo test --locked --workspace --all-features --no-run
+          .github/scripts/check-windows-dlls.sh
+
+      - name: Run tests across workspace and wgpu feature combinations
+        run: |
+          export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
+          cargo test --locked --workspace --all-features
+          cargo test --locked -p wgpu-video-wgpu --no-default-features --lib
+          cargo test --locked -p wgpu-video-wgpu --no-default-features --features wgpu30 --lib
+          cargo test --locked -p wgpu-video-wgpu --no-default-features --features wgpu31 --lib
+
+      - name: Diagnose Windows DLL resolution on failure
+        if: failure()
+        run: |
+          export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
+          .github/scripts/check-windows-dlls.sh --verbose
+
+  deny:
+    name: Dependency policy (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Run cargo-deny
+        run: cargo deny --locked --all-features check
+
+  semver:
+    name: Semver compatibility
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install native build dependencies and Rust
+        run: >-
+          pacman -Syu --noconfirm --needed
+          git curl rust ffmpeg libplacebo libass alsa-lib
+          vulkan-headers vulkan-icd-loader
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: linux-semver
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: Run cargo-semver-checks when baseline exists
+        run: .github/scripts/semver-check.sh

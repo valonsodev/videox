@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Release action
+        type: choice
+        default: dry-run
+        options:
+          - dry-run
+          - github-release-only
+          - publish-crates-io
+      confirm:
+        description: Enter the exact version tag (such as v0.1.0) to tag or publish
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-execute
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    environment: ${{ inputs.mode == 'dry-run' && 'preview' || 'release' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Install build dependencies
+        run: >-
+          pacman -Syu --noconfirm --needed
+          git github-cli rust ffmpeg libplacebo libass alsa-lib
+          vulkan-headers vulkan-icd-loader python
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the workspace release
+        id: plan
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if [[ "$MODE" != dry-run && ("$GITHUB_REF" != refs/heads/main || "$CONFIRM" != "v$version") ]]; then
+            echo "Select main and confirm v$version to release this commit." >&2
+            exit 1
+          fi
+          cargo publish --locked --workspace --all-features --dry-run
+      - name: Publish the four crates
+        if: inputs.mode == 'publish-crates-io'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          test -n "$CARGO_REGISTRY_TOKEN" || { echo 'Set CARGO_REGISTRY_TOKEN in the release environment.' >&2; exit 1; }
+          cargo publish --locked --workspace --all-features
+      - name: Prepare the draft GitHub release
+        if: inputs.mode == 'github-release-only' || inputs.mode == 'publish-crates-io'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --title "wgpu-video $TAG" --generate-notes
