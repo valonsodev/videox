@@ -21,8 +21,8 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
-pub use wgpu_video_gpu::*;
 pub use wgpu_video_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
+pub use wgpu_video_native::{Device, Frame as FrameLease, GpuFrame, Pixels};
 
 mod audio;
 mod state;

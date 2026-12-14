@@ -9,7 +9,6 @@ description = "Windowless video playback and seek previews for Rust applications
 [dependencies]
 anyhow.workspace = true
 wgpu-video-core.workspace = true
-wgpu-video-gpu.workspace = true
 wgpu-video-native.workspace = true
 cpal = "0.18"
 crossbeam-channel = "0.5"

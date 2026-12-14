@@ -3,11 +3,12 @@
 // those unknown to wgpu. Use a device-local dispatch table for this host.
 // Keep only weak references here, so idle devices can always be destroyed.
 use ash::vk::{self, Handle};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
+use wgpu_video::Device as Native;
 
 static DEVICES: Mutex<Vec<(u64, Weak<Native>)>> = Mutex::new(Vec::new());
 
-pub(super) struct Registration(pub Arc<Native>);
+pub(crate) struct Registration(Arc<Native>);
 impl Drop for Registration {
     fn drop(&mut self) {
         DEVICES
@@ -58,7 +59,7 @@ unsafe extern "system" fn get_flagged_queue(
     }
 }
 
-pub(super) fn register(raw: ash::Device, native: &Arc<Native>) -> (ash::Device, Registration) {
+pub(crate) fn register(raw: ash::Device, native: &Arc<Native>) -> (ash::Device, Registration) {
     DEVICES
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -1,5 +1,10 @@
-macro_rules! descriptor { ($mod:ident::$ty:ident {$($k:ident:$v:expr),* $(,)?}) => {$mod::$ty{ texture_binding_view_dimension:None, $($k:$v),* }};}
-include!("../../bridge/lib.rs");
+pub use ::wgpu31 as wgpu;
+
+macro_rules! descriptor {
+    ($mod:ident::$ty:ident { $($k:ident : $v:expr),* $(,)? }) => {
+        $mod::$ty { texture_binding_view_dimension: None, $($k: $v),* }
+    };
+}
 
 unsafe fn import<A: wgpu::hal::Api>(
     device: &wgpu::Device,
@@ -9,6 +14,7 @@ unsafe fn import<A: wgpu::hal::Api>(
 ) -> wgpu::Texture {
     unsafe { device.create_texture_from_hal::<A>(raw, desc, state, true) }
 }
+
 #[cfg(windows)]
 unsafe fn dx_texture(
     resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
@@ -27,3 +33,9 @@ unsafe fn dx_texture(
         )
     }
 }
+
+#[allow(clippy::duplicate_mod)]
+#[path = "bridge.rs"]
+mod bridge;
+
+pub use bridge::{Blitter, Output};

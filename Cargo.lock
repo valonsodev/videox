@@ -1599,20 +1599,12 @@ dependencies = [
  "cpal",
  "crossbeam-channel",
  "wgpu-video-core",
- "wgpu-video-gpu",
  "wgpu-video-native",
 ]
 
 [[package]]
 name = "wgpu-video-core"
 version = "0.1.0"
-
-[[package]]
-name = "wgpu-video-gpu"
-version = "0.1.0"
-dependencies = [
- "wgpu-video-native",
-]
 
 [[package]]
 name = "wgpu-video-native"
@@ -1624,7 +1616,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "wgpu-video-wgpu30"
+name = "wgpu-video-wgpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1634,20 +1626,6 @@ dependencies = [
  "objc2-metal",
  "pollster",
  "wgpu 30.0.2",
- "wgpu-video",
- "windows",
-]
-
-[[package]]
-name = "wgpu-video-wgpu31"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ash",
- "log",
- "objc2",
- "objc2-metal",
- "pollster",
  "wgpu 31.0.1",
  "wgpu-video",
  "windows",

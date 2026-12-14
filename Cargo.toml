@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["crates/bridge"]
 default-members = ["crates/player"]
 
 [workspace.package]
@@ -11,10 +10,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/valonsodev/wgpu-video"
 
 [workspace.dependencies]
-wgpu-video-core = { path = "crates/core" }
-wgpu-video-native = { path = "crates/native" }
-wgpu-video-gpu = { path = "crates/gpu" }
-wgpu-video = { path = "crates/player" }
+wgpu-video-core = { version = "0.1.0", path = "crates/core" }
+wgpu-video-native = { version = "0.1.0", path = "crates/native" }
+wgpu-video = { version = "0.1.0", path = "crates/player" }
 anyhow = "1"
 ash = "0.38"
 

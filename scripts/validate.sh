@@ -2,7 +2,7 @@
 # Requires the Vulkan Khronos validation and LunarG API dump layers.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --workspace --examples
+cargo build --workspace --all-features --examples
 mkdir -p benchmarks
 for v in 30 31; do
   VK_LAYER_VALIDATE_SYNC=1 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \

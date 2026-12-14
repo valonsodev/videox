@@ -1,3 +1,4 @@
+use super::bridge;
 use anyhow::{Context, Result, ensure};
 use bridge::wgpu as w;
 use wgpu_video::{Kind, Pixels, Source};
@@ -14,7 +15,8 @@ impl log::Log for Log {
     }
     fn flush(&self) {}
 }
-fn main() -> Result<()> {
+
+pub fn run() -> Result<()> {
     let _ = log::set_logger(&Log);
     log::set_max_level(log::LevelFilter::Warn);
     let hdr = std::env::var_os("VIDEO_HDR").is_some();
