@@ -1,5 +1,11 @@
 fn main() {
     println!("cargo:rerun-if-changed=src");
+    // rustdoc only needs the Rust declarations. The docs.rs builder
+    // doesn't provide the platform SDKs used by the native renderer.
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    if std::env::var_os("DOCS_RS").is_some() {
+        return;
+    }
     let mut build = cc::Build::new();
     build.file("src/media.c").std("c11");
     let mut libs = vec![
