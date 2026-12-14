@@ -128,6 +128,11 @@ jobs:
           echo "  $ucrt_bin"
           echo "  $rust_target_libdir"
 
+      - name: Compile tests and run DLL preflight
+        run: |
+          export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
+          .github/scripts/check-windows-dlls.sh
+
       - name: Check feature matrix and player independence
         run: |
           export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
@@ -137,11 +142,6 @@ jobs:
         run: |
           export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
           cargo build --locked --workspace --all-features --examples
-
-      - name: Compile tests and run DLL preflight
-        run: |
-          export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
-          .github/scripts/check-windows-dlls.sh
 
       - name: Run tests across workspace and wgpu feature combinations
         run: |

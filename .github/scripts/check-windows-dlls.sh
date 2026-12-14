@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 echo "MSYSTEM=${MSYSTEM:-unknown} PATH=$PATH"
 rustc -vV
-artifacts=$(cargo test --locked --workspace --all-features --no-run --message-format=json)
+artifacts=$(cargo test --locked --workspace --all-features --no-run --message-format=json-render-diagnostics)
 executables=$(python -c '
 import json, sys
 for line in sys.stdin:
