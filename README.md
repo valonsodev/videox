@@ -4,7 +4,7 @@ Play video inside a Rust application that already owns its window and render loo
 
 The player uses FFmpeg for decoding, CPAL for audio and libass for styled subtitles. It supports local files, HTTP and HLS. A separate [thumbnail decoder](docs/thumbnails.md) lets you preview a seek without moving the playhead.
 
-This is an experimental library. Linux on NVIDIA has had the most testing. See the [playback and thumbnail measurements](benchmarks/README.md) for timings and test conditions.
+This is an experimental library. Linux on NVIDIA has had the most testing.
 
 ## Add it to your app
 

@@ -17,21 +17,14 @@ failed=0
 while IFS= read -r exe; do
   bin=$(cygpath -u "${exe%$'\r'}")
   echo "Checking $bin"
-  if ! imports=$(ntldd -R "$bin" 2>&1); then
-    echo "$imports" >&2
+  # Recursive DLL scans include optional Windows components. Let the
+  # loader decide whether this binary can actually start.
+  if ! "$bin" --list >/dev/null; then
+    failed=1
+    ntldd -R "$bin" | awk 'tolower($1) !~ /^(api|ext)-ms-/ && /not found/' || true
     objdump -p "$bin" | grep 'DLL Name:' || true
-    failed=1
-    continue
-  fi
-  # The Windows loader resolves virtual API set names without a file on disk.
-  missing=$(awk 'tolower($1) !~ /^(api-ms-win-|ext-ms-win-)/ && /not found/ {print $1}' <<<"$imports" | sort -u)
-  if [[ -n $missing ]]; then
-    echo "Missing DLLs for $bin (check PATH and pacman -F)" >&2
-    echo "$missing" >&2
-    failed=1
-  fi
-  if [[ ${1:-} == --verbose ]]; then
-    echo "$imports"
+  elif [[ ${1:-} == --verbose ]]; then
+    ntldd "$bin" || true
   fi
 done <<<"$executables"
 exit "$failed"

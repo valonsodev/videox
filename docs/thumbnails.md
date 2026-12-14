@@ -77,5 +77,3 @@ Run `decoder.extract(request)?` on your own thread in the order you want. Nearby
 ## Custom sources
 
 `ThumbnailWorker::with_provider(wake, move |request, cancel| { ... })` accepts a stateful provider returning `Result<T, E>` with `Send + 'static` output and error types. Return a sprite-sheet index, shared image or remote preview for sources that cannot seek. Check `cancel.is_cancelled()` between expensive steps, or call `decoder.extract_with_cancel(request, cancel)` inside a wrapper. Dropping the worker signals shutdown without waiting for a running provider.
-
-See [thumbnail measurements](../benchmarks/README.md#seek-bar-thumbnails) for latency, CPU and memory costs.

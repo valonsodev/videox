@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p target
+mkdir -p target benchmarks
 cuda=${CUDA_PATH:-/opt/cuda}/targets/x86_64-linux
 cc -std=c11 -shared -fPIC -I"$cuda/include" -L"$cuda/lib" -Wl,-rpath,"$cuda/lib" scripts/cuda-trace.c -lcupti -o target/cuda-trace.so
 cargo build -p wgpu-video-wgpu --features wgpu30 --example probe30
