@@ -54,7 +54,8 @@ jobs:
         run: cargo doc --locked --workspace --all-features --no-deps
 
       - name: Verify packaged crate archives
-        run: cargo package --locked --workspace --all-features
+        # A reused temporary registry can resolve an older archive at the same version.
+        run: cargo package --locked --workspace --all-features --target-dir "$(mktemp -d)"
 
       - name: Generate synthetic test fixtures
         run: >-
