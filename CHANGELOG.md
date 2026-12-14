@@ -4,6 +4,10 @@ All notable changes are recorded here. See the [migration guide](docs/migration.
 
 ## [Unreleased]
 
+- Moved native Vulkan probing, logical device ownership, and synchronization to Rust using `ash`. The public device API is unchanged.
+- Moved Direct3D resource sharing and synchronization to `windows`, Metal and Core Image rendering to `objc2`, and CUDA adapter lookup to `libloading`.
+- Moved CPU subtitle blending, palette expansion, thumbnail rotation, timestamp handling, and decoder fallback into Rust. Audio conversion writes directly into a Rust-owned buffer.
+
 - Renamed the workspace and crate prefix from `wgpu-video` to `videox`. See the [migration guide](docs/migration.md) for updated imports and environment variables.
 
 - Replaced `Options` and `Player::with_options` with `Player::builder` accepting `Location` (`&str`, `String`, `&Path`, `PathBuf`), validated `Headers`, audio toggle, HDR mode, native device, and wake callback. `Debug` on `Location` and `Headers` redacts credentials, query strings, fragments, and header values.

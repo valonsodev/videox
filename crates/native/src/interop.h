@@ -1,59 +1,14 @@
-#include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
-// Resolve the CUDA ordinal in this process, respecting CUDA_VISIBLE_DEVICES.
-// The driver is loaded only on NVIDIA. No CUDA SDK is required to build.
-static AVBufferRef *cuda_for_uuid(const uint8_t uuid[VK_UUID_SIZE]) {
-    typedef struct {
-        char bytes[16];
-    } DriverUuid;
-    void *lib = dlopen("libcuda.so.1", RTLD_LOCAL | RTLD_NOW);
-    if (!lib)
-        return NULL;
-    int (*init)(unsigned) = dlsym(lib, "cuInit");
-    int (*count)(int *) = dlsym(lib, "cuDeviceGetCount");
-    int (*device)(int *, int) = dlsym(lib, "cuDeviceGet");
-    int (*get_uuid)(DriverUuid *, int) = dlsym(lib, "cuDeviceGetUuid_v2");
-    if (!get_uuid)
-        get_uuid = dlsym(lib, "cuDeviceGetUuid");
+static AVBufferRef *matched_device(Device *d) {
     AVBufferRef *result = NULL;
-    int n = 0;
-    if (init && count && device && get_uuid && !init(0) && !count(&n)) {
-        for (int i = 0; i < n; i++) {
-            int dev;
-            DriverUuid id;
-            if (device(&dev, i) || get_uuid(&id, dev) || memcmp(id.bytes, uuid, VK_UUID_SIZE))
-                continue;
-            char ordinal[16];
-            snprintf(ordinal, sizeof(ordinal), "%d", i);
-            av_hwdevice_ctx_create(&result, AV_HWDEVICE_TYPE_CUDA, ordinal, NULL, 0);
-            break;
-        }
-    }
-    dlclose(lib);
-    return result;
-}
-
-static AVBufferRef *matched_device(Device *d, bool nvidia) {
-    VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-    VkPhysicalDeviceDrmPropertiesEXT drm = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
-    if (d->has_drm_ext)
-        id.pNext = &drm;
-    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                                         .pNext = &id};
-    vkGetPhysicalDeviceProperties2(d->vk->phys_device, &props);
-    if (nvidia)
-        return cuda_for_uuid(id.deviceUUID);
-
-    AVBufferRef *result = NULL;
-    if (drm.hasRender) {
+    if (d->has_render) {
         char path[80];
-        snprintf(path, sizeof(path), "/dev/dri/renderD%lld", (long long)drm.renderMinor);
+        snprintf(path, sizeof(path), "/dev/dri/renderD%lld", (long long)d->render_minor);
         struct stat st;
-        if (!stat(path, &st) && S_ISCHR(st.st_mode) && major(st.st_rdev) == drm.renderMajor &&
-            minor(st.st_rdev) == drm.renderMinor)
+        if (!stat(path, &st) && S_ISCHR(st.st_mode) && major(st.st_rdev) == d->render_major &&
+            minor(st.st_rdev) == d->render_minor)
             av_hwdevice_ctx_create(&result, AV_HWDEVICE_TYPE_VAAPI, path, NULL, 0);
     }
     // A derived context must come from the selected Vulkan physical device.
@@ -65,14 +20,21 @@ static AVBufferRef *matched_device(Device *d, bool nvidia) {
 
 // Pick a hardware decoder matching the backend policy resolved in Rust.
 // FFmpeg verifies the actual stream profile and retries get_format without failed formats.
-static AVBufferRef *decoder_device(Device *d, int backend) {
+static AVBufferRef *decoder_device(Device *d, int backend, int ordinal) {
     switch (backend) {
     case VIDEO_VK_DECODE_VULKAN:
         return av_buffer_ref(d->hw);
-    case VIDEO_VK_DECODE_NVDEC:
-        return matched_device(d, true);
+    case VIDEO_VK_DECODE_NVDEC: {
+        if (ordinal < 0)
+            return NULL;
+        char name[16];
+        snprintf(name, sizeof(name), "%d", ordinal);
+        AVBufferRef *result = NULL;
+        av_hwdevice_ctx_create(&result, AV_HWDEVICE_TYPE_CUDA, name, NULL, 0);
+        return result;
+    }
     case VIDEO_VK_DECODE_VAAPI:
-        return matched_device(d, false);
+        return matched_device(d);
     case VIDEO_VK_DECODE_SOFTWARE:
     default:
         return NULL;

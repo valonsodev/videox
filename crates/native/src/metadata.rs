@@ -225,11 +225,18 @@ pub(crate) fn build_media_info(source: &Source) -> MediaInfo {
     } else {
         (String::new(), String::new())
     };
+    // HLS VOD seeks by segment even when HTTP cannot seek the playlist.
+    let seekable = has_container
+        && if format == "hls" {
+            raw.duration > 0
+        } else {
+            raw.id != 0
+        };
     let mut info = MediaInfo {
         title,
         format,
         duration: (has_container && raw.duration > 0).then_some(raw.duration),
-        seekable: has_container && raw.id != 0,
+        seekable,
         tracks: vec![],
         chapters: vec![],
     };
@@ -256,20 +263,29 @@ pub(crate) fn build_media_info(source: &Source) -> MediaInfo {
                 cstr_lossy(raw.title),
             )
         };
+        let (sar_num, sar_den) = if raw.sar_num > 0 && raw.sar_den > 0 {
+            (raw.sar_num, raw.sar_den)
+        } else {
+            (1, 1)
+        };
         let track = Track {
             id: raw.id,
             kind,
             width: u32::try_from(raw.width).unwrap_or(0),
             height: u32::try_from(raw.height).unwrap_or(0),
-            sar_num: raw.sar_num,
-            sar_den: raw.sar_den,
-            rotation: raw.rotation,
+            sar_num,
+            sar_den,
+            rotation: quarter_turns(raw.rotation) * 90,
             depth: raw.depth,
             primaries: raw.primaries,
             transfer: raw.transfer,
             matrix: raw.matrix,
             range: raw.range,
-            start: raw.start,
+            start: if kind == Kind::Chapter {
+                raw.start.saturating_sub(source.origin)
+            } else {
+                raw.start
+            },
             duration: raw.duration,
             bitrate,
             codec,
@@ -295,17 +311,31 @@ pub(crate) fn has_track(source: &Source, id: i32, kind: Kind) -> bool {
     track_info(source, id, kind).is_some()
 }
 
-/// FFmpeg's codec name (`avcodec_get_name`) for a track of the given kind.
-pub(crate) fn track_codec(source: &Source, id: i32, kind: Kind) -> Option<String> {
+fn quarter_turns(degrees: f64) -> i32 {
+    if !degrees.is_finite() {
+        return 0;
+    }
+    ((4.5 - degrees / 90.) as i32).rem_euclid(4)
+}
+
+/// FFmpeg codec name and clockwise display rotation in quarter turns.
+pub(crate) fn track_codec(source: &Source, id: i32, kind: Kind) -> Option<(String, i32)> {
     let raw = track_info(source, id, kind)?;
     // SAFETY: `query_info` succeeded, so `raw.name` is either NULL or a static
     // NUL-terminated FFmpeg codec name.
-    Some(unsafe { cstr_lossy(raw.name) })
+    Some((unsafe { cstr_lossy(raw.name) }, quarter_turns(raw.rotation)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_rotation() {
+        assert_eq!(
+            [0., -90., 180., 89.99, f64::NAN].map(quarter_turns),
+            [0, 1, 2, 3, 0]
+        );
+    }
 
     #[test]
     fn cstr_lossy_handles_null_and_invalid_utf8() {

@@ -13,7 +13,8 @@ static void discard_bitmap(Bitmap **link) {
     free(b);
 }
 
-static void bitmap_packet(Bitmap **head, const AVSubtitle *sub, int64_t pts) {
+typedef void (*PaletteRow)(uint8_t *, const uint8_t *, size_t, const uint8_t *, size_t);
+static void bitmap_packet(Bitmap **head, const AVSubtitle *sub, int64_t pts, PaletteRow expand) {
     int64_t start = av_sat_add64(pts, (int64_t)sub->start_display_time * 1000);
     int64_t end = sub->end_display_time == UINT32_MAX
                       ? INT64_MAX
@@ -47,19 +48,9 @@ static void bitmap_packet(Bitmap **head, const AVSubtitle *sub, int64_t pts) {
         b->h = r->h;
         b->start = start;
         b->end = end;
-        for (int y = 0; y < r->h; y++) {
-            for (int x = 0; x < r->w; x++) {
-                int index = r->data[0][(size_t)y * r->linesize[0] + x];
-                if (index >= r->nb_colors)
-                    continue;
-                uint32_t argb;
-                memcpy(&argb, r->data[1] + 4 * index, 4);
-                uint8_t *pixel = b->rgba + 4 * (y * r->w + x);
-                pixel[0] = argb >> 16;
-                pixel[1] = argb >> 8;
-                pixel[2] = argb;
-                pixel[3] = argb >> 24;
-            }
-        }
+        size_t colors = av_clip(r->nb_colors, 0, 256);
+        for (int y = 0; y < r->h; y++)
+            expand(b->rgba + (size_t)y * r->w * 4, r->data[0] + (size_t)y * r->linesize[0],
+                   r->w, r->data[1], colors);
     }
 }

@@ -225,7 +225,7 @@ pub fn native_test() -> Result<()> {
         ],
     );
     c.args(flags.split_whitespace())
-        .args(["-ldl", "-lpthread", "-lm", "-o", "target/native-test"]);
+        .args(["-lpthread", "-lm", "-o", "target/native-test"]);
     run(c)?;
     run(cmd("target/native-test", [] as [&str; 0]))
 }

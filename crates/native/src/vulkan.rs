@@ -1,25 +1,22 @@
-//! Safe, testable Vulkan device/queue planning and hardware decoder selection policy.
-//!
-//! C (`gpu.h`, `interop.h`) performs only raw Vulkan loader queries, device/queue
-//! creation, `libplacebo` import, and FFmpeg/CUDA/VAAPI context setup. All
-//! capability checks, queue-family selection, internal-synchronization policy,
-//! and decoder backend selection live here in pure Rust so every branch and
-//! failure mode can be unit-tested on any host without a GPU.
+//! Vulkan queue planning and hardware decoder selection, independent of the loader.
+//! The device module translates between ash and this testable policy.
 
-#![cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
-
+pub(crate) mod cuda;
+mod device;
 use anyhow::{Result, bail};
+use ash::vk;
+pub(crate) use device::LogicalDevice;
 use std::{
     ffi::{CStr, c_char},
     fmt,
 };
 
 pub(crate) const VK_MAX_QUEUE_FAMILIES: usize = 64;
-pub(crate) const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
-pub(crate) const VK_QUEUE_GRAPHICS_BIT: u32 = 0x0000_0001;
-pub(crate) const VK_QUEUE_COMPUTE_BIT: u32 = 0x0000_0002;
-pub(crate) const VK_QUEUE_TRANSFER_BIT: u32 = 0x0000_0004;
-pub(crate) const VK_QUEUE_VIDEO_DECODE_BIT_KHR: u32 = 0x0000_0020;
+pub(crate) const VK_API_VERSION_1_3: u32 = vk::API_VERSION_1_3;
+pub(crate) const VK_QUEUE_GRAPHICS_BIT: u32 = vk::QueueFlags::GRAPHICS.as_raw();
+pub(crate) const VK_QUEUE_COMPUTE_BIT: u32 = vk::QueueFlags::COMPUTE.as_raw();
+pub(crate) const VK_QUEUE_TRANSFER_BIT: u32 = vk::QueueFlags::TRANSFER.as_raw();
+pub(crate) const VK_QUEUE_VIDEO_DECODE_BIT_KHR: u32 = vk::QueueFlags::VIDEO_DECODE_KHR.as_raw();
 pub(crate) const VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR: u32 = 0x0000_0004;
 pub(crate) const VENDOR_ID_NVIDIA: u32 = 0x10de;
 
@@ -30,28 +27,26 @@ const EXT_DECODE_H265: &[u8] = b"VK_KHR_video_decode_h265";
 const EXT_DECODE_AV1: &[u8] = b"VK_KHR_video_decode_av1";
 const EXT_DECODE_VP9: &[u8] = b"VK_KHR_video_decode_vp9";
 
-/// ABI-matched queue family properties probed by C (`VideoVkQueueFamily`).
-#[repr(C)]
+/// Queue family properties used by the planner.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RawVkQueueFamily {
+pub(crate) struct QueueFamily {
     pub queue_flags: u32,
     pub queue_count: u32,
     pub video_caps: u32,
 }
 
-/// ABI-matched physical device capability snapshot probed by C (`VideoVkProbe`).
-#[repr(C)]
+/// Physical device capabilities used by the planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RawVkProbe {
+pub(crate) struct Capabilities {
     pub api_version: u32,
     pub vendor_id: u32,
     pub queue_family_count: u32,
     pub internal_sync_supported: u32,
     pub ffmpeg_sync_queues: u32,
-    pub families: [RawVkQueueFamily; VK_MAX_QUEUE_FAMILIES],
+    pub families: [QueueFamily; VK_MAX_QUEUE_FAMILIES],
 }
 
-impl Default for RawVkProbe {
+impl Default for Capabilities {
     fn default() -> Self {
         Self {
             api_version: 0,
@@ -59,7 +54,7 @@ impl Default for RawVkProbe {
             queue_family_count: 0,
             internal_sync_supported: 0,
             ffmpeg_sync_queues: 0,
-            families: [RawVkQueueFamily::default(); VK_MAX_QUEUE_FAMILIES],
+            families: [QueueFamily::default(); VK_MAX_QUEUE_FAMILIES],
         }
     }
 }
@@ -82,7 +77,7 @@ pub(crate) struct RawVkFfmpegQueue {
     pub video_caps: u32,
 }
 
-/// ABI-matched execution plan consumed by `video_device_create` (`VideoVkPlan`).
+/// ABI-matched execution plan consumed by `video_device_import` (`VideoVkPlan`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RawVkPlan {
@@ -113,7 +108,6 @@ impl Default for RawVkPlan {
 
 // `gpu.h` statically asserts the same sizes and Vulkan constant values.
 const _: () = {
-    assert!(std::mem::size_of::<RawVkProbe>() == 20 + VK_MAX_QUEUE_FAMILIES * 12);
     assert!(std::mem::size_of::<RawVkPlan>() == 24 + VK_MAX_QUEUE_FAMILIES * 24);
 };
 
@@ -283,7 +277,7 @@ impl VulkanDevicePlan {
 /// Computes the Vulkan logical-device queue plan from probed physical-device
 /// properties, negotiated extensions, and queue-sharing mode.
 pub(crate) fn plan_vulkan_device(
-    probe: &RawVkProbe,
+    probe: &Capabilities,
     ext_caps: VulkanExtensionCaps,
     queue_mode: QueueMode,
 ) -> std::result::Result<VulkanDevicePlan, VulkanPlanError> {
@@ -397,9 +391,13 @@ pub(crate) fn plan_vulkan_device(
         raw,
         vendor_id: probe.vendor_id,
         video_decode_caps: VulkanVideoDecodeCaps {
-            h264: enabled.h264 && decode_ops & 1 != 0,
-            hevc: enabled.hevc && decode_ops & 2 != 0,
-            av1: enabled.av1 && decode_ops & 4 != 0,
+            h264: enabled.h264
+                && decode_ops & vk::VideoCodecOperationFlagsKHR::DECODE_H264.as_raw() != 0,
+            hevc: enabled.hevc
+                && decode_ops & vk::VideoCodecOperationFlagsKHR::DECODE_H265.as_raw() != 0,
+            av1: enabled.av1
+                && decode_ops & vk::VideoCodecOperationFlagsKHR::DECODE_AV1.as_raw() != 0,
+            // VP9 was added after the headers used by ash 0.38.
             vp9: enabled.vp9 && decode_ops & 8 != 0,
         },
     })
@@ -462,14 +460,14 @@ mod tests {
     use super::*;
     use std::ffi::CString;
 
-    fn make_probe(families: &[RawVkQueueFamily]) -> RawVkProbe {
-        let mut probe = RawVkProbe {
+    fn make_probe(families: &[QueueFamily]) -> Capabilities {
+        let mut probe = Capabilities {
             api_version: VK_API_VERSION_1_3,
             vendor_id: 0x1002, // AMD
             queue_family_count: families.len() as u32,
             internal_sync_supported: 0,
             ffmpeg_sync_queues: 1,
-            ..RawVkProbe::default()
+            ..Capabilities::default()
         };
         for (i, &f) in families.iter().enumerate().take(VK_MAX_QUEUE_FAMILIES) {
             probe.families[i] = f;
@@ -477,8 +475,8 @@ mod tests {
         probe
     }
 
-    fn qf(flags: u32, count: u32, video_caps: u32) -> RawVkQueueFamily {
-        RawVkQueueFamily {
+    fn qf(flags: u32, count: u32, video_caps: u32) -> QueueFamily {
+        QueueFamily {
             queue_flags: flags,
             queue_count: count,
             video_caps,

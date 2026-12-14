@@ -8,6 +8,30 @@ description = "FFmpeg decoding, subtitle rendering and native GPU interop for vi
 
 [dependencies]
 anyhow.workspace = true
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+ash = { workspace = true, features = ["linked"] }
+
+[target.'cfg(not(windows))'.dependencies]
+libloading = "0.8"
+
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Security",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+objc2-core-image = "0.3"
+# Enable the Core Foundation ownership traits required by CVPixelBufferGetIOSurface.
+objc2-io-surface = "0.3"
+objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-core-graphics = "0.3"
+objc2-core-foundation = "0.3"

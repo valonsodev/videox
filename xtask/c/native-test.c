@@ -61,8 +61,7 @@ static void test_rgba_output(void) {
     int len = video_rgba_size(&o);
     assert(len == 13 * 7 * 4);
     uint8_t *rgba = malloc(len + 64);
-    assert(rgba && video_render_rgba(d, &o, rgba, 0) == 0);
-    assert(!d->buf);
+    assert(rgba && video_render_rgba(d, &o, rgba) == 0);
     for (int i = 0; i < len; i++)
         assert(rgba[i] == i / (13 * 4) + 1);
     d->held = av_frame_alloc();
@@ -74,24 +73,20 @@ static void test_rgba_output(void) {
         d->rotation = turns;
         o.width = turns == 2 ? 13 : 7;
         o.height = turns == 2 ? 7 : 13;
-        assert(video_render_rgba(d, &o, rgba, 0) == 0);
-        for (int y = 0; y < o.height; y++)
-            for (int x = 0; x < o.width; x++) {
-                int row = turns == 1 ? 6 - x : turns == 2 ? 6 - y : x;
-                assert(rgba[4 * (y * o.width + x)] == row + 1);
-            }
+        assert(video_render_rgba(d, &o, rgba) == turns);
+        for (int i = 0; i < len; i++)
+            assert(rgba[i] == i / (13 * 4) + 1);
     }
     video_decoder_free(d);
     free(rgba);
 }
 
 static void test_vulkan_ffi_guards(void) {
-    VideoVkProbe probe = {0};
-    assert(video_vulkan_probe(0, 0, &probe) == -1);
-    assert(video_vulkan_probe(1, 0, NULL) == -1);
-
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    uint64_t out = 0;
+    VkPhysicalDeviceDrmPropertiesEXT drm = {0};
+    VkInstance instance = (VkInstance)(uintptr_t)1;
+    VkPhysicalDevice physical = (VkPhysicalDevice)(uintptr_t)1;
+    VkDevice device = (VkDevice)(uintptr_t)1;
 
     VideoVkPlan plan = {
         .graphics_family = 0,
@@ -109,19 +104,21 @@ static void test_vulkan_ffi_guards(void) {
     assert(video_vk_plan_valid(&plan));
 
     // Null / negative / inconsistent argument guards return NULL before touching Vulkan.
-    assert(!video_device_create(0, 1, NULL, 0, &features, &plan, &out));
-    assert(!video_device_create(1, 0, NULL, 0, &features, &plan, &out));
-    assert(!video_device_create(1, 1, NULL, 0, NULL, &plan, &out));
-    assert(!video_device_create(1, 1, NULL, 0, &features, NULL, &out));
-    assert(!video_device_create(1, 1, NULL, 0, &features, &plan, NULL));
-    assert(!video_device_create(1, 1, NULL, -1, &features, &plan, &out));
-    assert(!video_device_create(1, 1, NULL, 1, &features, &plan, &out));
+#define IMPORT(i, p, d, n, f, q) video_device_import(i, p, d, NULL, n, f, q, &drm, vkGetInstanceProcAddr)
+    assert(!IMPORT(NULL, physical, device, 0, &features, &plan));
+    assert(!IMPORT(instance, NULL, device, 0, &features, &plan));
+    assert(!IMPORT(instance, physical, NULL, 0, &features, &plan));
+    assert(!IMPORT(instance, physical, device, 0, NULL, &plan));
+    assert(!IMPORT(instance, physical, device, 0, &features, NULL));
+    assert(!IMPORT(instance, physical, device, -1, &features, &plan));
+    assert(!IMPORT(instance, physical, device, 1, &features, &plan));
 
     // Malformed plan guards prevent OOB priorities/queues reads.
     VideoVkPlan bad = plan;
     bad.create_queue_count = 0;
     assert(!video_vk_plan_valid(&bad));
-    assert(!video_device_create(1, 1, NULL, 0, &features, &bad, &out));
+    assert(!IMPORT(instance, physical, device, 0, &features, &bad));
+#undef IMPORT
 
     bad = plan;
     bad.create_queue_count = VIDEO_VK_MAX_QUEUES + 1;
@@ -180,8 +177,9 @@ static void test_vulkan_ffi_guards(void) {
     bad.queue_create_flags = VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR;
     assert(video_vk_plan_valid(&bad));
 
-    // Null guards on wait_idle and slot_free.
-    assert(video_device_wait_idle(NULL) == VK_ERROR_INITIALIZATION_FAILED);
+    Slot slot = {0};
+    uint64_t sem = 1;
+    assert(video_slot_ready(&slot, &sem) == 0 && sem == 0);
     video_slot_free(NULL, NULL);
 }
 
@@ -196,8 +194,8 @@ static void test_unavailable_subtitle(void) {
     video->time_base = sub->time_base = (AVRational){1, 1000};
     sub->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
     sub->codecpar->codec_id = AV_CODEC_ID_NONE;
-    assert(!video_decoder(&s, 0, 1, NULL, 0, 0, NULL, 0, 0));
-    Decoder *plain = video_decoder(&s, 0, -1, NULL, 0, 0, NULL, 0, 0);
+    assert(!video_decoder(&s, 0, 1, NULL, 0, 0, NULL, &(DecodeConfig){.threads = 4}, &(int){0}));
+    Decoder *plain = video_decoder(&s, 0, -1, NULL, 0, 0, NULL, &(DecodeConfig){.threads = 4}, &(int){0});
     assert(plain);
     video_decoder_free(plain);
     avformat_free_context(s.fmt);
@@ -218,11 +216,6 @@ int main(void) {
     assert(video_read_packet(&source, packet, &meta) == 0);
     av_packet_free(&packet);
 
-    AVRational ts = {1, 90000};
-    assert(subtitle_pts(AV_NOPTS_VALUE, AV_NOPTS_VALUE, ts, 500000, 1200000) == 1200000);
-    assert(subtitle_pts(AV_NOPTS_VALUE, 90000, ts, 500000, 1200000) == 500000);
-    assert(subtitle_pts(800000, 90000, ts, 500000, 1200000) == 300000);
-
     Decoder *d = calloc(1, sizeof(*d));
     assert(d);
     d->rate = 48000;
@@ -240,12 +233,18 @@ int main(void) {
         assert(av_frame_get_buffer(f, 0) >= 0);
         assert(av_samples_set_silence(f->extended_data, 0, f->nb_samples, channels[i], f->format) >=
                0);
-        Output o = {0};
-        assert(video_audio(d, &o) == 0 && o.samples >= 800 && o.samples <= 1000);
+        int64_t delay;
+        int capacity = video_audio_size(d, &delay);
+        assert(capacity > 0);
+        float *samples = calloc(capacity, sizeof(float));
+        assert(samples);
+        int count = video_audio(d, samples, capacity);
+        assert(count >= 800 && count <= 1000 && count <= capacity);
         assert(!av_channel_layout_compare(&f->ch_layout, &d->swr_layout));
         assert(d->swr_rate == rates[i] && d->swr_format == f->format);
-        for (int n = 0; n < o.samples; n++)
-            assert(((const float *)o.pixels)[n] == 0.f);
+        for (int n = 0; n < count; n++)
+            assert(samples[n] == 0.f);
+        free(samples);
     }
     video_decoder_free(d);
 }

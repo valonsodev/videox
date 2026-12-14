@@ -5,7 +5,9 @@
 //! still catching mismatched handle pointers at compile time.
 
 #[cfg(not(any(windows, target_os = "macos")))]
-use crate::vulkan::{RawVkPlan, RawVkProbe};
+use crate::vulkan::RawVkPlan;
+#[cfg(not(any(windows, target_os = "macos")))]
+use ash::vk;
 use std::ffi::{c_char, c_int, c_void};
 use std::marker::{PhantomData, PhantomPinned};
 
@@ -22,13 +24,10 @@ macro_rules! opaque_type {
     };
 }
 
-opaque_type!(
-    AvPacket,
-    NativeDevice,
-    NativeSlot,
-    NativeSource,
-    NativeDecoder,
-);
+opaque_type!(AvPacket, NativeDevice, NativeSource, NativeDecoder,);
+
+#[cfg(not(any(windows, target_os = "macos")))]
+opaque_type!(NativeSlot);
 
 /// Abort callback polled by FFmpeg's `AVIOInterruptCB` via `media.c`.
 pub(crate) type VideoAbortCb = unsafe extern "C" fn(*const c_void) -> c_int;
@@ -62,7 +61,7 @@ pub(crate) struct RawInfo {
     pub range: c_int,
     pub sar_num: c_int,
     pub sar_den: c_int,
-    pub rotation: c_int,
+    pub rotation: f64,
     pub start: i64,
     pub duration: i64,
     pub bitrate: i64,
@@ -98,8 +97,6 @@ pub(crate) struct Output {
     pub mask_bytes: u64,
     pub upload_bytes: u64,
     pub download_bytes: u64,
-    pub pixels: *const u8,
-    pub samples: c_int,
     pub decoder: c_int,
     pub depth: c_int,
     pub primaries: c_int,
@@ -120,28 +117,45 @@ unsafe extern "C" {
 
     // Native media/GPU/subtitle boundary in `media.c`.
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub(crate) fn video_vulkan_probe(
-        physical: u64,
-        query_internal_sync: c_int,
-        out: *mut RawVkProbe,
-    ) -> c_int;
+    pub(crate) fn video_ffmpeg_queue_locks() -> c_int;
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub(crate) fn video_device_create(
-        instance: u64,
-        physical: u64,
+    pub(crate) fn video_device_import(
+        instance: vk::Instance,
+        physical: vk::PhysicalDevice,
+        device: vk::Device,
         extensions: *const *const c_char,
         count: c_int,
-        features: *const c_void,
+        features: *const vk::PhysicalDeviceFeatures2<'_>,
         plan: *const RawVkPlan,
-        out: *mut u64,
+        drm: *const vk::PhysicalDeviceDrmPropertiesEXT<'_>,
+        get_proc_addr: vk::PFN_vkGetInstanceProcAddr,
     ) -> *mut NativeDevice;
-    #[cfg(any(windows, target_os = "macos"))]
-    pub(crate) fn video_platform_new(device: *mut c_void, queue: *mut c_void) -> *mut NativeDevice;
-    #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+    #[cfg(windows)]
+    pub(crate) fn video_d3d_import(device: *mut c_void) -> *mut NativeDevice;
+    #[cfg(windows)]
+    pub(crate) fn video_d3d_lock(device: *mut NativeDevice, on: bool);
+    #[cfg(windows)]
+    pub(crate) fn video_d3d_render(
+        d: *mut NativeDecoder,
+        o: *mut Output,
+        shared: *mut c_void,
+        hdr: c_int,
+        now: i64,
+    ) -> c_int;
+    #[cfg(target_os = "macos")]
+    pub(crate) fn video_metal_import() -> *mut NativeDevice;
+    #[cfg(target_os = "macos")]
+    pub(crate) fn video_pixel_buffer(d: *mut NativeDecoder, rotation: *mut c_int) -> *const c_void;
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub(crate) fn video_vk_plan_valid(plan: *const RawVkPlan) -> c_int;
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub(crate) fn video_device_wait_idle(d: *mut NativeDevice) -> c_int;
+    pub(crate) fn video_lock_queues(d: *mut NativeDevice);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(crate) fn video_unlock_queues(d: *mut NativeDevice);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(crate) fn video_slot_ready(slot: *const NativeSlot, semaphore: *mut u64) -> u64;
     pub(crate) fn video_device_free(d: *mut NativeDevice);
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub(crate) fn video_slot_free(d: *mut NativeDevice, s: *mut NativeSlot);
     pub(crate) fn video_alloc(
         is_aborted: VideoAbortCb,
@@ -151,6 +165,7 @@ unsafe extern "C" {
         s: *mut NativeSource,
         url: *const c_char,
         headers: *const c_char,
+        origin: *mut i64,
     ) -> c_int;
     pub(crate) fn video_close(s: *mut NativeSource);
     pub(crate) fn video_info(s: *mut NativeSource, i: c_int, out: *mut RawInfo) -> c_int;
@@ -158,7 +173,14 @@ unsafe extern "C" {
     pub(crate) fn video_select(s: *mut NativeSource, v: c_int, a: c_int, sub: c_int);
     pub(crate) fn video_reset_io(s: *mut NativeSource);
     pub(crate) fn video_seek(s: *mut NativeSource, us: i64) -> c_int;
-    pub(crate) fn video_preroll(s: *mut NativeSource, d: *mut NativeDecoder, sub: c_int, us: i64);
+    pub(crate) fn video_preroll(
+        s: *mut NativeSource,
+        d: *mut NativeDecoder,
+        sub: c_int,
+        start: i64,
+        stop: i64,
+        ops: *const SubtitleOps,
+    );
     pub(crate) fn video_read_packet(
         s: *mut NativeSource,
         pkt: *mut AvPacket,
@@ -172,28 +194,70 @@ unsafe extern "C" {
         rate: c_int,
         channels: c_int,
         sidecar: *mut NativeSource,
-        thumbnail_threads: c_int,
-        decode_backend: c_int,
+        config: *const DecodeConfig,
+        hw_failed: *mut c_int,
     ) -> *mut NativeDecoder;
     pub(crate) fn video_swap_picture(d: *mut NativeDecoder);
     pub(crate) fn video_decoder_flush(d: *mut NativeDecoder, flush_subs: c_int);
     pub(crate) fn video_decoder_free(d: *mut NativeDecoder);
     pub(crate) fn video_send(d: *mut NativeDecoder, p: *const AvPacket) -> c_int;
-    pub(crate) fn video_sub(d: *mut NativeDecoder, p: *const AvPacket);
+    pub(crate) fn video_sub(d: *mut NativeDecoder, p: *const AvPacket, ops: *const SubtitleOps);
     pub(crate) fn video_receive(d: *mut NativeDecoder, o: *mut Output) -> c_int;
-    pub(crate) fn video_audio(d: *mut NativeDecoder, o: *mut Output) -> c_int;
+    pub(crate) fn video_audio_size(d: *mut NativeDecoder, delay: *mut i64) -> c_int;
+    pub(crate) fn video_audio(d: *mut NativeDecoder, samples: *mut f32, capacity: c_int) -> c_int;
     pub(crate) fn video_rgba_size(o: *const Output) -> c_int;
-    pub(crate) fn video_render_rgba(
+    pub(crate) fn video_render_rgba(d: *mut NativeDecoder, o: *mut Output, rgba: *mut u8) -> c_int;
+    pub(crate) fn video_layers(
         d: *mut NativeDecoder,
         o: *mut Output,
-        rgba: *mut u8,
-        delay: i64,
-    ) -> c_int;
+        now: i64,
+        cursor: *mut LayerCursor,
+    );
+    pub(crate) fn video_next_layer(cursor: *mut LayerCursor, layer: *mut Layer) -> c_int;
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub(crate) fn video_render_gpu(
         d: *mut NativeDecoder,
         o: *mut Output,
         slot: *mut *mut NativeSlot,
         hdr: c_int,
-        delay: i64,
+        now: i64,
     ) -> c_int;
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct LayerCursor {
+    mask: *mut c_void,
+    bitmap: *mut c_void,
+    remaining: c_int,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct Layer {
+    pub data: *const u8,
+    pub x: c_int,
+    pub y: c_int,
+    pub width: c_int,
+    pub height: c_int,
+    pub stride: c_int,
+    pub color: u32,
+    pub rgba: c_int,
+}
+
+#[repr(C)]
+pub(crate) struct DecodeConfig {
+    pub backend: i32,
+    pub ordinal: i32,
+    pub rotation: i32,
+    pub threads: i32,
+    pub thumbnail: i32,
+}
+
+#[repr(C)]
+pub(crate) struct SubtitleOps {
+    pub origin: i64,
+    pub next: i64,
+    pub timestamp: extern "C" fn(i64, i64, i64, i64) -> i64,
+    pub palette: unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize),
 }

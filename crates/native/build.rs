@@ -20,7 +20,6 @@ fn main() {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     match os.as_str() {
         "macos" => {
-            build.flag("-xobjective-c").flag("-fobjc-arc");
             for framework in [
                 "CoreImage",
                 "CoreVideo",
@@ -37,7 +36,6 @@ fn main() {
             libs.push("libplacebo");
         }
         _ => {
-            println!("cargo:rustc-link-lib=dl");
             libs.extend(["libplacebo", "vulkan"]);
             build.define("VIDEO_VK", None).define("VIDEO_PL", None);
         }

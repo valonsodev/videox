@@ -73,7 +73,7 @@
 //! }
 //! ```
 
-use crate::ffi::{self, NativeDecoder, NativeSlot, Output};
+use crate::ffi::{self, NativeDecoder, Output};
 use crate::metadata::{self, DecoderKind, Kind, SourceColor};
 use crate::packet::{AvPacket, Origin, Packet};
 use crate::platform::{SlotPool, SlotSpec, validate_output_extent};
@@ -86,28 +86,35 @@ use std::{
 };
 
 struct Slot {
-    raw: *mut NativeSlot,
+    #[cfg(not(any(windows, target_os = "macos")))]
+    raw: *mut ffi::NativeSlot,
+    #[cfg(any(windows, target_os = "macos"))]
+    texture: Option<crate::backend::Texture>,
     device: Arc<Device>,
 }
 impl Slot {
     fn empty(device: Arc<Device>) -> Self {
         Self {
+            #[cfg(not(any(windows, target_os = "macos")))]
             raw: ptr::null_mut(),
+            #[cfg(any(windows, target_os = "macos"))]
+            texture: None,
             device,
         }
     }
 }
 // SAFETY: A `Slot` is uniquely owned by one `GpuFrame` or stored in the `SlotPool`.
-// `video_slot_free` is thread-safe on all backends (libplacebo Vulkan locks,
-// COM `Release` on D3D11/D3D12, `CFRelease` on Metal), and `self.device` keeps the
-// native device alive until after `Slot::drop`.
+// Vulkan waits for retirement before freeing the slot. COM and Metal textures
+// support cross-thread release. The device is dropped after its textures.
 unsafe impl Send for Slot {}
-// SAFETY: No `&Slot` operation reads, mutates, or dereferences `self.raw`; `self.raw`
-// is only touched under exclusive `&mut self` (during render reuse or `Drop`).
+// SAFETY: Rendering and destruction only access texture storage exclusively.
 unsafe impl Sync for Slot {}
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Drop for Slot {
     fn drop(&mut self) {
         if !self.raw.is_null() {
+            // SAFETY: We own the retired slot and retain its device through destruction.
+            unsafe { self.device.vk.wait_slot(self.raw) }
             // SAFETY: `self.device` is alive until after `Drop::drop` finishes, and
             // `self.raw` is a non-null `NativeSlot` created for `self.device`.
             unsafe { ffi::video_slot_free(self.device.raw.as_ptr(), self.raw) }
@@ -229,11 +236,13 @@ struct Codec {
     out: Output,
     valid: bool,
     input: Origin,
+    origin: i64,
+    next: i64,
+    subtitle_origin: i64,
 }
 // SAFETY: A `Codec` and its FFmpeg/libass/libplacebo renderer are exclusively owned
 // by one thread (`!Sync`), and `self.gpu` (`Arc<Device>`, `Arc<SlotPool<Slot>>`)
-// is `Send + Sync`. `self.out.pixels` only borrows decoder-owned memory and is
-// never dereferenced without `&mut self`.
+// is `Send + Sync`. Output contains only scalar metadata.
 unsafe impl Send for Codec {}
 impl Drop for Codec {
     fn drop(&mut self) {
@@ -243,6 +252,41 @@ impl Drop for Codec {
         unsafe { ffi::video_decoder_free(self.raw.as_ptr()) }
     }
 }
+// Both FFmpeg frame and subtitle timestamps may be missing. Subtitle packets
+// provide a second timestamp before we fall back to the next expected frame.
+extern "C" fn timestamp(pts: i64, packet: i64, origin: i64, next: i64) -> i64 {
+    let value = if pts == ffi::AV_NOPTS_VALUE {
+        packet
+    } else {
+        pts
+    };
+    if value == ffi::AV_NOPTS_VALUE {
+        next
+    } else {
+        value.saturating_sub(origin)
+    }
+}
+
+fn open_with_fallback<T>(
+    mut config: ffi::DecodeConfig,
+    thumbnail_threads: u16,
+    mut open: impl FnMut(&ffi::DecodeConfig, &mut i32) -> Option<T>,
+) -> Option<T> {
+    let mut failed = 0;
+    if config.backend != 0 {
+        let result = open(&config, &mut failed);
+        if failed == 0 || result.is_some() {
+            return result;
+        }
+        config.backend = 0;
+    }
+    // Slice threading avoids waiting for future frames on single-picture previews.
+    if thumbnail_threads != 0 {
+        config.threads = thumbnail_threads.into();
+    }
+    open(&config, &mut failed)
+}
+
 impl Codec {
     fn open(
         source: &Source,
@@ -261,7 +305,7 @@ impl Codec {
                 (Kind::Audio, rate, c_int::from(channels))
             }
         };
-        let codec_name = metadata::track_codec(source, id, kind)
+        let (codec_name, rotation) = metadata::track_codec(source, id, kind)
             .with_context(|| format!("invalid {kind:?} track {id}"))?;
         ensure!(
             subtitle < 0
@@ -269,35 +313,58 @@ impl Codec {
             "invalid subtitle track"
         );
         #[cfg(not(any(windows, target_os = "macos")))]
-        let decode_backend = device
-            .as_deref()
-            .map_or(0, |d| d.select_decode_backend(&codec_name));
-        #[cfg(any(windows, target_os = "macos"))]
-        let decode_backend = {
-            let _ = &codec_name;
-            0
+        let (backend, cuda) = {
+            let mut backend = device
+                .as_deref()
+                .map_or(0, |d| d.select_decode_backend(&codec_name));
+            let mut cuda = None;
+            if backend == crate::vulkan::VulkanDecodeBackend::Nvdec.as_native() {
+                cuda = device
+                    .as_ref()
+                    .and_then(|d| crate::vulkan::cuda::Adapter::find(d.vk.uuid));
+                if cuda.is_none() {
+                    backend = 0;
+                }
+            }
+            (backend, cuda)
         };
-        // SAFETY: `source` (and `sidecar`, if present) are live opened `NativeSource`s
-        // (`!Sync`, no concurrent mutation). If `device` is `Some`, its `Arc<Device>`
-        // is stored inside the returned `Codec` and outlives `video_decoder_free`.
-        // Stream indices and audio parameters are validated above; `rate == 0` selects
-        // video output and is only passed for `Media::Video`.
-        let raw = NonNull::new(unsafe {
-            ffi::video_decoder(
-                source.raw.as_ptr(),
-                id,
-                subtitle,
-                device.as_ref().map_or(ptr::null_mut(), |d| d.raw.as_ptr()),
-                rate,
-                channels,
-                sidecar.map_or(ptr::null_mut(), |s| s.raw.as_ptr()),
-                c_int::from(thumbnail_threads),
-                decode_backend,
-            )
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let ordinal = cuda.as_ref().map_or(-1, |a| a.ordinal);
+        #[cfg(any(windows, target_os = "macos"))]
+        let (backend, ordinal) = {
+            let _ = codec_name;
+            (i32::from(device.is_some()), -1)
+        };
+        let config = ffi::DecodeConfig {
+            backend,
+            ordinal,
+            rotation,
+            threads: if kind == Kind::Video { 4 } else { 1 },
+            thumbnail: i32::from(thumbnail_threads != 0),
+        };
+        let raw = open_with_fallback(config, thumbnail_threads, |config, failed| {
+            // SAFETY: Streams and format are validated. Sources and the config are
+            // live throughout this call, and Codec retains the device on success.
+            NonNull::new(unsafe {
+                ffi::video_decoder(
+                    source.raw.as_ptr(),
+                    id,
+                    subtitle,
+                    device.as_ref().map_or(ptr::null_mut(), |d| d.raw.as_ptr()),
+                    rate,
+                    channels,
+                    sidecar.map_or(ptr::null_mut(), |s| s.raw.as_ptr()),
+                    config,
+                    failed,
+                )
+            })
         })
         .with_context(|| format!("cannot initialize decoder for stream {id}"))?;
         Ok(Self {
             raw,
+            origin: source.origin,
+            next: 0,
+            subtitle_origin: if sidecar.is_some() { 0 } else { source.origin },
             gpu: device.map(|device| GpuState {
                 pool: Arc::default(),
                 device,
@@ -311,7 +378,17 @@ impl Codec {
         })
     }
 
+    fn subtitle_ops(&self) -> ffi::SubtitleOps {
+        ffi::SubtitleOps {
+            origin: self.subtitle_origin,
+            next: self.next,
+            timestamp,
+            palette: crate::pixels::palette_row,
+        }
+    }
+
     fn flush(&mut self, flush_subs: bool) {
+        self.next = 0;
         self.valid = false;
         self.out = Output::default();
         // SAFETY: `self.raw` is a live `NativeDecoder` borrowed exclusively.
@@ -339,6 +416,10 @@ impl Codec {
         // SAFETY: `self.raw` is borrowed exclusively and `self.out` is a valid writable
         // `Output` struct.
         self.valid = check(unsafe { ffi::video_receive(self.raw.as_ptr(), &mut self.out) })? != 0;
+        if self.valid {
+            self.out.pts = timestamp(self.out.pts, ffi::AV_NOPTS_VALUE, self.origin, self.next);
+            self.next = self.out.pts.saturating_add(self.out.duration);
+        }
         Ok(self.valid.then_some(self.out.pts))
     }
 
@@ -346,27 +427,20 @@ impl Codec {
     fn samples(&mut self) -> Result<(i64, Vec<f32>)> {
         ensure!(self.valid, "no audio frame");
         self.valid = false;
-        // SAFETY: Only `AudioDecoder` calls this, so `self.raw` was opened with an audio
-        // output format, is borrowed exclusively and holds a freshly received audio
-        // `AVFrame` (`self.valid`); `self.out` is writable.
-        check(unsafe { ffi::video_audio(self.raw.as_ptr(), &mut self.out) })?;
-        let samples = usize::try_from(self.out.samples).context("invalid audio sample count")?;
-        if samples == 0 {
-            return Ok((self.out.pts, Vec::new()));
-        }
-        let ptr = self.out.pixels.cast::<f32>();
-        ensure!(!ptr.is_null(), "null audio sample buffer");
-        ensure!(ptr.is_aligned(), "misaligned audio sample buffer");
-        ensure!(
-            samples <= isize::MAX as usize / std::mem::size_of::<f32>(),
-            "audio buffer size overflow"
-        );
-        // SAFETY: `video_audio` succeeded and wrote `samples` initialized `f32`
-        // (`AV_SAMPLE_FMT_FLT`) elements into `d->buf`, which is allocated via
-        // `av_fast_malloc` (aligned >= 32 bytes), non-null, aligned for `f32`, within
-        // `isize::MAX` bytes, and unmutated while `&mut self` is held.
-        let data = unsafe { std::slice::from_raw_parts(ptr, samples) };
-        Ok((self.out.pts, data.to_vec()))
+        let mut delay = 0;
+        // SAFETY: The codec holds a fresh audio frame. Preparing the resampler
+        // returns an upper bound in interleaved samples for this exact input.
+        let capacity = check(unsafe { ffi::video_audio_size(self.raw.as_ptr(), &mut delay) })?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(capacity.max(1) as usize)?;
+        // SAFETY: Exclusive access keeps the prepared frame and converter stable.
+        // swr_convert writes at most capacity floats and retains no pointer.
+        let count =
+            check(unsafe { ffi::video_audio(self.raw.as_ptr(), data.as_mut_ptr(), capacity) })?;
+        ensure!(count <= capacity, "invalid audio sample count");
+        // SAFETY: On success the converter initialized exactly count samples.
+        unsafe { data.set_len(count as usize) };
+        Ok((self.out.pts.saturating_sub(delay), data))
     }
 
     /// Render the received frame of a video codec.
@@ -381,6 +455,8 @@ impl Codec {
         };
         self.valid = false;
         let o = &mut self.out;
+        let now = o.pts.saturating_sub(delay);
+        let coded = (o.width, o.height);
         o.width = width as c_int;
         o.height = height as c_int;
         let spec = SlotSpec::new(width, height, hdr);
@@ -417,25 +493,31 @@ impl Codec {
             o.pass_ns = 0;
             o.mask_bytes = 0;
             o.upload_bytes = 0;
-            // SAFETY: Only `VideoDecoder` and `ThumbnailVideo` call this, so `self.raw` is
-            // an exclusively borrowed video decoder holding a valid decoded frame
-            // (`self.valid`), `o` has validated dimensions in `1..=16384`, and
-            // `slot.raw` is either NULL or a retired slot belonging to `gpu.device`
-            // with matching `spec` (whose `Arc<Device>` stays alive inside `slot`).
-            let rendered = unsafe {
+            #[cfg(not(any(windows, target_os = "macos")))]
+            // SAFETY: Exclusive decoded frame, validated output extent, and a
+            // fresh or retired Vulkan slot with matching format and dimensions.
+            let ready = unsafe {
                 ffi::video_render_gpu(
                     self.raw.as_ptr(),
                     o,
                     &mut slot.raw,
                     c_int::from(spec.format.is_hdr()),
-                    delay,
-                )
+                    now,
+                ) >= 0
+                    && !slot.raw.is_null()
+                    && o.image != 0
+                    && o.sem != 0
+                    && o.value != 0
             };
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let ready =
-                rendered >= 0 && !slot.raw.is_null() && o.image != 0 && o.sem != 0 && o.value != 0;
             #[cfg(any(windows, target_os = "macos"))]
-            let ready = rendered >= 0 && !slot.raw.is_null() && o.image != 0;
+            // SAFETY: The codec and slot belong to this device. The pool only
+            // returns retired textures matching the requested output spec.
+            let ready = unsafe {
+                gpu.device
+                    .backend
+                    .render(gpu.device.raw, self.raw, o, &mut slot.texture, spec, now)
+            }
+            .is_ok();
             if ready {
                 out.pixels = Pixels::Gpu(GpuFrame {
                     slot: Some(slot),
@@ -469,11 +551,20 @@ impl Codec {
         // SAFETY: `rgba` has at least `len + 64` writable bytes (`len == width * height * 4`),
         // `self.raw` holds a valid decoded video frame borrowed exclusively, and
         // `video_render_rgba` retains no pointer to `rgba`.
-        check(unsafe { ffi::video_render_rgba(self.raw.as_ptr(), o, rgba.as_mut_ptr(), delay) })?;
-        // SAFETY: `video_render_rgba` only returns `>= 0` after `sws_scale` writes all
-        // `height` rows of `4 * width` packed RGBA bytes (and any rotation writes every
-        // pixel bijectively), initializing all `len` bytes. Trailing padding is never exposed.
+        let turns =
+            check(unsafe { ffi::video_render_rgba(self.raw.as_ptr(), o, rgba.as_mut_ptr()) })?;
+        // SAFETY: A successful sws_scale initializes every packed pixel, including
+        // when source and destination dimensions are transposed. Padding stays hidden.
         unsafe { rgba.set_len(len) };
+        if turns != 0 {
+            rgba = crate::pixels::rotate(rgba, width as usize, height as usize, turns)?;
+        } else {
+            // SAFETY: The decoder remains exclusively borrowed while all layers are read.
+            let layers = unsafe { crate::pixels::Layers::new(self.raw, o, now) };
+            for layer in layers {
+                layer.blend(&mut rgba, (width as usize, height as usize), coded);
+            }
+        }
         out.download_bytes = o.download_bytes;
         out.upload_bytes = len as u64;
         out.pixels = Pixels::Rgba(rgba);
@@ -528,7 +619,13 @@ impl VideoDecoder {
         );
         // SAFETY: `self.codec.raw` is borrowed exclusively and `packet.as_ptr()` points
         // to a valid `AVPacket` read-only for the duration of `video_sub`.
-        unsafe { ffi::video_sub(self.codec.raw.as_ptr(), packet.as_ptr()) };
+        unsafe {
+            ffi::video_sub(
+                self.codec.raw.as_ptr(),
+                packet.as_ptr(),
+                &self.codec.subtitle_ops(),
+            )
+        };
         Ok(())
     }
     /// Receive the next picture's presentation time in microseconds. Render it
@@ -703,7 +800,7 @@ impl Source {
             if meta.stream == track {
                 // SAFETY: `codec.raw` is an exclusively owned `NativeDecoder` and `raw` is a
                 // valid populated `AVPacket` borrowed immutably by `video_sub`.
-                unsafe { ffi::video_sub(codec.raw.as_ptr(), raw.as_ptr()) };
+                unsafe { ffi::video_sub(codec.raw.as_ptr(), raw.as_ptr(), &codec.subtitle_ops()) };
             }
             raw.unref();
         }
@@ -737,7 +834,9 @@ impl Source {
             decoder.codec.input.source == self.id,
             "video decoder belongs to another source"
         );
-        if let Subtitles::Embedded(subtitle) = decoder.subtitles {
+        if let Subtitles::Embedded(subtitle) = decoder.subtitles
+            && us > 0
+        {
             // SAFETY: Both `self.raw` (opened `NativeSource`) and `decoder.codec.raw` (live
             // `NativeDecoder` opened from `self`) are borrowed exclusively for the duration
             // of `video_preroll`, which bounds-checks the subtitle stream index.
@@ -746,10 +845,45 @@ impl Source {
                     self.raw.as_ptr(),
                     decoder.codec.raw.as_ptr(),
                     subtitle.stream,
-                    us,
+                    self.origin.saturating_add((us - 30_000_000).max(0)),
+                    self.origin.saturating_add(us),
+                    &decoder.codec.subtitle_ops(),
                 )
             }
         }
         self.seek(us)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn presentation_time() {
+        let missing = ffi::AV_NOPTS_VALUE;
+        assert_eq!(timestamp(missing, missing, 500000, 1200000), 1200000);
+        assert_eq!(timestamp(missing, 1000000, 500000, 1200000), 500000);
+        assert_eq!(timestamp(800000, 1000000, 500000, 1200000), 300000);
+        assert_eq!(timestamp(i64::MAX, missing, -1, 0), i64::MAX);
+    }
+    #[test]
+    fn retry_only_failed_hardware_open() {
+        for failed in [0, 1] {
+            let config = ffi::DecodeConfig {
+                backend: 2,
+                ordinal: 3,
+                threads: 4,
+                rotation: 0,
+                thumbnail: 1,
+            };
+            let mut attempts = vec![];
+            let result = open_with_fallback(config, 2, |cfg, flag| {
+                attempts.push((cfg.backend, cfg.threads));
+                *flag = failed;
+                (cfg.backend == 0).then_some(())
+            });
+            assert_eq!(result.is_some(), failed == 1);
+            assert_eq!(attempts, [(2, 4), (0, 2)][..1 + failed as usize]);
+        }
     }
 }

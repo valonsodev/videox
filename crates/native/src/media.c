@@ -1,9 +1,7 @@
 #ifdef VIDEO_D3D
 #define COBJMACROS
-#define WIDL_C_INLINE_WRAPPERS
-#define WIDL_EXPLICIT_AGGREGATE_RETURNS
-#define INITGUID
 #endif
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,18 +30,17 @@
 #define VIDEO_FMT AV_PIX_FMT_VIDEOTOOLBOX
 #endif
 
-// Only opaque pointers cross the API. All timestamps use microseconds relative
-// to the start of the presentation, including streams with nonzero origins.
+// FFmpeg returns absolute microseconds. Rust owns the presentation timeline.
 typedef int (*VideoAbortCb)(const void *ctx);
 typedef struct {
     AVFormatContext *fmt;
     VideoAbortCb is_aborted;
     const void *abort_ctx;
-    int64_t origin;
 } Source;
 typedef struct {
     int id, type, width, height, depth, primaries, transfer, matrix, range;
-    int sar_num, sar_den, rotation;
+    int sar_num, sar_den;
+    double rotation;
     int64_t start, duration, bitrate;
     const char *name, *language, *title, *variant_bitrate;
 } Info;
@@ -52,17 +49,13 @@ typedef struct {
     int64_t duration, pts, pos;
 } PacketMeta;
 
-static int stream_rotation_turns(const AVStream *st) {
+static double stream_rotation(const AVStream *st) {
     const AVPacketSideData *sd = av_packet_side_data_get(
         st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data,
         AV_PKT_DATA_DISPLAYMATRIX);
     if (!sd || sd->size < 9 * (int)sizeof(int32_t))
         return 0;
-    double rot = av_display_rotation_get((const int32_t *)sd->data);
-    if (rot != rot)
-        return 0;
-    int q = (int)(4.5 - rot / 90.0);
-    return (q % 4 + 4) % 4;
+    return av_display_rotation_get((const int32_t *)sd->data);
 }
 
 static const char *tag(AVDictionary *dict, const char *key) {
@@ -87,7 +80,7 @@ void video_close(Source *src) {
     avformat_close_input(&src->fmt);
     free(src);
 }
-int video_open(Source *src, const char *url, const char *headers) {
+int video_open(Source *src, const char *url, const char *headers, int64_t *origin) {
     src->fmt = avformat_alloc_context();
     if (!src->fmt)
         return AVERROR(ENOMEM);
@@ -109,18 +102,13 @@ int video_open(Source *src, const char *url, const char *headers) {
         return ret;
     if ((ret = avformat_find_stream_info(src->fmt, NULL)) < 0)
         return ret;
-    src->origin = src->fmt->start_time == AV_NOPTS_VALUE ? 0 : src->fmt->start_time;
+    *origin = src->fmt->start_time;
     return 0;
 }
 int video_info(Source *s, int i, Info *out) {
     AVFormatContext *f = s->fmt;
     if (i < 0) {
-        // HLS VOD seeks by segment even when HTTP cannot seek the playlist.
-        // Ordinary byte streams need a seekable AVIOContext regardless of duration.
-        int can_seek =
-            !strcmp(f->iformat->name, "hls")
-                ? f->duration > 0
-                : f->pb && (f->pb->seekable & (AVIO_SEEKABLE_NORMAL | AVIO_SEEKABLE_TIME));
+        int can_seek = f->pb && (f->pb->seekable & (AVIO_SEEKABLE_NORMAL | AVIO_SEEKABLE_TIME));
         *out = (Info){.duration = f->duration,
                       .name = f->iformat->name,
                       .title = tag(f->metadata, "title"),
@@ -134,13 +122,13 @@ int video_info(Source *s, int i, Info *out) {
         AVRational sar = p->codec_type == AVMEDIA_TYPE_VIDEO
                              ? av_guess_sample_aspect_ratio(f, st, NULL)
                              : (AVRational){0, 1};
-        int rot = p->codec_type == AVMEDIA_TYPE_VIDEO ? stream_rotation_turns(st) * 90 : 0;
+        double rot = p->codec_type == AVMEDIA_TYPE_VIDEO ? stream_rotation(st) : 0;
         *out = (Info){.id = i,
                       .type = p->codec_type,
                       .width = p->width,
                       .height = p->height,
-                      .sar_num = sar.num > 0 && sar.den > 0 ? sar.num : 1,
-                      .sar_den = sar.num > 0 && sar.den > 0 ? sar.den : 1,
+                      .sar_num = sar.num,
+                      .sar_den = sar.den,
                       .rotation = rot,
                       .name = avcodec_get_name(p->codec_id),
                       .title = tag(st->metadata, "title"),
@@ -157,9 +145,8 @@ int video_info(Source *s, int i, Info *out) {
         AVChapter *c = f->chapters[i - f->nb_streams];
         *out = (Info){.type = 100,
                       .title = tag(c->metadata, "title"),
-                      .start = av_sat_sub64(av_rescale_q(c->start, c->time_base, AV_TIME_BASE_Q),
-                                            s->origin),
-                      .duration = av_rescale_q(c->end - c->start, c->time_base, AV_TIME_BASE_Q)};
+                      .start = av_rescale_q(c->start, c->time_base, AV_TIME_BASE_Q),
+                      .duration = av_rescale_q(av_sat_sub64(c->end, c->start), c->time_base, AV_TIME_BASE_Q)};
     } else
         return 0;
     return 1;
@@ -179,11 +166,10 @@ void video_reset_io(Source *s) {
         s->fmt->pb->error = 0;
     }
 }
-int video_seek(Source *s, int64_t us) {
+int video_seek(Source *s, int64_t target) {
     if (interrupted(s))
         return AVERROR_EXIT;
     video_reset_io(s);
-    int64_t target = av_sat_add64(s->origin, us);
     return avformat_seek_file(s->fmt, -1, INT64_MIN, target, target, AVSEEK_FLAG_BACKWARD);
 }
 int video_read_packet(Source *s, AVPacket *pkt, PacketMeta *meta) {
@@ -198,7 +184,7 @@ int video_read_packet(Source *s, AVPacket *pkt, PacketMeta *meta) {
         .duration = av_rescale_q(pkt->duration, time, AV_TIME_BASE_Q),
         .pts = pkt->pts == AV_NOPTS_VALUE
                    ? AV_NOPTS_VALUE
-                   : av_sat_sub64(av_rescale_q(pkt->pts, time, AV_TIME_BASE_Q), s->origin),
+                   : av_rescale_q(pkt->pts, time, AV_TIME_BASE_Q),
         .pos = pkt->pos,
     };
     return 1;
@@ -208,8 +194,6 @@ typedef struct {
     int width, height, hardware;
     int64_t pts, duration;
     uint64_t image, sem, value, pass_ns, mask_bytes, upload_bytes, download_bytes;
-    const uint8_t *pixels;
-    int samples;
     int decoder, depth, primaries, transfer, matrix, range;
 } Output;
 #include "bitmap.h"
@@ -217,7 +201,7 @@ typedef struct {
     Device *device;
     AVCodecContext *codec, *subtitle;
     AVRational time, sub_time;
-    int64_t origin, next, sub_origin, preroll_pos;
+    int64_t preroll_pos;
     AVFrame *frame, *download, *mapped, *held;
     AVFilterGraph *graph;
     AVBufferRef *interop;
@@ -228,8 +212,6 @@ typedef struct {
     AVChannelLayout swr_layout;
     int swr_format, swr_rate;
     int rate, channels;
-    uint8_t *buf;
-    unsigned capacity;
     ASS_Library *library;
     ASS_Renderer *renderer;
     ASS_Track *track;
@@ -309,15 +291,17 @@ static const AVCodec *find_hw_decoder(enum AVCodecID id, enum AVHWDeviceType hw_
     }
     return codec;
 }
-static AVCodecContext *open_codec(AVStream *st, Device *d, int thumbnail_threads,
-                                  int decode_backend) {
+typedef struct {
+    int backend, ordinal, rotation, threads, thumbnail;
+} DecodeConfig;
+
+static AVCodecContext *open_codec(AVStream *st, Device *d, const DecodeConfig *config) {
     AVBufferRef *hw_ctx = NULL;
     const AVCodec *codec = NULL;
     if (d) {
 #ifdef VIDEO_VK
-        hw_ctx = decoder_device(d, decode_backend);
+        hw_ctx = decoder_device(d, config->backend, config->ordinal);
 #else
-        (void)decode_backend;
         hw_ctx = av_buffer_ref(d->hw);
 #endif
         if (!hw_ctx)
@@ -325,7 +309,6 @@ static AVCodecContext *open_codec(AVStream *st, Device *d, int thumbnail_threads
         AVHWDeviceContext *hw = (void *)hw_ctx->data;
         codec = find_hw_decoder(st->codecpar->codec_id, hw->type);
     } else {
-        (void)decode_backend;
         codec = avcodec_find_decoder(st->codecpar->codec_id);
     }
     if (!codec) {
@@ -336,13 +319,9 @@ static AVCodecContext *open_codec(AVStream *st, Device *d, int thumbnail_threads
     if (!c || avcodec_parameters_to_context(c, st->codecpar) < 0)
         goto fail;
     c->pkt_timebase = st->time_base;
-    c->thread_count = c->codec_type == AVMEDIA_TYPE_VIDEO ? 4 : 1;
-    if (thumbnail_threads && !hw_ctx) {
-        // A preview often drains after a single key packet. Parallelize work
-        // within that picture without buffering subsequent frames.
+    c->thread_count = config->threads;
+    if (config->thumbnail && !hw_ctx)
         c->thread_type = FF_THREAD_SLICE;
-        c->thread_count = thumbnail_threads;
-    }
     if (hw_ctx) {
         c->hw_device_ctx = hw_ctx;
         hw_ctx = NULL;
@@ -375,7 +354,6 @@ void video_decoder_flush(Decoder *d, int flush_subs) {
         av_frame_unref(d->held);
     av_frame_unref(d->download);
     av_frame_unref(d->mapped);
-    d->next = 0;
     d->preroll_pos = 0;
     if (flush_subs) {
         while (d->bitmaps)
@@ -420,7 +398,6 @@ void video_decoder_free(Decoder *d) {
     swr_free(&d->swr);
     av_channel_layout_uninit(&d->swr_layout);
     sws_freeContext(d->sws);
-    av_free(d->buf);
     if (d->track)
         ass_free_track(d->track);
     if (d->renderer)
@@ -430,7 +407,7 @@ void video_decoder_free(Decoder *d) {
     free(d);
 }
 Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate, int channels,
-                       Source *sidecar, int thumbnail_threads, int decode_backend) {
+                       Source *sidecar, const DecodeConfig *config, int *hw_failed) {
     Source *subs = sidecar ? sidecar : s;
     if ((unsigned)stream >= s->fmt->nb_streams ||
         (sub >= 0 && (unsigned)sub >= subs->fmt->nb_streams))
@@ -439,22 +416,23 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
     if (!d)
         return NULL;
     AVStream *st = s->fmt->streams[stream];
-    if (thumbnail_threads && !(d->held = av_frame_alloc()))
+    if (config->thumbnail && !(d->held = av_frame_alloc()))
         goto fail;
-    d->codec = open_codec(st, device, thumbnail_threads, decode_backend);
-    if (!d->codec && device)
-        d->codec = open_codec(st, NULL, thumbnail_threads, 0);
+    d->codec = open_codec(st, config->backend ? device : NULL, config);
+    if (!d->codec) {
+        *hw_failed = !!config->backend;
+        goto fail;
+    }
     d->frame = av_frame_alloc();
     d->download = av_frame_alloc();
     d->mapped = av_frame_alloc();
-    if (!d->codec || !d->frame || !d->download || !d->mapped)
+    if (!d->frame || !d->download || !d->mapped)
         goto fail;
     d->rate = rate;
     d->channels = channels;
-    d->origin = s->origin;
     d->time = st->time_base;
     d->device = device;
-    d->rotation = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? stream_rotation_turns(st) : 0;
+    d->rotation = config->rotation;
 #ifdef VIDEO_PL
     if (device) {
         device_lock(device, true);
@@ -466,9 +444,8 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
 #endif
     if (sub >= 0) {
         AVStream *subtitle = subs->fmt->streams[sub];
-        d->sub_origin = sidecar ? 0 : s->origin;
         d->sub_time = subtitle->time_base;
-        d->subtitle = open_codec(subtitle, NULL, 0, 0);
+        d->subtitle = open_codec(subtitle, NULL, &(DecodeConfig){.threads = 1});
         if (!d->subtitle)
             goto fail;
         d->library = ass_library_init();
@@ -504,22 +481,23 @@ void video_swap_picture(Decoder *d) {
     d->frame = tmp;
 }
 
-static int64_t subtitle_pts(int64_t pts, int64_t packet, AVRational time, int64_t origin,
-                            int64_t next) {
-    if (pts == AV_NOPTS_VALUE && packet != AV_NOPTS_VALUE)
-        pts = av_rescale_q(packet, time, AV_TIME_BASE_Q);
-    return pts == AV_NOPTS_VALUE ? next : av_sat_sub64(pts, origin);
-}
+typedef struct {
+    int64_t origin, next;
+    int64_t (*timestamp)(int64_t, int64_t, int64_t, int64_t);
+    PaletteRow palette;
+} SubtitleOps;
 int video_send(Decoder *d, const AVPacket *pkt) { return avcodec_send_packet(d->codec, pkt); }
-void video_sub(Decoder *d, const AVPacket *pkt) {
+void video_sub(Decoder *d, const AVPacket *pkt, const SubtitleOps *ops) {
     if (!d->subtitle || (d->preroll_pos > 0 && pkt->pos >= 0 && pkt->pos <= d->preroll_pos))
         return;
     AVSubtitle sub = {0};
     int got = 0;
     if (avcodec_decode_subtitle2(d->subtitle, &sub, &got, pkt) >= 0 && got) {
-        int64_t pts = subtitle_pts(sub.pts, pkt->pts, d->sub_time, d->sub_origin, d->next);
+        int64_t packet = pkt->pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE
+                         : av_rescale_q(pkt->pts, d->sub_time, AV_TIME_BASE_Q);
+        int64_t pts = ops->timestamp(sub.pts, packet, ops->origin, ops->next);
         if (!sub.num_rects || sub.rects[0]->type == SUBTITLE_BITMAP)
-            bitmap_packet(&d->bitmaps, &sub, pts);
+            bitmap_packet(&d->bitmaps, &sub, pts, ops->palette);
         for (unsigned i = 0; i < sub.num_rects; i++) {
             char *line = sub.rects[i]->ass;
             if (line)
@@ -533,13 +511,14 @@ void video_sub(Decoder *d, const AVPacket *pkt) {
 // visible. Scan a bounded local window, decoding only the selected subtitles.
 // Matroska packets have physical file positions, so replayed packets can be
 // skipped without conflating different dialogue lines sharing a timestamp.
-void video_preroll(Source *s, Decoder *d, int sub, int64_t target) {
+void video_preroll(Source *s, Decoder *d, int sub, int64_t start, int64_t stop,
+                   const SubtitleOps *ops) {
     AVFormatContext *fmt = s->fmt;
-    if (!d->subtitle || (unsigned)sub >= fmt->nb_streams || target <= 0 || !fmt->url ||
+    if (!d->subtitle || (unsigned)sub >= fmt->nb_streams || !fmt->url ||
         !strstr(fmt->iformat->name, "matroska"))
         return;
     const char *protocol = avio_find_protocol_name(fmt->url);
-    if (!protocol || strcmp(protocol, "file") || video_seek(s, FFMAX(0, target - 30000000)) < 0)
+    if (!protocol || strcmp(protocol, "file") || video_seek(s, start) < 0)
         return;
 
     AVPacket *pkt = av_packet_alloc();
@@ -547,7 +526,6 @@ void video_preroll(Source *s, Decoder *d, int sub, int64_t target) {
         return;
     int64_t last = 0;
     int64_t budget = 64 * 1024 * 1024;
-    int64_t stop = av_sat_add64(s->origin, target);
     for (int i = 0; i < 8192 && budget > 0 && !interrupted(s); i++) {
         if (av_read_frame(fmt, pkt) < 0)
             break;
@@ -557,7 +535,7 @@ void video_preroll(Source *s, Decoder *d, int sub, int64_t target) {
         if (ts != AV_NOPTS_VALUE && av_compare_ts(ts, stream->time_base, stop, AV_TIME_BASE_Q) > 0)
             break;
         if (pkt->stream_index == sub && pkt->pos > 0) {
-            video_sub(d, pkt);
+            video_sub(d, pkt, ops);
             last = FFMAX(last, pkt->pos);
         }
         av_packet_unref(pkt);
@@ -574,11 +552,9 @@ int video_receive(Decoder *d, Output *o) {
     if (ret < 0)
         return ret;
     o->pts = f->best_effort_timestamp == AV_NOPTS_VALUE
-                 ? d->next
-                 : av_sat_sub64(av_rescale_q(f->best_effort_timestamp, d->time, AV_TIME_BASE_Q),
-                                d->origin);
+                 ? AV_NOPTS_VALUE
+                 : av_rescale_q(f->best_effort_timestamp, d->time, AV_TIME_BASE_Q);
     o->duration = av_rescale_q(f->duration, d->time, AV_TIME_BASE_Q);
-    d->next = av_sat_add64(o->pts, o->duration);
     o->width = f->width;
     o->height = f->height;
     o->hardware = !!f->hw_frames_ctx;
@@ -616,7 +592,7 @@ int video_receive(Decoder *d, Output *o) {
     }
     return 1;
 }
-int video_audio(Decoder *d, Output *o) {
+int video_audio_size(Decoder *d, int64_t *delay) {
     AVFrame *f = d->frame;
     if (!av_channel_layout_check(&f->ch_layout) || f->sample_rate <= 0)
         return AVERROR_INVALIDDATA;
@@ -650,23 +626,23 @@ int video_audio(Decoder *d, Output *o) {
         return n;
     if (n > INT_MAX / d->channels)
         return AVERROR(EOVERFLOW);
-    av_fast_malloc(&d->buf, &d->capacity, (size_t)FFMAX(n, 1) * d->channels * sizeof(float));
-    if (!d->buf)
-        return AVERROR(ENOMEM);
-    o->pts -= av_rescale(swr_get_delay(d->swr, f->sample_rate), 1000000, f->sample_rate);
-    int count = swr_convert(d->swr, &d->buf, n, (const uint8_t **)f->extended_data, f->nb_samples);
-    if (count < 0)
-        return count;
-    o->samples = count * d->channels;
-    o->pixels = d->buf;
-    return 0;
+    *delay = av_rescale(swr_get_delay(d->swr, f->sample_rate), 1000000, f->sample_rate);
+    return n * d->channels;
 }
-static ASS_Image *subtitles(Decoder *d, Output *o, int *changed, int64_t delay) {
+
+int video_audio(Decoder *d, float *samples, int capacity) {
+    AVFrame *f = d->frame;
+    uint8_t *dst = (uint8_t *)samples;
+    int count = swr_convert(d->swr, &dst, capacity / d->channels,
+                            (const uint8_t **)f->extended_data, f->nb_samples);
+    return count < 0 ? count : count * d->channels;
+}
+
+static ASS_Image *subtitles(Decoder *d, Output *o, int *changed, int64_t now) {
     if (!d->renderer)
         return NULL;
     ass_set_frame_size(d->renderer, o->width, o->height);
     ass_set_storage_size(d->renderer, d->frame->width, d->frame->height);
-    int64_t now = av_sat_sub64(o->pts, delay);
     ASS_Image *images = ass_render_frame(d->renderer, d->track, now / 1000, changed);
     if (o->width != d->sub_width || o->height != d->sub_height) {
         *changed = 2;
@@ -684,6 +660,48 @@ static ASS_Image *subtitles(Decoder *d, Output *o, int *changed, int64_t delay) 
         *changed = 2;
     d->visible = visible;
     return images;
+}
+
+// A cursor borrows the decoder's current libass and bitmap layers. No decoder
+// mutation is allowed until Rust has consumed the rows.
+typedef struct {
+    ASS_Image *mask;
+    Bitmap *bitmap;
+    int remaining;
+} LayerCursor;
+typedef struct {
+    const uint8_t *data;
+    int x, y, width, height, stride;
+    uint32_t color;
+    int rgba;
+} Layer;
+
+void video_layers(Decoder *d, Output *o, int64_t now, LayerCursor *cursor) {
+#ifdef VIDEO_PL
+    // CPU rendering consumes libass's change flag. Force a refresh on return to GPU.
+    d->overlay_dirty = true;
+#endif
+    int changed = 0;
+    cursor->mask = subtitles(d, o, &changed, now);
+    cursor->bitmap = d->bitmaps;
+    cursor->remaining = d->visible;
+}
+
+int video_next_layer(LayerCursor *cursor, Layer *layer) {
+    if (cursor->mask) {
+        ASS_Image *m = cursor->mask;
+        cursor->mask = m->next;
+        *layer = (Layer){m->bitmap, m->dst_x, m->dst_y, m->w, m->h, m->stride, m->color, 0};
+        return 1;
+    }
+    if (cursor->remaining > 0 && cursor->bitmap) {
+        Bitmap *b = cursor->bitmap;
+        cursor->bitmap = b->next;
+        cursor->remaining--;
+        *layer = (Layer){b->rgba, b->x, b->y, b->w, b->h, 4 * b->w, 0, 1};
+        return 1;
+    }
+    return 0;
 }
 
 #ifdef VIDEO_PL
@@ -767,12 +785,13 @@ static bool overlay(Decoder *d, Output *o, ASS_Image *img, int changed) {
 }
 #endif
 #ifdef VIDEO_VK
-static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
+int video_render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t now) {
     pl_gpu gpu = d->device->gpu;
     Slot *s = *slot;
     if (s && (s->width != o->width || s->height != o->height || s->hdr != hdr)) {
-        video_slot_free(d->device, s);
-        s = *slot = NULL;
+        // Only matching slots may be reused. Rust retires the mismatched slot
+        // after waiting for its last successful timeline signal.
+        return AVERROR(EINVAL);
     }
     if (!s) {
         pl_fmt fmt = pl_find_named_fmt(gpu, hdr ? "rgba16f" : "rgba8");
@@ -799,7 +818,7 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
                                           .qf = VK_QUEUE_FAMILY_IGNORED, .semaphore = s->ready));
     }
     int changed = 0;
-    ASS_Image *images = subtitles(d, o, &changed, delay);
+    ASS_Image *images = subtitles(d, o, &changed, now);
     if (!overlay(d, o, images, changed))
         return AVERROR_EXTERNAL;
     struct pl_frame src = {0};
@@ -849,27 +868,19 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
 #elif defined(VIDEO_D3D)
 #include "d3d_render.h"
 #else
-#include "metal_render.h"
+const void *video_pixel_buffer(Decoder *d, int *rotation) {
+    *rotation = d->held ? d->rotation : 0;
+    return d->frame->format == AV_PIX_FMT_VIDEOTOOLBOX ? d->frame->data[3] : NULL;
+}
 #endif
 #include "tone_map.h"
-int video_render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
-#ifdef VIDEO_D3D
-    // Serialize the shared immediate context and fence with FFmpeg.
-    device_lock(d->device, true);
-    int rc = render_gpu(d, o, slot, hdr, delay);
-    device_lock(d->device, false);
-    return rc;
-#else
-    return render_gpu(d, o, slot, hdr, delay);
-#endif
-}
 
 int video_rgba_size(const Output *o) {
     return av_image_get_buffer_size(AV_PIX_FMT_RGBA, o->width, o->height, 1);
 }
 
 // The caller owns the packed RGBA destination for the lifetime of the frame.
-int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba, int64_t delay) {
+int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba) {
     AVFrame *f = d->frame;
     if (f->hw_frames_ctx) {
         av_frame_unref(d->download);
@@ -909,75 +920,10 @@ int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba, int64_t delay) {
     int full_range = format != f->format || f->color_range == AVCOL_RANGE_JPEG;
     sws_setColorspaceDetails(d->sws, coeff, full_range, coeff, 1, 0, 65536, 65536);
     int stride[4] = {4 * w};
-    if (turns) {
-        av_fast_malloc(&d->buf, &d->capacity, (size_t)w * h * 4 + 64);
-        if (!d->buf)
-            return AVERROR(ENOMEM);
-    }
-    uint8_t *planes[4] = {turns ? d->buf : rgba};
+    uint8_t *planes[4] = {rgba};
     if (sws_scale(d->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, planes,
                   stride) != h)
         return AVERROR_EXTERNAL;
-    if (turns) {
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++) {
-                int dx = turns == 1 ? h - 1 - y : turns == 2 ? w - 1 - x : y;
-                int dy = turns == 1 ? x : turns == 2 ? h - 1 - y : w - 1 - x;
-                memcpy(rgba + 4 * ((size_t)dy * (size_t)o->width + (size_t)dx),
-                       d->buf + 4 * ((size_t)y * (size_t)w + (size_t)x), 4);
-            }
-        return 0; // Thumbnail decoders never composite subtitles.
-    }
-#ifdef VIDEO_PL
-    // A CPU render consumes libass's change flag too. Refresh cached masks
-    // when the next frame can use the GPU again.
-    d->overlay_dirty = true;
-#endif
-    int changed;
-    for (ASS_Image *m = subtitles(d, o, &changed, delay); m; m = m->next) {
-        int opacity = 255 - (m->color & 255);
-        if (!opacity)
-            continue;
-        for (int y = 0; y < m->h; y++) {
-            int dy = y + m->dst_y;
-            if ((unsigned)dy >= (unsigned)o->height)
-                continue;
-            for (int x = 0; x < m->w; x++) {
-                int dx = x + m->dst_x;
-                if ((unsigned)dx >= (unsigned)o->width)
-                    continue;
-                int a = m->bitmap[(size_t)y * m->stride + x] * opacity / 255;
-                if (!a)
-                    continue;
-                uint8_t *dst = rgba + (size_t)dy * (size_t)stride[0] + 4 * (size_t)dx;
-                for (int c = 0; c < 3; c++)
-                    dst[c] =
-                        (dst[c] * (255 - a) + ((m->color >> (24 - c * 8)) & 255) * a + 127) / 255;
-            }
-        }
-    }
-    Bitmap *b = d->bitmaps;
-    for (int i = 0; i < d->visible; i++, b = b->next) {
-        if (b->x >= f->width || b->y >= f->height)
-            continue;
-        int left = av_rescale_rnd(b->x, o->width, f->width, AV_ROUND_UP);
-        int top = av_rescale_rnd(b->y, o->height, f->height, AV_ROUND_UP);
-        for (int y = top; y < o->height; y++) {
-            int by = (int64_t)y * f->height / o->height - b->y;
-            if (by >= b->h)
-                break;
-            for (int x = left; x < o->width; x++) {
-                int bx = (int64_t)x * f->width / o->width - b->x;
-                if (bx >= b->w)
-                    break;
-                const uint8_t *src = b->rgba + 4 * (by * b->w + bx);
-                if (!src[3])
-                    continue;
-                uint8_t *dst = rgba + (size_t)y * (size_t)stride[0] + 4 * (size_t)x;
-                for (int c = 0; c < 3; c++)
-                    dst[c] = (src[c] * src[3] + dst[c] * (255 - src[3]) + 127) / 255;
-            }
-        }
-    }
-    return 0;
+    // The Rust caller rotates the packed thumbnail and composites subtitle layers.
+    return turns;
 }

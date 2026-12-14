@@ -9,11 +9,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(windows)]
+#[path = "d3d.rs"]
+mod backend;
+#[cfg(target_os = "macos")]
+#[path = "metal.rs"]
+mod backend;
 mod decoder;
 mod ffi;
 mod metadata;
 mod packet;
+mod pixels;
 mod platform;
+#[cfg(not(any(windows, target_os = "macos")))]
 mod vulkan;
 
 pub use decoder::{AudioDecoder, Frame, GpuFrame, Pixels, ThumbnailVideo, VideoDecoder};
@@ -72,12 +80,15 @@ pub struct Device {
     #[cfg(not(any(windows, target_os = "macos")))]
     host_queue: u32,
     #[cfg(not(any(windows, target_os = "macos")))]
-    internally_synchronized: bool,
-    #[cfg(not(any(windows, target_os = "macos")))]
     vendor_id: u32,
     #[cfg(not(any(windows, target_os = "macos")))]
     video_decode_caps: vulkan::VulkanVideoDecodeCaps,
-    // Keep the host instance/device alive until after `video_device_free` runs in `Drop`.
+    // Fields drop in declaration order after Drop releases FFmpeg and libplacebo.
+    // Destroy the logical device before releasing the host instance.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    vk: vulkan::LogicalDevice,
+    #[cfg(any(windows, target_os = "macos"))]
+    backend: backend::Backend,
     _owner: Box<dyn Send + Sync>,
 }
 // SAFETY: `NativeDevice` handles and metadata are immutable after initialization.
@@ -113,50 +124,16 @@ impl Device {
             "null Vulkan instance or physical device"
         );
         ensure!(!features.is_null(), "null Vulkan feature chain");
-        let count = c_int::try_from(extensions.len()).context("too many Vulkan extensions")?;
-        // SAFETY: Caller guarantees every non-null extension pointer is a valid
-        // static NUL-terminated C string; `parse_extensions` rejects null entries.
-        let ext_caps = unsafe { vulkan::parse_extensions(extensions) }?;
-        let mut probe = vulkan::RawVkProbe::default();
-        // SAFETY: `physical` is a valid non-null `VkPhysicalDevice` per caller
-        // contract and `probe` is an exclusively owned writable `RawVkProbe`.
-        let probed = unsafe {
-            ffi::video_vulkan_probe(
-                physical,
-                c_int::from(ext_caps.has_internal_sync),
-                &mut probe,
-            )
-        };
-        ensure!(
-            probed == 0,
-            "failed to probe Vulkan physical device capabilities"
-        );
-        let plan = vulkan::plan_vulkan_device(&probe, ext_caps, vulkan::QueueMode::from_env())
-            .context("no compatible Vulkan video device or safely synchronized graphics queue")?;
-        let mut handle = 0u64;
-        // SAFETY: Non-null handles, feature chain, and extension pointers are verified
-        // above; caller upholds Vulkan handle validity, `'static` extension strings,
-        // `VkPhysicalDeviceFeatures2` layout, and `owner` lifetime. `plan.raw` was
-        // constructed and bounds-checked by `plan_vulkan_device`.
-        let raw = NonNull::new(unsafe {
-            ffi::video_device_create(
-                instance,
-                physical,
-                extensions.as_ptr(),
-                count,
-                features,
-                &plan.raw,
-                &mut handle,
-            )
-        })
-        .context("no compatible Vulkan video device or safely synchronized graphics queue")?;
-        ensure!(handle != 0, "native Vulkan device returned null handle");
+        // SAFETY: The caller guarantees handle, extension and feature lifetimes.
+        // The owner below retains the instance for the full lifetime of the device.
+        let (vk, raw, plan) =
+            unsafe { vulkan::LogicalDevice::create(instance, physical, extensions, features) }?;
         Ok(Arc::new(Self {
             raw,
-            handle,
+            handle: vk.handle(),
+            vk,
             family: plan.graphics_family(),
             host_queue: plan.host_queue(),
-            internally_synchronized: plan.internally_synchronized(),
             vendor_id: plan.vendor_id,
             video_decode_caps: plan.video_decode_caps,
             _owner: Box::new(owner),
@@ -181,10 +158,10 @@ impl Device {
         ensure!(!queue.is_null(), "null native command queue");
         // SAFETY: Non-null pointers are verified above; caller guarantees valid host
         // graphics handles kept alive by `owner` until after `Device::drop`.
-        let raw = NonNull::new(unsafe { ffi::video_platform_new(device, queue) })
-            .context("native video initialization failed")?;
+        let (backend, raw) = unsafe { backend::Backend::new(device, queue) }?;
         Ok(Arc::new(Self {
             raw,
+            backend,
             handle: device.addr() as u64,
             family: 0,
             _owner: Box::new(owner),
@@ -197,10 +174,8 @@ impl Device {
     /// `vkDeviceWaitIdle` external synchronization rules for the host queue.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub unsafe fn wait_idle(&self) -> i32 {
-        // SAFETY: `self.raw` is a live `NativeDevice`. Caller guarantees exclusive
-        // host-queue access; `video_device_wait_idle` locks the native media queues
-        // before invoking `vkDeviceWaitIdle`.
-        unsafe { ffi::video_device_wait_idle(self.raw.as_ptr()) }
+        // SAFETY: The caller excludes host submissions. Both handles belong to self.
+        unsafe { self.vk.wait_idle(self.raw) }
     }
     /// Raw native device handle (`VkDevice`, `ID3D12Device*`, or `id<MTLDevice>`).
     pub fn handle(&self) -> u64 {
@@ -214,7 +189,7 @@ impl Device {
     /// Whether the Vulkan device uses `VK_KHR_internally_synchronized_queues`.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn internally_synchronized(&self) -> bool {
-        self.internally_synchronized
+        self.vk.internal_sync
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     pub(crate) fn select_decode_backend(&self, codec_name: &str) -> c_int {
@@ -228,7 +203,7 @@ impl Device {
 }
 impl Drop for Device {
     fn drop(&mut self) {
-        // SAFETY: `self.raw` was created by `video_device_create` or `video_platform_new`
+        // SAFETY: `self.raw` was created by `video_device_import` or the platform media import
         // and is uniquely owned here. `Drop::drop` runs before fields drop, so
         // `self._owner` keeps the host graphics instance/device alive until after
         // `video_device_free` returns.
@@ -299,7 +274,7 @@ impl UnopenedSource {
         Interrupt(Arc::downgrade(&self.abort))
     }
 
-    fn into_opened(mut self) -> Source {
+    fn into_opened(mut self, origin: i64) -> Source {
         let raw = self
             .raw
             .take()
@@ -307,6 +282,7 @@ impl UnopenedSource {
         // Distinguishes packets and decoders of different sources; never reused.
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Source {
+            origin,
             raw,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             abort: Arc::clone(&self.abort),
@@ -335,6 +311,7 @@ impl Drop for UnopenedSource {
 /// assert_sync::<videox_native::Source>();
 /// ```
 pub struct Source {
+    origin: i64,
     raw: NonNull<NativeSource>,
     // Unique per opened source; tags packets so decoders reject foreign input.
     id: u64,
@@ -374,13 +351,18 @@ impl Source {
         let headers = headers.map(CString::new).transpose()?;
         let pending = UnopenedSource::alloc()?;
         register(pending.interrupt());
+        let mut origin = 0;
         let headers_ptr = headers.as_ref().map_or(ptr::null(), |h| h.as_ptr());
         // SAFETY: `pending` owns a freshly allocated, unopened `NativeSource`, `url` is
         // a valid NUL-terminated C string, and `headers_ptr` is either NULL or a valid
         // NUL-terminated C string for the duration of `video_open`.
-        check(unsafe { ffi::video_open(pending.as_ptr(), url.as_ptr(), headers_ptr) })
+        check(unsafe { ffi::video_open(pending.as_ptr(), url.as_ptr(), headers_ptr, &mut origin) })
             .context("opening input")?;
-        Ok(pending.into_opened())
+        Ok(pending.into_opened(if origin == ffi::AV_NOPTS_VALUE {
+            0
+        } else {
+            origin
+        }))
     }
     /// Create a cross-thread cancellation handle for this source.
     pub fn interrupt(&self) -> Interrupt {
@@ -414,7 +396,7 @@ impl Source {
     /// Seek to `us` microseconds relative to stream start.
     pub fn seek(&mut self, us: i64) -> Result<()> {
         // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
-        check(unsafe { ffi::video_seek(self.raw.as_ptr(), us) })?;
+        check(unsafe { ffi::video_seek(self.raw.as_ptr(), self.origin.saturating_add(us)) })?;
         Ok(())
     }
     fn read_into(&mut self, raw: &mut AvPacket) -> Result<Option<ffi::RawPacketMeta>> {
@@ -424,6 +406,9 @@ impl Source {
         let got = check(unsafe {
             ffi::video_read_packet(self.raw.as_ptr(), raw.as_mut_ptr(), &mut meta)
         })?;
+        if meta.pts != ffi::AV_NOPTS_VALUE {
+            meta.pts = meta.pts.saturating_sub(self.origin);
+        }
         Ok((got != 0).then_some(meta))
     }
     /// Read the next compressed packet, or `None` at end of input.
