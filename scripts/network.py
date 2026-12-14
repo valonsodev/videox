@@ -56,12 +56,12 @@ with ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Hls,directory=folder)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     try:
         base = f'http://127.0.0.1:{server.server_port}'
-        subprocess.run(['cargo','test','-p','wgpu-video','--test','thumbnail','thumbnail_network','--','--ignored'],
+        subprocess.run(['cargo','test','--locked','-p','wgpu-video','--test','thumbnail','thumbnail_network','--','--ignored'],
             cwd=root,env=dict(os.environ,VIDEO_TEST_THUMBNAIL=base),check=True,timeout=60)
         for name,case in [('master.m3u8','hls'),('norange.mp4','no_range'),('live.m3u8','live_window')]:
             url=f'http://127.0.0.1:{server.server_port}/{name}'
             start=time.monotonic()
-            subprocess.run(['cargo','test','-p','wgpu-video',case,'--','--ignored'],
+            subprocess.run(['cargo','test','--locked','-p','wgpu-video','--test','play',case,'--','--ignored'],
                 cwd=root,env=dict(os.environ,VIDEO_TEST_HLS=url),check=True,timeout=60)
     finally:
         server.shutdown()

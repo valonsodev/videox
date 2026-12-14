@@ -39,6 +39,6 @@ jobs:
       - name: Open or update draft release PR
         env:
           # Optional PAT/App token allows CI workflows to trigger on the PR.
-          # Falls back to GITHUB_TOKEN with zero required setup.
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
-        run: release-plz release-pr --git-token "$GITHUB_TOKEN"
+          # The default token requires permission to create pull requests.
+          GIT_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
+        run: release-plz release-pr

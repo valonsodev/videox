@@ -3,7 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --workspace --all-features --examples
-mkdir -p benchmarks
 for v in 30 31; do
   VK_LAYER_VALIDATE_SYNC=1 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
     target/debug/examples/probe$v fixtures/main10.mkv 2>&1 | tee "target/validation-$v.log"
@@ -19,4 +18,4 @@ VIDEO_HDR=1 VK_LAYER_VALIDATE_SYNC=1 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validat
   target/debug/examples/probe31 fixtures/hdr.mkv 2>&1 | tee target/validation-hdr.log
 if grep -q '^ERROR:' target/validation-hdr.log; then exit 1; fi
 VK_INSTANCE_LAYERS=VK_LAYER_LUNARG_api_dump target/debug/examples/probe31 fixtures/main10.mkv >target/vk-dump.txt
-python3 scripts/trace.py target/vk-dump.txt >benchmarks/vulkan-trace.json
+python3 scripts/trace.py target/vk-dump.txt >target/vulkan-trace.json

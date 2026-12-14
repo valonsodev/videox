@@ -38,38 +38,9 @@ pub fn run() -> Result<()> {
     if std::env::var_os("VIDEO_STRESS").is_some() {
         return stress(&output, &url);
     }
-    if let Ok(mode) = std::env::var("VIDEO_THUMBNAILS") {
-        use std::time::{Duration, Instant};
-        use wgpu_video::thumbnail::{Precision, ThumbnailDecoder, ThumbnailRequest};
-        if mode == "bench" {
-            let mut previews = ThumbnailDecoder::builder(&url)
-                .device(output.native())
-                .build();
-            let start = Instant::now();
-            previews.prewarm(Duration::from_millis(137), Default::default())?;
-            println!("prewarm_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
-            let mut extract = Vec::new();
-            let mut ready = Vec::new();
-            for i in 1..=96 {
-                let start = Instant::now();
-                let frame = previews.extract(ThumbnailRequest::at(Duration::from_millis(
-                    (i * 7919 + 137) % 120_000,
-                )))?;
-                extract.push(start.elapsed().as_secs_f64() * 1000.);
-                ensure!(frame.hardware && frame.upload_bytes == 0 && frame.download_bytes == 0);
-                if i == 1 {
-                    println!("decoder={:?}", frame.decoder);
-                }
-                let _texture = output.texture(frame)?;
-                output.device().poll(w::PollType::wait_indefinitely())?;
-                ready.push(start.elapsed().as_secs_f64() * 1000.);
-            }
-            for (name, mut samples) in [("extract", extract), ("import_and_wait", ready)] {
-                samples.sort_by(f64::total_cmp);
-                println!("{name} p50_ms={:.3} p95_ms={:.3}", samples[47], samples[91]);
-            }
-            return Ok(());
-        }
+    if std::env::var_os("VIDEO_THUMBNAILS").is_some() {
+        use std::time::Duration;
+        use wgpu_video::thumbnail::{Precision, ThumbnailRequest};
         let player = wgpu_video::Player::builder(&url)
             .audio(false)
             .device(output.native())
@@ -87,7 +58,8 @@ pub fn run() -> Result<()> {
                 }),
             )?;
             ensure!(
-                frame.download_bytes == 0
+                frame.hardware
+                    && frame.download_bytes == 0
                     && frame.upload_bytes == 0
                     && matches!(frame.pixels, Pixels::Gpu(_))
             );

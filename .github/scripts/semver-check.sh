@@ -16,26 +16,16 @@ if ! command -v cargo-semver-checks >/dev/null 2>&1; then
   exit 1
 fi
 
-# Sparse crates.io index path for a crate name (per Cargo sparse registry spec).
-crates_io_index_url() {
-  local name=${1,,}
-  local len=${#name}
-  if (( len == 1 )); then
-    printf 'https://index.crates.io/1/%s' "$name"
-  elif (( len == 2 )); then
-    printf 'https://index.crates.io/2/%s' "$name"
-  elif (( len == 3 )); then
-    printf 'https://index.crates.io/3/%s/%s' "${name:0:1}" "$name"
-  else
-    printf 'https://index.crates.io/%s/%s/%s' "${name:0:2}" "${name:2:2}" "$name"
-  fi
-}
-
+# All four workspace names share the same sparse-index prefix.
 is_published_on_crates_io() {
-  local name=$1
-  local url
-  url=$(crates_io_index_url "$name")
-  curl -fsSI --connect-timeout 5 --max-time 10 "$url" >/dev/null 2>&1
+  local name=$1 status
+  status=$(curl -sS --retry 3 --connect-timeout 5 --max-time 15 \
+    -o /dev/null -w '%{http_code}' "https://index.crates.io/wg/pu/$name") || exit 1
+  case $status in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) echo "error: crates.io returned HTTP $status for $name" >&2; exit 1 ;;
+  esac
 }
 
 latest_release_tag() {
