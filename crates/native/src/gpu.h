@@ -59,6 +59,21 @@ typedef struct {
     VideoVkFfmpegQueue ffmpeg_queues[VIDEO_VK_MAX_QUEUES];
 } VideoVkPlan;
 
+// vulkan.rs mirrors these layouts and Vulkan constants without bindgen.
+_Static_assert(sizeof(VideoVkProbe) == 20 + VIDEO_VK_MAX_QUEUES * 12, "vulkan.rs RawVkProbe");
+_Static_assert(sizeof(VideoVkPlan) == 24 + VIDEO_VK_MAX_QUEUES * 24, "vulkan.rs RawVkPlan");
+_Static_assert(VK_QUEUE_GRAPHICS_BIT == 0x1 && VK_QUEUE_COMPUTE_BIT == 0x2 &&
+                   VK_QUEUE_TRANSFER_BIT == 0x4 && VK_QUEUE_VIDEO_DECODE_BIT_KHR == 0x20,
+               "vulkan.rs queue flags");
+_Static_assert(VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR == 0x4,
+               "vulkan.rs queue create flag");
+_Static_assert(VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR == 1 &&
+                   VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR == 2 &&
+                   VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR == 4 &&
+                   VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR == 8,
+               "vulkan.rs decode operations");
+_Static_assert(VK_API_VERSION_1_3 == ((1u << 22) | (3u << 12)), "vulkan.rs API version");
+
 typedef struct {
     pl_log log;
     pl_gpu gpu;
@@ -68,7 +83,6 @@ typedef struct {
     pl_vulkan vk;
     AVBufferRef *hw;
     pthread_mutex_t decode_lock;
-    uint32_t host_queue;
     VkDeviceQueueCreateFlags flags;
     int has_drm_ext;
 } Device;
@@ -155,6 +169,7 @@ int video_vulkan_probe(uint64_t physical_raw, int query_internal_sync, VideoVkPr
         videos[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR;
     }
     vkGetPhysicalDeviceQueueFamilyProperties2(physical, &n, props);
+    out->queue_family_count = n;
     for (unsigned i = 0; i < n; i++) {
         out->families[i].queue_flags = props[i].queueFamilyProperties.queueFlags;
         out->families[i].queue_count = props[i].queueFamilyProperties.queueCount;
@@ -171,33 +186,41 @@ int video_vulkan_probe(uint64_t physical_raw, int query_internal_sync, VideoVkPr
     return 0;
 }
 
-static bool validate_vk_plan(const VideoVkPlan *plan) {
+// Defense in depth for the Rust planner: reject any plan that would index past
+// `priorities`/`queues`, repeat a queue family (VUID-VkDeviceCreateInfo-
+// queueFamilyIndex-02802), or export to FFmpeg a queue that was never created.
+int video_vk_plan_valid(const VideoVkPlan *plan) {
     if (!plan || plan->create_queue_count == 0 || plan->create_queue_count > VIDEO_VK_MAX_QUEUES ||
-        plan->ffmpeg_queue_count > VIDEO_VK_MAX_QUEUES || plan->host_queue > 1)
-        return false;
+        plan->ffmpeg_queue_count == 0 || plan->ffmpeg_queue_count > VIDEO_VK_MAX_QUEUES ||
+        plan->host_queue > 1 || plan->graphics_family >= VIDEO_VK_MAX_QUEUES)
+        return 0;
     if (plan->queue_create_flags != 0 &&
         plan->queue_create_flags != VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR)
-        return false;
-    bool has_graphics = false;
+        return 0;
+    // Shared host/libplacebo queue 0 is only sound with internal synchronization.
+    if (plan->host_queue == 0 && !plan->queue_create_flags)
+        return 0;
+    uint32_t created[VIDEO_VK_MAX_QUEUES] = {0};
     for (uint32_t i = 0; i < plan->create_queue_count; i++) {
+        uint32_t family = plan->create_queues[i].family_index;
         uint32_t qcount = plan->create_queues[i].queue_count;
-        if (qcount == 0 || qcount > 2)
-            return false;
-        if (plan->create_queues[i].family_index == plan->graphics_family) {
-            if (qcount != plan->host_queue + 1)
-                return false;
-            has_graphics = true;
-        }
+        if (family >= VIDEO_VK_MAX_QUEUES || created[family] || qcount == 0 || qcount > 2)
+            return 0;
+        if (family == plan->graphics_family && qcount != plan->host_queue + 1)
+            return 0;
+        created[family] = qcount;
     }
-    if (!has_graphics)
-        return false;
+    if (!created[plan->graphics_family])
+        return 0;
+    uint64_t exported = 0;
     for (uint32_t i = 0; i < plan->ffmpeg_queue_count; i++) {
-        if (plan->ffmpeg_queues[i].family_index > (uint32_t)INT_MAX ||
-            plan->ffmpeg_queues[i].num_queues == 0 || plan->ffmpeg_queues[i].num_queues > 2 ||
-            plan->ffmpeg_queues[i].flags == 0)
-            return false;
+        const VideoVkFfmpegQueue *q = &plan->ffmpeg_queues[i];
+        if (q->family_index >= VIDEO_VK_MAX_QUEUES || (exported >> q->family_index & 1) ||
+            q->num_queues == 0 || q->num_queues > created[q->family_index] || q->flags == 0)
+            return 0;
+        exported |= UINT64_C(1) << q->family_index;
     }
-    return true;
+    return 1;
 }
 
 // Create the shared VkDevice, libplacebo Vulkan wrapper, and FFmpeg hwdevice
@@ -207,7 +230,7 @@ Device *video_device_create(uint64_t instance_raw, uint64_t physical_raw,
                             const VkPhysicalDeviceFeatures2 *features, const VideoVkPlan *plan,
                             uint64_t *out) {
     if (!instance_raw || !physical_raw || count < 0 || (count > 0 && !extensions) || !features ||
-        !out || !validate_vk_plan(plan))
+        !out || !video_vk_plan_valid(plan))
         return NULL;
     VkInstance instance = (VkInstance)(uintptr_t)instance_raw;
     VkPhysicalDevice physical = (VkPhysicalDevice)(uintptr_t)physical_raw;
@@ -227,7 +250,6 @@ Device *video_device_create(uint64_t instance_raw, uint64_t physical_raw,
         memcpy(d->extensions, extensions, (size_t)count * sizeof(*extensions));
     }
     d->count = count;
-    d->host_queue = plan->host_queue;
     d->flags = plan->queue_create_flags;
     d->has_drm_ext = plan->has_drm_ext != 0;
 

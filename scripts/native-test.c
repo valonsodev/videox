@@ -106,7 +106,7 @@ static void test_vulkan_ffi_guards(void) {
         .num_queues = 1,
         .flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
     };
-    assert(validate_vk_plan(&plan));
+    assert(video_vk_plan_valid(&plan));
 
     // Null / negative / inconsistent argument guards return NULL before touching Vulkan.
     assert(!video_device_create(0, 1, NULL, 0, &features, &plan, &out));
@@ -120,40 +120,65 @@ static void test_vulkan_ffi_guards(void) {
     // Malformed plan guards prevent OOB priorities/queues reads.
     VideoVkPlan bad = plan;
     bad.create_queue_count = 0;
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
     assert(!video_device_create(1, 1, NULL, 0, &features, &bad, &out));
 
     bad = plan;
     bad.create_queue_count = VIDEO_VK_MAX_QUEUES + 1;
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
 
     bad = plan;
     bad.create_queues[0].queue_count = 3; // exceeds priorities[2]
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
 
     bad = plan;
     bad.host_queue = 2;
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
 
     bad = plan;
     bad.queue_create_flags = 0x10; // unknown flag
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
 
     bad = plan;
     bad.graphics_family = 7; // absent from create_queues
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
 
     bad = plan;
     bad.create_queues[0].queue_count = 1; // mismatches host_queue + 1 (2)
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
 
     bad = plan;
     bad.ffmpeg_queues[0].flags = 0;
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
 
     bad = plan;
     bad.ffmpeg_queues[0].num_queues = 0;
-    assert(!validate_vk_plan(&bad));
+    assert(!video_vk_plan_valid(&bad));
+
+    bad = plan;
+    bad.ffmpeg_queue_count = 0;
+    assert(!video_vk_plan_valid(&bad));
+
+    bad = plan;
+    bad.create_queue_count = 2;
+    bad.create_queues[1] = bad.create_queues[0]; // repeated family
+    assert(!video_vk_plan_valid(&bad));
+
+    bad = plan;
+    bad.ffmpeg_queues[0].family_index = 3; // never created
+    assert(!video_vk_plan_valid(&bad));
+
+    bad = plan;
+    bad.create_queues[0].family_index = VIDEO_VK_MAX_QUEUES;
+    bad.graphics_family = VIDEO_VK_MAX_QUEUES;
+    assert(!video_vk_plan_valid(&bad));
+
+    bad = plan;
+    bad.host_queue = 0; // shared queue 0 needs internal synchronization
+    bad.create_queues[0].queue_count = 1;
+    assert(!video_vk_plan_valid(&bad));
+    bad.queue_create_flags = VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR;
+    assert(video_vk_plan_valid(&bad));
 
     // Null guards on wait_idle and slot_free.
     assert(video_device_wait_idle(NULL) == VK_ERROR_INITIALIZATION_FAILED);

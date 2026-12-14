@@ -137,6 +137,8 @@ unsafe extern "C" {
     ) -> *mut NativeDevice;
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn video_platform_new(device: *mut c_void, queue: *mut c_void) -> *mut NativeDevice;
+    #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+    pub(crate) fn video_vk_plan_valid(plan: *const RawVkPlan) -> c_int;
     #[cfg(not(any(windows, target_os = "macos")))]
     pub(crate) fn video_device_wait_idle(d: *mut NativeDevice) -> c_int;
     pub(crate) fn video_device_free(d: *mut NativeDevice);

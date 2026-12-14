@@ -111,7 +111,13 @@ impl Default for RawVkPlan {
     }
 }
 
-/// Enabled Vulkan Video decode codec extensions on the negotiated device.
+// `gpu.h` statically asserts the same sizes and Vulkan constant values.
+const _: () = {
+    assert!(std::mem::size_of::<RawVkProbe>() == 20 + VK_MAX_QUEUE_FAMILIES * 12);
+    assert!(std::mem::size_of::<RawVkPlan>() == 24 + VK_MAX_QUEUE_FAMILIES * 24);
+};
+
+/// Vulkan Video codecs supported by a set of extensions or queues.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VulkanVideoDecodeCaps {
     pub h264: bool,
@@ -121,6 +127,7 @@ pub(crate) struct VulkanVideoDecodeCaps {
 }
 
 impl VulkanVideoDecodeCaps {
+    /// `codec_name` is FFmpeg's `avcodec_get_name`, as reported by `MediaInfo`.
     pub(crate) fn supports_codec(self, codec_name: &str) -> bool {
         match codec_name {
             "h264" => self.h264,
@@ -345,11 +352,15 @@ pub(crate) fn plan_vulkan_device(
         ..RawVkPlan::default()
     };
 
+    let mut decode_ops = 0;
     for (idx, q) in families.iter().enumerate() {
         let is_graphics = idx == graphics_idx;
         let is_video_decode =
             (q.queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0 && q.queue_count > 0;
 
+        if is_video_decode {
+            decode_ops |= q.video_caps;
+        }
         if is_graphics || is_video_decode {
             let create_idx = raw.create_queue_count as usize;
             raw.create_queues[create_idx] = RawVkQueueCreate {
@@ -379,10 +390,18 @@ pub(crate) fn plan_vulkan_device(
         }
     }
 
+    // A codec extension alone cannot decode a frame. At least one of the
+    // queues exported to FFmpeg must support the corresponding operation.
+    let enabled = ext_caps.video_decode;
     Ok(VulkanDevicePlan {
         raw,
         vendor_id: probe.vendor_id,
-        video_decode_caps: ext_caps.video_decode,
+        video_decode_caps: VulkanVideoDecodeCaps {
+            h264: enabled.h264 && decode_ops & 1 != 0,
+            hevc: enabled.hevc && decode_ops & 2 != 0,
+            av1: enabled.av1 && decode_ops & 4 != 0,
+            vp9: enabled.vp9 && decode_ops & 8 != 0,
+        },
     })
 }
 
@@ -408,7 +427,7 @@ impl VulkanDecodeBackend {
 ///
 /// Preserves the existing policy from `interop.h`:
 /// - Non-NVIDIA adapters with no `WGPU_VIDEO_DECODER` override use Vulkan Video
-///   when the corresponding `VK_KHR_video_decode_*` extension is enabled.
+///   when both the enabled extensions and a decode queue support the codec.
 /// - NVIDIA (`0x10de`) prefers NVDEC + explicit CUDA-to-Vulkan device transfer
 ///   because FFmpeg allocates separate DPB images even on coincident-output profiles.
 /// - `WGPU_VIDEO_DECODER=software` forces software decoding.
@@ -421,16 +440,11 @@ pub(crate) fn select_decoder_backend(
     env_override: Option<&str>,
 ) -> VulkanDecodeBackend {
     let is_nvidia = vendor_id == VENDOR_ID_NVIDIA;
-    if env_override.is_none() && !is_nvidia && caps.supports_codec(codec_name) {
-        return VulkanDecodeBackend::VulkanVideo;
-    }
-    if env_override == Some("software") {
-        return VulkanDecodeBackend::Software;
-    }
-    if is_nvidia {
-        VulkanDecodeBackend::Nvdec
-    } else {
-        VulkanDecodeBackend::Vaapi
+    match env_override {
+        Some("software") => VulkanDecodeBackend::Software,
+        None if !is_nvidia && caps.supports_codec(codec_name) => VulkanDecodeBackend::VulkanVideo,
+        _ if is_nvidia => VulkanDecodeBackend::Nvdec,
+        _ => VulkanDecodeBackend::Vaapi,
     }
 }
 
@@ -795,6 +809,27 @@ mod tests {
     }
 
     #[test]
+    fn decoder_requires_both_a_codec_extension_and_a_usable_queue() {
+        let probe = make_probe(&[
+            qf(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 2, 0),
+            qf(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 0, 0x02),
+            qf(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 1, 0x05),
+            qf(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 1, 0x08),
+        ]);
+        let mut ext = VulkanExtensionCaps::default();
+        for name in [EXT_DECODE_H264, EXT_DECODE_H265, EXT_DECODE_VP9] {
+            ext.observe_bytes(name);
+        }
+        let plan = plan_vulkan_device(&probe, ext, QueueMode::Auto).unwrap();
+        let backend =
+            |codec| select_decoder_backend(plan.vendor_id, plan.video_decode_caps, codec, None);
+        assert_eq!(backend("h264"), VulkanDecodeBackend::VulkanVideo);
+        assert_eq!(backend("vp9"), VulkanDecodeBackend::VulkanVideo);
+        assert_eq!(backend("hevc"), VulkanDecodeBackend::Vaapi);
+        assert_eq!(backend("av1"), VulkanDecodeBackend::Vaapi);
+    }
+
+    #[test]
     fn select_decoder_backend_covers_vendor_codecs_and_overrides() {
         let all_vk = VulkanVideoDecodeCaps {
             h264: true,
@@ -858,6 +893,76 @@ mod tests {
         assert_eq!(
             select_decoder_backend(VENDOR_ID_NVIDIA, all_vk, "h264", Some("nvdec")),
             VulkanDecodeBackend::Nvdec
+        );
+    }
+
+    /// Every plan Rust emits must pass the C validator in `gpu.h`, so the two
+    /// sides cannot drift apart silently.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn every_rust_plan_passes_native_validator() {
+        const GC: u32 = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        let kinds = [
+            qf(GC, 1, 0),
+            qf(GC, 2, 0),
+            qf(GC | VK_QUEUE_VIDEO_DECODE_BIT_KHR, 4, 0x3),
+            qf(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 1, 0x5),
+            qf(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 0, 0x5),
+            qf(VK_QUEUE_TRANSFER_BIT, 2, 0),
+        ];
+        let valid = |plan: &RawVkPlan| {
+            // SAFETY: `plan` is a live, fully initialized `RawVkPlan`.
+            unsafe { crate::ffi::video_vk_plan_valid(plan) != 0 }
+        };
+        let mut accepted = 0;
+        for len in 1..=4u32 {
+            for mut code in 0..kinds.len().pow(len) {
+                let families: Vec<_> = (0..len)
+                    .map(|_| {
+                        let f = kinds[code % kinds.len()];
+                        code /= kinds.len();
+                        f
+                    })
+                    .collect();
+                let mut probe = make_probe(&families);
+                for (sync, ffmpeg_locks, mode) in [
+                    (false, 1, QueueMode::Auto),
+                    (true, 1, QueueMode::Auto),
+                    (true, 0, QueueMode::Auto),
+                    (true, 1, QueueMode::Shared),
+                ] {
+                    probe.internal_sync_supported = u32::from(sync);
+                    probe.ffmpeg_sync_queues = ffmpeg_locks;
+                    let ext = VulkanExtensionCaps {
+                        has_internal_sync: sync,
+                        ..Default::default()
+                    };
+                    if let Ok(plan) = plan_vulkan_device(&probe, ext, mode) {
+                        assert!(valid(&plan.raw), "{families:?} {mode:?}: {plan:?}");
+                        accepted += 1;
+                    }
+                }
+            }
+        }
+        assert!(accepted > 1000, "only {accepted} plans exercised");
+
+        let probe = make_probe(&[qf(GC, 2, 0), qf(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 1, 0x1)]);
+        let plan = plan_vulkan_device(&probe, VulkanExtensionCaps::default(), QueueMode::Auto)
+            .unwrap()
+            .raw;
+        assert!(valid(&plan));
+        let mut duplicate = plan;
+        duplicate.create_queues[1].family_index = 0;
+        assert!(!valid(&duplicate), "repeated queue family");
+        let mut uncreated = plan;
+        uncreated.ffmpeg_queues[1].family_index = 7;
+        assert!(!valid(&uncreated), "FFmpeg queue on a family never created");
+        let mut unsynced_shared = plan;
+        unsynced_shared.host_queue = 0;
+        unsynced_shared.create_queues[0].queue_count = 1;
+        assert!(
+            !valid(&unsynced_shared),
+            "shared queue without internal sync"
         );
     }
 }

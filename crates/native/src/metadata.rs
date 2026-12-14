@@ -239,18 +239,21 @@ pub(crate) fn build_media_info(source: &Source) -> MediaInfo {
     info
 }
 
-pub(crate) fn has_track(source: &Source, id: i32, kind: Kind) -> bool {
+fn track_info(source: &Source, id: i32, kind: Kind) -> Option<RawInfo> {
     let mut raw = RawInfo::default();
-    id >= 0 && source.query_info(id, &mut raw) && Kind::from_native(raw.kind) == kind
+    (id >= 0 && source.query_info(id, &mut raw) && Kind::from_native(raw.kind) == kind)
+        .then_some(raw)
 }
 
+pub(crate) fn has_track(source: &Source, id: i32, kind: Kind) -> bool {
+    track_info(source, id, kind).is_some()
+}
+
+/// FFmpeg's codec name (`avcodec_get_name`) for a track of the given kind.
 pub(crate) fn track_codec(source: &Source, id: i32, kind: Kind) -> Option<String> {
-    let mut raw = RawInfo::default();
-    if id < 0 || !source.query_info(id, &mut raw) || Kind::from_native(raw.kind) != kind {
-        return None;
-    }
-    // SAFETY: `query_info` returned `true`, so `raw.name` is either NULL or a
-    // static NUL-terminated FFmpeg codec name borrowed from `source`.
+    let raw = track_info(source, id, kind)?;
+    // SAFETY: `query_info` succeeded, so `raw.name` is either NULL or a static
+    // NUL-terminated FFmpeg codec name.
     Some(unsafe { cstr_lossy(raw.name) })
 }
 
