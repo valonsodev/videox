@@ -7,4 +7,3 @@ Install the [native dependencies](https://github.com/valonsodev/videox/blob/main
 - [Integrate a wgpu 30 or 31 host](https://github.com/valonsodev/videox/blob/main/docs/integration.md)
 - [Playback controls, tracks, orientation, and fallbacks](https://github.com/valonsodev/videox/blob/main/docs/playback.md)
 - [Generate seek-bar thumbnails](https://github.com/valonsodev/videox/blob/main/docs/thumbnails.md)
-- [Migration guide](https://github.com/valonsodev/videox/blob/main/docs/migration.md)

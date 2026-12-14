@@ -12,9 +12,6 @@ git_release_enable = false
 name = "videox"
 git_tag_name = "v{{ version }}"
 version_group = "videox"
-changelog_update = true
-changelog_path = "CHANGELOG.md"
-changelog_include = ["videox-core", "videox-native", "videox-wgpu"]
 
 [[package]]
 name = "videox-core"

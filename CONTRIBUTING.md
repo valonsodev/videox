@@ -47,7 +47,7 @@ Run `cargo xtask help` to list every development task. On a machine with a hardw
 
 Releases are triggered manually from GitHub Actions. No workflow publishes crates or creates tags automatically on push.
 
-1. Run the `Release PR` workflow (`workflow_dispatch`) to let `release-plz` open or update a draft pull request bumping the shared workspace version and updating [CHANGELOG.md](CHANGELOG.md). GitHub Actions needs permission to create pull requests, or you can configure `RELEASE_PLZ_TOKEN` with that permission. Review the version bump and changelog diff before merging.
+1. Run the `Release PR` workflow (`workflow_dispatch`) to let `release-plz` open or update a draft pull request that bumps the shared workspace version. GitHub Actions needs permission to create pull requests, or you can configure `RELEASE_PLZ_TOKEN` with that permission. Review the version bump before merging.
 2. Verify local packaging and dry-run publication against a fresh temporary target directory so stale same-version archives cannot mask packaging regressions.
 
 ```sh

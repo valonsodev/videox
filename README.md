@@ -69,8 +69,6 @@ cargo run --locked -p videox --example thumbnails -- fixtures/thumbnail.mp4
 | [`videox-native`](crates/native/README.md) | Reading packets and decoding frames directly with FFmpeg |
 | [`videox-core`](crates/core/README.md) | Frame timing and adaptive bitrate selection without native dependencies |
 
-[Upgrading from `wgpu-video`](docs/migration.md)
-
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
