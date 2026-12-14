@@ -186,4 +186,7 @@ jobs:
         with:
           tool: cargo-semver-checks
       - name: Run cargo-semver-checks when baseline exists
-        run: cargo xtask semver
+        run: |
+          # The container user differs from the checkout owner; let git read tags.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cargo xtask semver
