@@ -138,11 +138,11 @@ fn packet_clone_send_decode_and_sidecar_subtitles() {
         let Some(pkt) = src.read().unwrap() else {
             break;
         };
-        if pkt.stream != v_id {
+        if pkt.stream() != v_id {
             continue;
         }
         let copy = pkt.try_clone().expect("av_packet_clone succeeded");
-        assert_eq!(copy.stream, pkt.stream);
+        assert_eq!(copy.stream(), pkt.stream());
         assert_eq!(copy.size, pkt.size);
         assert_eq!(copy.duration, pkt.duration);
         assert_eq!(copy.key, pkt.key);
@@ -155,8 +155,8 @@ fn packet_clone_send_decode_and_sidecar_subtitles() {
     assert!(!cloned.is_empty());
 
     let rendered = std::thread::spawn(move || {
-        for mut pkt in cloned {
-            dec.send(Some(&mut pkt)).unwrap();
+        for pkt in cloned {
+            dec.send(Some(&pkt)).unwrap();
             if let Some(_pts) = dec.receive().unwrap() {
                 let frame = dec.render(false, 0).unwrap();
                 let Pixels::Rgba(buf) = frame.pixels else {
@@ -205,13 +205,12 @@ fn audio_decode_and_thumbnail_hold_render() {
     src.select(-1, a_id, -1);
     let mut adec = src.audio(a_id, 48_000, 2).unwrap();
     let mut got_audio = false;
-    while let Some(mut pkt) = src.read().unwrap() {
-        if pkt.stream != a_id {
+    while let Some(pkt) = src.read().unwrap() {
+        if pkt.stream() != a_id {
             continue;
         }
-        adec.send(Some(&mut pkt)).unwrap();
-        if adec.receive().unwrap().is_some() {
-            let (_pts, samples) = adec.audio().unwrap();
+        adec.send(Some(&pkt)).unwrap();
+        if let Some((_pts, samples)) = adec.receive().unwrap() {
             assert!(!samples.is_empty());
             assert_eq!(samples.len() % 2, 0);
             got_audio = true;
@@ -227,11 +226,11 @@ fn audio_decode_and_thumbnail_hold_render() {
     assert!(rot.thumbnail_video(v_id, None, 0).is_err());
     let mut thumb = rot.thumbnail_video(v_id, None, 1).unwrap();
     let mut held = false;
-    while let Some(mut pkt) = rot.read().unwrap() {
-        if pkt.stream != v_id {
+    while let Some(pkt) = rot.read().unwrap() {
+        if pkt.stream() != v_id {
             continue;
         }
-        thumb.send(Some(&mut pkt)).unwrap();
+        thumb.send(Some(&pkt)).unwrap();
         if thumb.receive().unwrap().is_some() {
             thumb.hold().unwrap();
             held = true;
@@ -255,4 +254,94 @@ fn audio_decode_and_thumbnail_hold_render() {
         assert_eq!((frame.width, frame.height), (90, 160));
         assert_eq!(buf.len(), 90 * 160 * 4);
     }
+}
+
+#[test]
+#[ignore = "generate test media as described in docs/build.md"]
+fn typed_decoders_reject_mismatched_and_foreign_packets() {
+    let mut src = Source::open(&fixture("main10.mkv")).unwrap();
+    let info = src.info();
+    let v_id = info.first(Kind::Video).unwrap();
+    let a_id = info.first(Kind::Audio).unwrap();
+    let s_id = info.first(Kind::Subtitle).unwrap();
+    src.select(v_id, a_id, s_id);
+    let mut video = src.video(v_id, s_id, None).unwrap();
+    let mut audio = src.audio(a_id, 48_000, 2).unwrap();
+
+    let mut by_stream = std::collections::HashMap::new();
+    while by_stream.len() < 3 {
+        let pkt = src
+            .read()
+            .unwrap()
+            .expect("expected video, audio and subtitle packets");
+        by_stream.entry(pkt.stream()).or_insert(pkt);
+    }
+    let v_pkt = by_stream.remove(&v_id).unwrap();
+    let a_pkt = by_stream.remove(&a_id).unwrap();
+    let s_pkt = by_stream.remove(&s_id).unwrap();
+
+    assert!(video.is_subtitle(&s_pkt));
+    assert!(!video.is_subtitle(&v_pkt));
+    assert!(video.send_subtitle(&v_pkt).is_err());
+    assert!(video.send(Some(&a_pkt)).is_err());
+    assert!(audio.send(Some(&v_pkt)).is_err());
+    let cloned = v_pkt.try_clone().unwrap();
+    assert_eq!(cloned.stream(), v_id);
+    assert!(audio.send(Some(&cloned)).is_err());
+    video.send(Some(&cloned)).unwrap();
+    video.send_subtitle(&s_pkt).unwrap();
+    audio.send(Some(&a_pkt)).unwrap();
+
+    // Packets and decoders of another source with the same layout are foreign.
+    let mut other = Source::open(&fixture("main10.mkv")).unwrap();
+    other.select(v_id, a_id, s_id);
+    let mut foreign_video = other.video(v_id, s_id, None).unwrap();
+    let foreign_pkt = v_pkt.try_clone().unwrap();
+    assert!(foreign_video.send(Some(&foreign_pkt)).is_err());
+    assert!(!foreign_video.is_subtitle(&s_pkt));
+    assert!(other.seek_video(&mut video, 0).is_err());
+    other.seek_video(&mut foreign_video, 0).unwrap();
+    src.seek_video(&mut video, 0).unwrap();
+
+    // Flushing keeps the decoders usable.
+    video.flush();
+    audio.flush();
+    video.send(Some(&v_pkt)).unwrap();
+}
+
+#[test]
+#[ignore = "generate test media as described in docs/build.md"]
+fn sidecar_subtitles_reject_embedded_packets_and_survive_flush() {
+    let mut src = Source::open(&fixture("main10.mkv")).unwrap();
+    let info = src.info();
+    let v_id = info.first(Kind::Video).unwrap();
+    let s_id = info.first(Kind::Subtitle).unwrap();
+    src.select(v_id, -1, s_id);
+    let mut dec = src
+        .with_subtitles(v_id, &fixture("test.ass"), None)
+        .unwrap();
+    let mut rendered = false;
+    loop {
+        let pkt = src.read().unwrap();
+        match pkt.as_ref() {
+            Some(p) if p.stream() == s_id => {
+                assert!(!dec.is_subtitle(p));
+                assert!(dec.send_subtitle(p).is_err());
+                continue;
+            }
+            Some(p) if p.stream() != v_id => continue,
+            p => dec.send(p).unwrap(),
+        }
+        if dec.receive().unwrap().is_some() {
+            dec.render(false, 0).unwrap();
+            rendered = true;
+            break;
+        }
+        if pkt.is_none() {
+            break;
+        }
+    }
+    assert!(rendered);
+    dec.flush();
+    src.seek_video(&mut dec, 0).unwrap();
 }

@@ -166,8 +166,8 @@ fn accurate_matches_linear_decode_and_reuses_lookahead() {
     let mut video = source.video(id, -1, None).unwrap();
     let mut reference = vec![];
     loop {
-        let mut packet = source.read().unwrap();
-        video.send(packet.as_mut()).unwrap();
+        let packet = source.read().unwrap();
+        video.send(packet.as_ref()).unwrap();
         while let Some(pts) = video.receive().unwrap() {
             reference.push((
                 pts,

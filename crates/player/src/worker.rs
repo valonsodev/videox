@@ -1,5 +1,5 @@
 use super::*;
-use wgpu_video_native::{Decoder, Packet};
+use wgpu_video_native::{AudioDecoder, Packet, VideoDecoder};
 
 // A permit travels with the compressed packet and returns its budget
 // even when a seek discards an entire channel.
@@ -110,7 +110,7 @@ impl LivePackets {
             self.cursor = 0;
             return;
         }
-        let key = |p: &Packet| p.stream == video && p.key;
+        let key = |p: &Packet| p.stream() == video && p.key;
         self.cursor = self
             .history
             .iter()
@@ -123,10 +123,10 @@ impl LivePackets {
         const MAX_BYTES: usize = 32 * 1024 * 1024;
         const MAX_PACKETS: usize = 1024;
         // Retire old groups of pictures once a newer keyframe has played.
-        if packet.stream == video
+        if packet.stream() == video
             && packet.key
             && let Some(index) = self.history.iter().rposition(|p| {
-                p.stream == video && p.key && p.pts.is_some_and(|pts| pts <= playhead)
+                p.stream() == video && p.key && p.pts.is_some_and(|pts| pts <= playhead)
             })
         {
             for old in self.history.drain(..index) {
@@ -200,13 +200,13 @@ struct CachedVideo {
     subtitle: i32,
     device: Option<Arc<Device>>,
     using_gpu: bool,
-    decoder: Decoder,
+    decoder: VideoDecoder,
 }
 struct CachedAudio {
     audio: i32,
     rate: u32,
     channels: u16,
-    decoder: Decoder,
+    decoder: AudioDecoder,
 }
 #[derive(Default)]
 struct Decoders {
@@ -241,10 +241,10 @@ impl Job {
         Ok(())
     }
 
-    fn video(&self, decoder: &mut Decoder, rx: Receiver<Input>) -> Result<()> {
+    fn video(&self, decoder: &mut VideoDecoder, rx: Receiver<Input>) -> Result<()> {
         let mut errors = Recovery::default();
         loop {
-            let mut packet = crossbeam_channel::select! {
+            let packet = crossbeam_channel::select! {
                 recv(self.cancel)->_=>return Ok(()),
                 recv(rx)->p=>match p {
                     Ok(Input::Packet(packet)) => Some(packet),
@@ -252,7 +252,12 @@ impl Job {
                     Err(_) => return Ok(()),
                 }
             };
-            if let Err(e) = decoder.send(packet.as_mut().map(|q| &mut q.packet)) {
+            // Embedded subtitle cues share the video queue and renderer.
+            let sent = match packet.as_ref() {
+                Some(q) if decoder.is_subtitle(&q.packet) => decoder.send_subtitle(&q.packet),
+                p => decoder.send(p.map(|q| &q.packet)),
+            };
+            if let Err(e) = sent {
                 self.recover(&mut errors, "video", e)?;
                 continue;
             }
@@ -308,32 +313,25 @@ impl Job {
             }
         }
     }
-    fn audio(&self, decoder: &mut Decoder, rx: Receiver<Input>) -> Result<()> {
+    fn audio(&self, decoder: &mut AudioDecoder, rx: Receiver<Input>) -> Result<()> {
         let mut errors = Recovery::default();
         let (rate, ch, tx) = self.audio.as_ref().unwrap();
         loop {
-            let mut packet = crossbeam_channel::select! {
+            let packet = crossbeam_channel::select! {
                 recv(self.cancel)->_=>return Ok(()),
                 recv(rx)->p=>match p {
                     Ok(Input::Packet(packet)) => Some(packet),
                     _ => None,
                 }
             };
-            if let Err(e) = decoder.send(packet.as_mut().map(|q| &mut q.packet)) {
+            if let Err(e) = decoder.send(packet.as_ref().map(|q| &q.packet)) {
                 self.recover(&mut errors, "audio", e)?;
                 continue;
             }
             loop {
-                let _pts = match decoder.receive() {
-                    Ok(Some(pts)) => pts,
+                let (mut pts, mut data) = match decoder.receive() {
+                    Ok(Some(block)) => block,
                     Ok(None) => break,
-                    Err(e) => {
-                        self.recover(&mut errors, "audio", e)?;
-                        continue;
-                    }
-                };
-                let (mut pts, mut data) = match decoder.audio() {
-                    Ok(block) => block,
                     Err(e) => {
                         self.recover(&mut errors, "audio", e)?;
                         continue;
@@ -435,7 +433,7 @@ impl Job {
                 }
             };
             errors.0 = 0;
-            if started && pkt.key && pkt.stream == requested {
+            if started && pkt.key && pkt.stream() == requested {
                 if replaying {
                     live.cursor -= 1;
                 } else {
@@ -443,7 +441,7 @@ impl Job {
                 }
                 break;
             }
-            if pkt.stream == self.tracks.video {
+            if pkt.stream() == self.tracks.video {
                 if wait_key && !pkt.key {
                     continue;
                 }
@@ -451,14 +449,14 @@ impl Job {
                 started = true;
             }
             // A long subtitle cue is concurrent with the video timeline.
-            if pkt.stream == self.tracks.subtitle {
+            if pkt.stream() == self.tracks.subtitle {
                 pkt.duration = 0;
             }
             // Exclude backpressure from the download estimate. Sample at
             // keyframes so fast links still produce regular observations.
             if let Some(start) = start {
                 elapsed += start.elapsed();
-                if pkt.stream == self.tracks.video && pkt.key {
+                if pkt.stream() == self.tracks.video && pkt.key {
                     if sampled && bytes > 0 {
                         adaptive.observe(bytes, elapsed);
                         let buffered =
@@ -475,8 +473,8 @@ impl Job {
                 }
                 bytes += pkt.size as u64;
             }
-            let (tx, budget, other) = if pkt.stream == self.tracks.video
-                || (self.external.is_none() && pkt.stream == self.tracks.subtitle)
+            let (tx, budget, other) = if pkt.stream() == self.tracks.video
+                || (self.external.is_none() && pkt.stream() == self.tracks.subtitle)
             {
                 (
                     &video,
@@ -484,7 +482,7 @@ impl Job {
                     (self.audio.is_some() && self.tracks.audio >= 0)
                         .then_some(audio_budget.as_ref()),
                 )
-            } else if pkt.stream == self.tracks.audio {
+            } else if pkt.stream() == self.tracks.audio {
                 (&audio, &audio_budget, Some(video_budget.as_ref()))
             } else {
                 continue;
@@ -537,7 +535,7 @@ impl Job {
                     && cached.subtitle == t.subtitle
                     && same_device(&cached.device, &self.device) =>
             {
-                cached.decoder.flush(true);
+                cached.decoder.flush();
                 (cached.decoder, cached.using_gpu)
             }
             _ => {
@@ -592,7 +590,7 @@ impl Job {
                         && cached.rate == *rate
                         && cached.channels == *ch =>
                 {
-                    cached.decoder.flush(false);
+                    cached.decoder.flush();
                     Some(cached.decoder)
                 }
                 _ => match source.audio(t.audio, *rate, *ch) {

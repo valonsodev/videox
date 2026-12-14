@@ -149,14 +149,17 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
     let (mut gpu, mut masks, mut downloads, mut uploads) = (0, 0, 0, 0);
     let start = std::time::Instant::now();
     loop {
-        let mut pkt = source.read()?;
+        let pkt = source.read()?;
         if pkt
             .as_ref()
-            .is_some_and(|p| p.stream != v && p.stream != sub)
+            .is_some_and(|p| p.stream() != v && p.stream() != sub)
         {
             continue;
         }
-        decoder.send(pkt.as_mut())?;
+        match pkt.as_ref() {
+            Some(p) if decoder.is_subtitle(p) => decoder.send_subtitle(p)?,
+            p => decoder.send(p)?,
+        }
         while decoder.receive()?.is_some() {
             let frame = decoder.render(hdr, 0)?;
             ensure!(

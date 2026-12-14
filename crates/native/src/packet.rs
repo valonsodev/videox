@@ -57,7 +57,23 @@ impl Drop for AvPacket {
     }
 }
 
+/// Demuxer-assigned identity of a packet: the opening [`Source`](crate::Source)
+/// and the stream index FFmpeg reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) source: u64,
+    pub(crate) stream: i32,
+}
+
 /// Demuxed compressed packet with source-relative presentation metadata.
+///
+/// The stream index belongs to the demuxer. A caller cannot relabel a packet.
+///
+/// ```compile_fail,E0615
+/// fn relabel(packet: &mut wgpu_video_native::Packet) {
+///     packet.stream = 2;
+/// }
+/// ```
 ///
 /// `Packet` is `Send` (packets may be moved to a decoder thread) and `!Sync`:
 ///
@@ -68,7 +84,7 @@ impl Drop for AvPacket {
 pub struct Packet {
     raw: AvPacket,
     pos: i64,
-    pub stream: i32,
+    origin: Origin,
     pub size: usize,
     pub duration: i64,
     pub key: bool,
@@ -77,11 +93,14 @@ pub struct Packet {
 }
 
 impl Packet {
-    pub(crate) fn from_raw(raw: AvPacket, meta: RawPacketMeta) -> Self {
+    pub(crate) fn from_raw(raw: AvPacket, meta: RawPacketMeta, source: u64) -> Self {
         Self {
             raw,
             pos: meta.pos,
-            stream: meta.stream,
+            origin: Origin {
+                source,
+                stream: meta.stream,
+            },
             size: usize::try_from(meta.size).unwrap_or(0),
             duration: meta.duration,
             key: meta.key != 0,
@@ -91,6 +110,16 @@ impl Packet {
 
     pub(crate) fn as_ptr(&self) -> *const ffi::AvPacket {
         self.raw.as_ptr()
+    }
+
+    pub(crate) fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    /// Index of the stream this packet came from.
+    #[must_use]
+    pub fn stream(&self) -> i32 {
+        self.origin.stream
     }
 
     /// Byte offset in the input, when reported by the demuxer.
@@ -104,7 +133,7 @@ impl Packet {
         Some(Self {
             raw,
             pos: self.pos,
-            stream: self.stream,
+            origin: self.origin,
             size: self.size,
             duration: self.duration,
             key: self.key,

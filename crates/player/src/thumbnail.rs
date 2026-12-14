@@ -263,7 +263,7 @@ impl PreparedThumbnail<'_> {
     pub fn key(&self) -> Option<ThumbnailKey> {
         let p = self.first.as_ref().filter(|p| p.key)?;
         Some(ThumbnailKey {
-            video: VideoTrackId::from_raw(p.stream)?,
+            video: VideoTrackId::from_raw(p.stream())?,
             pts: Timestamp::from_micros(p.pts?),
             offset: p.position()?,
             size: self.size,
@@ -547,7 +547,7 @@ impl Session {
         loop {
             cancel.check()?;
             match self.source.read() {
-                Ok(Some(p)) if p.stream != self.info.tracks[self.track].id => continue,
+                Ok(Some(p)) if p.stream() != self.info.tracks[self.track].id => continue,
                 Ok(packet) => return Ok(packet),
                 Err(e) => {
                     errors.reject(e)?;
@@ -589,12 +589,12 @@ impl Session {
                 self.video.send(None)?;
                 continue;
             }
-            let mut packet = match first.take() {
+            let packet = match first.take() {
                 Some(p) => Some(p),
                 None => self.read_video(cancel, &mut errors)?,
             };
             self.draining = packet.is_none();
-            if let Err(e) = self.video.send(packet.as_mut()) {
+            if let Err(e) = self.video.send(packet.as_ref()) {
                 errors.reject(e)?;
             } else {
                 drain_key = fast && packet.is_some_and(|p| p.key);

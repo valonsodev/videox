@@ -229,13 +229,12 @@ fn resampled_audio() {
     let mut samples = 0;
     let mut peak = 0.0f32;
     loop {
-        let mut packet = source.read().unwrap();
-        if packet.as_ref().is_some_and(|p| p.stream != audio) {
+        let packet = source.read().unwrap();
+        if packet.as_ref().is_some_and(|p| p.stream() != audio) {
             continue;
         }
-        decoder.send(packet.as_mut()).unwrap();
-        while decoder.receive().unwrap().is_some() {
-            let (pts, data) = decoder.audio().unwrap();
+        decoder.send(packet.as_ref()).unwrap();
+        while let Some((pts, data)) = decoder.receive().unwrap() {
             assert!(previous.is_none_or(|last| pts > last));
             previous = Some(pts);
             assert!(data.len().is_multiple_of(2));
