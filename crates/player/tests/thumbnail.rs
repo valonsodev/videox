@@ -118,6 +118,111 @@ fn drop_signals_shutdown_without_waiting_for_provider() {
 }
 
 #[test]
+fn drop_releases_unread_result_while_provider_blocked() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Lease(Arc<AtomicBool>);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let released_unread = Arc::new(AtomicBool::new(false));
+    let flag = released_unread.clone();
+    let (wake, wakes) = mpsc::channel();
+    let (blocked, is_blocked) = mpsc::channel();
+    let (release, releases) = mpsc::channel();
+    let mut worker = ThumbnailWorker::with_provider(
+        Arc::new(move || {
+            let _ = wake.send(());
+        }),
+        move |req, _| {
+            if req == at(0) {
+                Ok::<_, Error>(Lease(flag.clone()))
+            } else {
+                blocked.send(()).unwrap();
+                receive(&releases);
+                Ok(Lease(Arc::new(AtomicBool::new(false))))
+            }
+        },
+    )
+    .unwrap();
+    worker.request(at(0)).unwrap();
+    receive(&wakes);
+    // Leave the completed Lease unread while starting a second blocked request.
+    worker.request(at(1)).unwrap();
+    receive(&is_blocked);
+    assert!(!released_unread.load(Ordering::Acquire));
+    drop(worker);
+    assert!(
+        released_unread.load(Ordering::Acquire),
+        "unread result must drop immediately on worker drop"
+    );
+    release.send(()).unwrap();
+}
+
+#[test]
+fn provider_panic_reports_worker_stopped() {
+    let (panicking, started) = mpsc::channel();
+    let mut worker =
+        ThumbnailWorker::with_provider(Arc::new(|| {}), move |_, _| -> Result<(), Error> {
+            let _ = panicking.send(());
+            panic!("simulated provider failure");
+        })
+        .unwrap();
+    worker.request(at(0)).unwrap();
+    receive(&started);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match worker.request(at(1)) {
+            Err(Error::WorkerStopped) => break,
+            Ok(_) => {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+}
+
+#[test]
+fn interrupted_probe_returns_cancelled_error() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/stall.mp4", listener.local_addr().unwrap());
+    let (connected, connections) = mpsc::channel();
+    let (outcome_tx, outcome_rx) = mpsc::channel();
+    let mut decoder = ThumbnailDecoder::new(&url);
+    let mut worker = ThumbnailWorker::with_provider(Arc::new(|| {}), move |req, cancel| {
+        let res = decoder.extract_with_cancel(req, cancel);
+        let is_cancelled = res.as_ref().is_err_and(Error::is_cancelled);
+        let _ = outcome_tx.send(is_cancelled);
+        res
+    })
+    .unwrap();
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0; 4096];
+        socket.read_exact(&mut buf[..4]).unwrap();
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 30000\r\n\r\n",
+            )
+            .unwrap();
+        connected.send(socket).unwrap();
+    });
+    worker.request(at(0)).unwrap();
+    let _socket = receive(&connections);
+    worker.cancel();
+    assert!(
+        receive(&outcome_rx),
+        "extract_with_cancel must return Error::Cancelled when I/O probe is interrupted"
+    );
+}
+
+#[test]
 fn lazy_errors_and_validation() {
     let mut decoder = ThumbnailDecoder::new("missing/movie");
     let bad = at(0).size(Size::Fit(0, 100));

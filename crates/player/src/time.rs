@@ -76,12 +76,14 @@ impl Timestamp {
     /// Add a duration, saturating at [`Timestamp::MAX`].
     #[must_use]
     pub fn saturating_add(self, duration: Duration) -> Self {
-        Self(self.0.saturating_add(micros(duration)))
+        let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        Self(self.0.saturating_add_unsigned(us))
     }
     /// Subtract a duration, saturating at `i64::MIN` microseconds.
     #[must_use]
     pub fn saturating_sub(self, duration: Duration) -> Self {
-        Self(self.0.saturating_sub(micros(duration)))
+        let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        Self(self.0.saturating_sub_unsigned(us))
     }
 }
 
@@ -230,6 +232,51 @@ mod tests {
         assert_eq!(
             format!("{:?}", SubtitleDelay::from_millis(200)),
             "SubtitleDelay(+0.200000s)"
+        );
+    }
+
+    #[test]
+    fn saturating_add_sub_handles_large_durations_and_signs() {
+        let min = Timestamp::from_micros(i64::MIN);
+        let over_i64_max = Duration::from_micros(i64::MAX as u64 + 1);
+        let max_u64_us = Duration::from_micros(u64::MAX);
+
+        // Adding Duration::MAX from negative or i64::MIN timestamps saturates to MAX.
+        assert_eq!(min.saturating_add(Duration::MAX), Timestamp::MAX);
+        assert_eq!(
+            Timestamp::from_micros(-10).saturating_add(Duration::MAX),
+            Timestamp::MAX
+        );
+        assert_eq!(
+            Timestamp::ZERO.saturating_add(Duration::MAX),
+            Timestamp::MAX
+        );
+        assert_eq!(Timestamp::MAX.saturating_add(Duration::MAX), Timestamp::MAX);
+        // Exact boundary arithmetic across i64::MAX without intermediate truncation.
+        assert_eq!(min.saturating_add(over_i64_max), Timestamp::ZERO);
+        assert_eq!(min.saturating_add(max_u64_us), Timestamp::MAX);
+        assert_eq!(
+            Timestamp::from_micros(-10).saturating_add(Duration::from_micros(i64::MAX as u64 + 10)),
+            Timestamp::MAX
+        );
+
+        // Subtracting Duration::MAX from positive or MAX timestamps saturates to i64::MIN.
+        assert_eq!(Timestamp::MAX.saturating_sub(Duration::MAX), min);
+        assert_eq!(
+            Timestamp::from_micros(10).saturating_sub(Duration::MAX),
+            min
+        );
+        assert_eq!(Timestamp::ZERO.saturating_sub(Duration::MAX), min);
+        assert_eq!(min.saturating_sub(Duration::MAX), min);
+        // Exact boundary arithmetic across i64::MAX without intermediate truncation.
+        assert_eq!(Timestamp::MAX.saturating_sub(max_u64_us), min);
+        assert_eq!(
+            Timestamp::from_micros(10).saturating_sub(Duration::from_micros(i64::MAX as u64 + 10)),
+            Timestamp::from_micros(-i64::MAX)
+        );
+        assert_eq!(
+            Timestamp::from_micros(10).saturating_sub(Duration::from_micros(i64::MAX as u64 + 11)),
+            min
         );
     }
 }

@@ -98,15 +98,13 @@ impl State {
         self.presentation = Presentation::Waiting;
         self.stream = Stream::Decoding;
     }
-    pub fn resume(&self, seekable: bool) -> Resume {
-        if !seekable {
-            Resume::InPlace
-        } else if self.ended() {
-            Resume::Rewind
-        } else if self.presentation == Presentation::Stepped {
-            Resume::Resync
+    pub fn resume(&self, seekable: bool) -> Option<Resume> {
+        if self.ended() {
+            seekable.then_some(Resume::Rewind)
+        } else if seekable && self.presentation == Presentation::Stepped {
+            Some(Resume::Resync)
         } else {
-            Resume::InPlace
+            Some(Resume::InPlace)
         }
     }
     /// Returns whether the transport changed, i.e. the clock must be re-anchored.
@@ -189,7 +187,10 @@ impl Clock {
         self.anchor.0 = now;
     }
     pub fn monotonic(&self, t: Instant) -> i64 {
-        (self.anchor.1 + (delta(t, self.anchor.0) as f64 * self.speed).round() as i64).max(0)
+        self.anchor
+            .1
+            .saturating_add((delta(t, self.anchor.0) as f64 * self.speed).round() as i64)
+            .max(0)
     }
     /// Clamp finite rates to 0.25 through 4.0 and re-anchor at `pts`.
     /// Returns the new speed if it changed.
@@ -222,7 +223,7 @@ mod tests {
     fn starts_paused_waiting_and_decoding() {
         let s = State::default();
         assert!(!s.running() && !s.ready() && !s.advancing() && !s.ended());
-        assert_eq!(s.resume(true), Resume::InPlace);
+        assert_eq!(s.resume(true), Some(Resume::InPlace));
     }
 
     #[test]
@@ -278,11 +279,11 @@ mod tests {
         assert_eq!(s.presentation, Presentation::Stepped);
         assert!(s.ready());
         // Seekable inputs resync audio before resuming, live ones cannot.
-        assert_eq!(s.resume(true), Resume::Resync);
-        assert_eq!(s.resume(false), Resume::InPlace);
+        assert_eq!(s.resume(true), Some(Resume::Resync));
+        assert_eq!(s.resume(false), Some(Resume::InPlace));
         // A further step keeps the stepped presentation.
         s.step();
-        assert_eq!(s.resume(true), Resume::Resync);
+        assert_eq!(s.resume(true), Some(Resume::Resync));
     }
 
     #[test]
@@ -338,8 +339,8 @@ mod tests {
         s.end_of_input();
         assert!(s.ended());
         assert!(!s.step());
-        assert_eq!(s.resume(true), Resume::Rewind);
-        assert_eq!(s.resume(false), Resume::InPlace);
+        assert_eq!(s.resume(true), Some(Resume::Rewind));
+        assert_eq!(s.resume(false), None);
         s.restart();
         assert!(!s.ended());
         assert_eq!(s.stream, Stream::Decoding);
@@ -352,7 +353,8 @@ mod tests {
         s.stepped();
         s.end_of_input();
         s.end();
-        assert_eq!(s.resume(true), Resume::Rewind);
+        assert_eq!(s.resume(true), Some(Resume::Rewind));
+        assert_eq!(s.resume(false), None);
     }
 
     #[test]
@@ -381,6 +383,9 @@ mod tests {
         assert_eq!(c.monotonic(t1), 0);
         // Wall time before the anchor never yields negative media time.
         assert_eq!(c.monotonic(t0), 0);
+        // Extreme anchors saturate instead of overflowing.
+        c.set(t0, i64::MAX);
+        assert_eq!(c.monotonic(t1), i64::MAX);
     }
 
     #[test]

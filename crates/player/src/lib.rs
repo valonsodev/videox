@@ -94,7 +94,7 @@ use std::{
 };
 use wgpu_video_core::{Adaptive, Predictor, delta};
 pub use wgpu_video_core::{Feedback, PresentationTiming};
-use worker::{Job, Message, Start};
+use worker::{Job, JobSender, Message, Start};
 
 /// Native stream indices for the worker. `-1` disables audio or subtitles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,8 +290,10 @@ pub struct Player {
     next: Option<FrameLease>,
     predictor: Predictor,
     stats: PlaybackStats,
+    last_pts: i64,
+    last_duration: i64,
     last_end: i64,
-    jobs: Option<Sender<Job>>,
+    jobs: Option<JobSender>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -351,7 +353,7 @@ impl Player {
         } else {
             None
         };
-        let (jobs, worker) = worker::start(source);
+        let (jobs, worker) = worker::start(source)?;
         let mut p = Self {
             location,
             info,
@@ -375,12 +377,27 @@ impl Player {
             next: None,
             predictor: Predictor::default(),
             stats: PlaybackStats::default(),
+            last_pts: 0,
+            last_duration: 40_000,
             last_end: 0,
             jobs: Some(jobs),
             worker: Some(worker),
         };
         p.restart(0, Start::Open);
         Ok(p)
+    }
+    fn push_event(&mut self, event: Event) {
+        const MAX_EVENTS: usize = 256;
+        if self.events.len() >= MAX_EVENTS {
+            // Prefer to retain terminal events when a host falls behind.
+            let index = self
+                .events
+                .iter()
+                .position(|event| !matches!(event, Event::Error(_) | Event::Ended))
+                .unwrap_or(0);
+            self.events.remove(index);
+        }
+        self.events.push_back(event);
     }
     fn restart(&mut self, target: i64, start: Start) {
         self.drain = Arc::new(AtomicI32::new(-1));
@@ -397,6 +414,7 @@ impl Player {
         self.sound.invalidate_clock();
         self.next = None;
         self.state.restart();
+        self.last_pts = target;
         self.last_end = target;
         self.clock.set(Instant::now(), target);
         self.predictor = Predictor::default();
@@ -430,8 +448,7 @@ impl Player {
         };
         if self.jobs.as_ref().unwrap().send(job).is_err() {
             self.pause();
-            self.events
-                .push_back(Event::Error(PlaybackError::WorkerStopped));
+            self.push_event(Event::Error(PlaybackError::WorkerStopped));
         }
     }
     /// The location this player was opened from.
@@ -501,9 +518,13 @@ impl Player {
     pub fn ended(&self) -> bool {
         self.state.ended()
     }
-    /// Start or resume playback. After the end, restart from the beginning.
+    /// Start or resume playback. After the end, restart from the beginning on
+    /// seekable sources; non-seekable sources stay ended.
     pub fn play(&mut self) {
-        match self.state.resume(self.info.seekable) {
+        let Some(resume) = self.state.resume(self.info.seekable) else {
+            return;
+        };
+        match resume {
             Resume::InPlace => {}
             Resume::Rewind => self.restart(0, Start::Seek),
             Resume::Resync => self.restart(self.clock.position().max(0), Start::Seek),
@@ -550,9 +571,9 @@ impl Player {
         if self.state.running() {
             self.pause();
         }
-        let now_pts = self.clock.position().max(0);
-        let frame_us = (self.last_end - now_pts).clamp(16_000, 100_000);
-        let target = now_pts.saturating_sub(frame_us + 2_000);
+        let current = self.last_pts.min(self.clock.position().max(0));
+        let frame_us = self.last_duration.clamp(16_000, 100_000);
+        let target = current.saturating_sub(frame_us + 2_000).max(0);
         self.restart(target, Start::Seek);
         Ok(())
     }
@@ -653,8 +674,9 @@ impl Player {
     }
     /// Stop rendering the external subtitle file, if any.
     pub fn clear_external_subtitles(&mut self) {
-        self.external = None;
-        self.reconfigure(self.time(Instant::now()));
+        if self.external.take().is_some() {
+            self.reconfigure(self.time(Instant::now()));
+        }
     }
     /// The external subtitle file being rendered.
     #[must_use]
@@ -753,9 +775,8 @@ impl Player {
     fn switch(&mut self, video: VideoTrackId) -> Result<(), Error> {
         let rate = self
             .info
-            .tracks
-            .iter()
-            .find(|t| t.id == video.raw() && t.kind == Kind::Video && t.bitrate > 0)
+            .track(video)
+            .filter(|t| t.bitrate > 0)
             .ok_or(Error::UnknownVariant(video))?
             .bitrate;
         if video != self.selection.video {
@@ -772,7 +793,7 @@ impl Player {
                 s.audio = Some(a)
             }
             self.select(s)?;
-            self.events.push_back(Event::QualityChanged(video));
+            self.push_event(Event::QualityChanged(video));
         }
         Ok(())
     }
@@ -798,7 +819,7 @@ impl Player {
         if self.sink.is_some() && self.sound.failed.load(Ordering::Acquire) {
             self.sink.take();
             self.sound.invalidate_clock();
-            self.events.push_back(Event::Warning(
+            self.push_event(Event::Warning(
                 "audio output lost, retrying default device".into(),
             ));
             self.retry_audio = Instant::now();
@@ -825,12 +846,19 @@ impl Player {
             sound.failed.store(false, Ordering::Release);
             let wake = self.options.wake.clone();
             let (tx, rx) = bounded(1);
-            self.reopening = Some(rx);
-            std::thread::spawn(move || {
-                if tx.send(audio::Sink::open(sound)).is_ok() {
-                    wake();
-                }
-            });
+            if std::thread::Builder::new()
+                .name("video-audio-open".into())
+                .spawn(move || {
+                    if tx.send(audio::Sink::open(sound)).is_ok() {
+                        wake();
+                    }
+                })
+                .is_ok()
+            {
+                self.reopening = Some(rx);
+            } else {
+                self.retry_audio = Instant::now() + Duration::from_secs(2);
+            }
         }
     }
     /// Poll on the render thread. Retain the last texture on None. Associate
@@ -844,16 +872,17 @@ impl Player {
         self.stats.dropped += skipped;
         while let Ok(m) = self.messages.try_recv() {
             match m {
-                Message::Warning(s) => self.events.push_back(Event::Warning(s)),
+                Message::Warning(s) => self.push_event(Event::Warning(s)),
                 Message::RetrySoftware(s) => {
-                    self.events
-                        .push_back(Event::Warning(format!("{s}, retrying software")));
+                    self.push_event(Event::Warning(format!("{s}, retrying software")));
                     self.set_output(None, false);
                     return None;
                 }
                 Message::Error(s) => {
-                    self.events.push_back(Event::Error(s));
+                    self.push_event(Event::Error(s));
                     self.pause();
+                    self.interrupt.set(true);
+                    self.cancel.take();
                 }
                 Message::Variant(id) => {
                     if let Some(id) = VideoTrackId::from_raw(id)
@@ -883,7 +912,7 @@ impl Player {
         }
         let audio = self.sound.clock(now);
         self.stats.audio_clock = audio.is_some();
-        if self.state.running()
+        if self.state.advancing()
             && let Some((audio_pts, _)) = audio
         {
             self.clock.set(now, audio_pts)
@@ -912,7 +941,8 @@ impl Player {
             self.next = self.rx.try_recv().ok();
         } else {
             let scaled_refresh =
-                Duration::from_secs_f64(timing.refresh.as_secs_f64() * active_speed);
+                Duration::try_from_secs_f64(timing.refresh.as_secs_f64() * active_speed)
+                    .unwrap_or(Duration::MAX);
             while self.next.as_ref().is_some_and(|f| {
                 if starting || !running {
                     return due.is_none() && f.pts <= target;
@@ -941,11 +971,15 @@ impl Player {
             Finish::End => {
                 self.pause();
                 self.state.end();
-                self.events.push_back(Event::Ended);
+                self.push_event(Event::Ended);
             }
         }
         let f = due?;
-        self.last_end = f.pts + f.duration.max(1);
+        self.last_pts = f.pts.max(0);
+        if f.duration > 0 {
+            self.last_duration = f.duration;
+        }
+        self.last_end = f.pts.saturating_add(f.duration.max(1));
         let gpu = matches!(f.pixels, Pixels::Gpu(_));
         let path = match (f.hardware, gpu) {
             (true, true) => DecodePath::Hardware,
@@ -954,7 +988,7 @@ impl Player {
             (false, false) => DecodePath::Software,
         };
         if self.stats.path != Some(path) {
-            self.events.push_back(Event::DecodePath(path));
+            self.push_event(Event::DecodePath(path));
             self.stats.path = Some(path)
         }
         self.stats.decoder = Some(f.decoder);
@@ -965,7 +999,8 @@ impl Player {
         self.stats.upload_bytes += f.upload_bytes;
         self.stats.download_bytes += f.download_bytes;
         let id = self.stats.frames;
-        self.predictor.record(id, now, predicted, target - f.pts);
+        self.predictor
+            .record(id, now, predicted, target.saturating_sub(f.pts));
         Some((id, f))
     }
     /// Record when a frame first reached the display. Omit this call if the host lacks feedback.
@@ -989,7 +1024,7 @@ impl Player {
             .sound
             .clock(predicted)
             .unwrap_or_else(|| (self.clock.monotonic(predicted), self.clock.speed));
-        let remaining = (pts - media).max(0) as f64;
+        let remaining = pts.saturating_sub(media).max(0) as f64;
         // Use the faster of current speaker speed and newly requested speed so
         // we never oversleep across a pending speed transition.
         let rate = active_speed.max(self.clock.speed);
@@ -999,7 +1034,7 @@ impl Player {
 }
 impl Drop for Player {
     fn drop(&mut self) {
-        self.sound.generation.fetch_add(1, Ordering::AcqRel);
+        self.sound.generation.fetch_add(1, Ordering::SeqCst);
         self.interrupt.set(true);
         self.cancel.take();
         self.jobs.take();

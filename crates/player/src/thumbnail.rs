@@ -281,7 +281,11 @@ impl PreparedThumbnail<'_> {
         let result = session.extract(self.request, self.size, self.first, key, cancel, self.stats);
         result.map_err(|error| {
             self.input.recover(&error);
-            Error::from_internal(error)
+            if cancel.is_cancelled() {
+                Error::Cancelled
+            } else {
+                Error::from_internal(error)
+            }
         })
     }
 }
@@ -423,7 +427,11 @@ impl ThumbnailDecoder {
                 Ok(packet) => packet,
                 Err(error) => {
                     input.recover(&error);
-                    return Err(Error::from_internal(error));
+                    return Err(if cancel.is_cancelled() {
+                        Error::Cancelled
+                    } else {
+                        Error::from_internal(error)
+                    });
                 }
             }
         } else {
@@ -478,17 +486,27 @@ impl Session {
     fn open(options: &InputConfig, cancel: &Cancellation) -> Result<Self> {
         let url = options.location.to_ffmpeg()?;
         let headers = options.headers.to_ffmpeg();
-        let mut source = Source::open_interruptible(&url, headers.as_deref(), |interrupt| {
+        let mut source = match Source::open_interruptible(&url, headers.as_deref(), |interrupt| {
             cancel.register(interrupt)
-        })
-        .map_err(Error::open)?;
+        }) {
+            Ok(source) => source,
+            Err(error) => {
+                cancel.check()?;
+                return Err(Error::open(error).into());
+            }
+        };
         cancel.check()?;
         let info = source.info();
         ensure!(info.seekable, Error::NotSeekable);
         let track = info
             .tracks
             .iter()
-            .position(|t| t.kind == Kind::Video && options.video.is_none_or(|id| t.id == id.raw()))
+            .position(|t| {
+                t.kind == Kind::Video
+                    && options
+                        .video
+                        .is_none_or(|id| u32::try_from(t.id).ok() == Some(id.index()))
+            })
             .ok_or(match options.video {
                 Some(id) => Error::UnknownTrack {
                     kind: Kind::Video,
@@ -518,7 +536,9 @@ impl Session {
     fn seek_point(&self, target: i64) -> i64 {
         // A container's reported duration can precede delayed final pictures.
         // Clamp the seek point, not the presentation target.
-        self.info.duration.map_or(target, |d| target.min(d - 1))
+        self.info
+            .duration
+            .map_or(target, |d| target.min(d.saturating_sub(1).max(0)))
     }
 
     fn seek_first(

@@ -1,6 +1,8 @@
 use super::*;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence,
+};
 
 const SEGMENTS: usize = 64;
 
@@ -13,11 +15,12 @@ pub(crate) struct Sound {
     clock_seq: AtomicU64,
     clock_valid: AtomicBool,
     clock_reset: AtomicBool,
+    clock_gen: AtomicU64,
     seg_write: AtomicUsize,
     seg_wall: [AtomicI64; SEGMENTS],
     seg_media: [AtomicI64; SEGMENTS],
     seg_speed: [AtomicU32; SEGMENTS],
-    pub until: AtomicI64,
+    until: AtomicI64,
     pub failed: AtomicBool,
 }
 impl Default for Sound {
@@ -31,6 +34,7 @@ impl Default for Sound {
             clock_seq: 0.into(),
             clock_valid: false.into(),
             clock_reset: true.into(),
+            clock_gen: 0.into(),
             seg_write: 0.into(),
             seg_wall: std::array::from_fn(|_| 0.into()),
             seg_media: std::array::from_fn(|_| 0.into()),
@@ -46,9 +50,10 @@ impl Sound {
         self.clock_valid.store(false, SeqCst);
     }
 
-    fn publish_clock(&self, media: i64, wall: i64, speed: f32) {
+    fn publish_clock(&self, generation: u64, media: i64, wall: i64, until: i64, speed: f32) {
         let seq = self.clock_seq.load(Relaxed);
-        self.clock_seq.store(seq.wrapping_add(1), Release);
+        self.clock_seq.store(seq.wrapping_add(1), Relaxed);
+        fence(Release);
         let count = if self.clock_reset.swap(false, AcqRel) {
             0
         } else {
@@ -59,6 +64,8 @@ impl Sound {
         self.seg_media[slot].store(media, Relaxed);
         self.seg_speed[slot].store(speed.to_bits(), Relaxed);
         self.seg_write.store(count + 1, Relaxed);
+        self.clock_gen.store(generation, Relaxed);
+        self.until.store(until, Relaxed);
         self.clock_valid.store(true, SeqCst);
         self.clock_seq.store(seq.wrapping_add(2), Release);
     }
@@ -67,9 +74,13 @@ impl Sound {
     /// Each queued callback buffer forms a piecewise-linear segment so speed changes
     /// remain continuous across hardware output latency.
     pub fn clock(&self, t: Instant) -> Option<(i64, f64)> {
-        if self.failed.load(Relaxed) || !self.clock_valid.load(Acquire) {
+        if self.failed.load(Relaxed)
+            || !self.playing.load(Acquire)
+            || !self.clock_valid.load(Acquire)
+        {
             return None;
         }
+        let generation = self.generation.load(Acquire);
         let us = delta(t, self.epoch);
         for _ in 0..4 {
             let s1 = self.clock_seq.load(Acquire);
@@ -77,17 +88,19 @@ impl Sound {
                 std::hint::spin_loop();
                 continue;
             }
-            if !self.clock_valid.load(Acquire) {
+            if !self.playing.load(Acquire) || !self.clock_valid.load(Acquire) {
                 return None;
             }
             let count = self.seg_write.load(Relaxed);
             if count == 0 {
+                fence(Acquire);
+                if self.clock_seq.load(Relaxed) != s1 {
+                    continue;
+                }
                 return None;
             }
-            let until = self.until.load(Acquire);
-            if us >= until + 150_000 {
-                return None;
-            }
+            let clock_gen = self.clock_gen.load(Relaxed);
+            let until = self.until.load(Relaxed);
             let start_idx = count.saturating_sub(SEGMENTS);
             let (slot, w) = (start_idx..count).rev().find_map(|i| {
                 let slot = i % SEGMENTS;
@@ -96,10 +109,21 @@ impl Sound {
             })?;
             let m = self.seg_media[slot].load(Relaxed);
             let sp = f64::from(f32::from_bits(self.seg_speed[slot].load(Relaxed)));
-            if self.clock_seq.load(Acquire) != s1 {
+            fence(Acquire);
+            if self.clock_seq.load(Relaxed) != s1 {
                 continue;
             }
-            return Some((m + ((us - w) as f64 * sp).round() as i64, sp));
+            if clock_gen != generation
+                || self.generation.load(Acquire) != generation
+                || !self.playing.load(Acquire)
+                || us >= until.saturating_add(150_000)
+            {
+                return None;
+            }
+            return Some((
+                m.saturating_add(((us.saturating_sub(w)) as f64 * sp).round() as i64),
+                sp,
+            ));
         }
         None
     }
@@ -174,12 +198,13 @@ impl Sink {
                 let ts = info.timestamp();
                 let start = clock.epoch.elapsed() + ts.playback.duration_since(ts.callback);
                 let start_us = start.as_micros() as i64;
-                let frame_micros = |f: f64| ((f * 1_000_000.0) / rate as f64).round() as i64;
+                let frame_micros = |f: f64| ((f * 1_000_000.0) / rate.max(1) as f64).round() as i64;
                 let volume = f32::from_bits(clock.volume.load(Relaxed));
                 let speed = f64::from(f32::from_bits(clock.speed.load(Relaxed))).clamp(0.25, 4.0);
                 let normal_speed = (speed - 1.0).abs() < 1e-4;
                 let dst_frames = dst.len() / ch;
                 let mut used_frames = 0;
+                let mut first_pts = None;
                 while used_frames < dst_frames {
                     if current.is_none() {
                         let Ok(block) = rx.try_recv() else { break };
@@ -202,15 +227,7 @@ impl Sink {
                         continue;
                     }
                     if used_frames == 0 {
-                        clock.publish_clock(b.pts + frame_micros(at_frame), start_us, speed as f32);
-                        // A seek or pause between loading generation and the
-                        // store above must not keep the old timeline. SeqCst
-                        // pairs with Player::restart and Player::pause.
-                        if clock.generation.load(SeqCst) != generation
-                            || !clock.playing.load(SeqCst)
-                        {
-                            clock.invalidate_clock();
-                        }
+                        first_pts = Some(b.pts.saturating_add(frame_micros(at_frame)));
                     }
                     if normal_speed {
                         let idx = at_frame as usize;
@@ -249,10 +266,19 @@ impl Sink {
                     }
                 }
                 dst[used_frames * ch..].fill(T::EQUILIBRIUM);
-                if used_frames > 0 {
-                    clock
-                        .until
-                        .store(start_us + frame_micros(used_frames as f64), Release);
+                if let Some(pts) = first_pts {
+                    let until = start_us.saturating_add(frame_micros(used_frames as f64));
+                    if clock.generation.load(Acquire) == generation && clock.playing.load(Acquire) {
+                        clock.publish_clock(generation, pts, start_us, until, speed as f32);
+                        // A seek or pause between checking state and the store
+                        // above must not keep the old timeline. SeqCst pairs
+                        // with Player::restart and Player::pause.
+                        if clock.generation.load(SeqCst) != generation
+                            || !clock.playing.load(SeqCst)
+                        {
+                            clock.invalidate_clock();
+                        }
+                    }
                 }
             },
             move |e| match e.kind() {
@@ -278,13 +304,13 @@ mod tests {
     #[test]
     fn clock_is_continuous_across_speed_segments() {
         let sound = Sound::default();
+        sound.playing.store(true, Release);
         // Segment 0: wall [100ms, 120ms) at 1.0x -> media [0ms, 20ms)
-        sound.publish_clock(0, 100_000, 1.0);
+        sound.publish_clock(0, 0, 100_000, 120_000, 1.0);
         // Segment 1: wall [120ms, 140ms) at 2.0x -> media [20ms, 60ms)
-        sound.publish_clock(20_000, 120_000, 2.0);
+        sound.publish_clock(0, 20_000, 120_000, 140_000, 2.0);
         // Segment 2: wall [140ms, 160ms) at 0.25x -> media [60ms, 65ms)
-        sound.publish_clock(60_000, 140_000, 0.25);
-        sound.until.store(160_000, Release);
+        sound.publish_clock(0, 60_000, 140_000, 160_000, 0.25);
 
         let at = |ms: u64| sound.epoch + Duration::from_millis(ms);
         assert_eq!(sound.clock(at(90)), Some((-10_000, 1.0)));
@@ -295,5 +321,23 @@ mod tests {
         assert_eq!(sound.clock(at(160)), Some((65_000, 0.25)));
         // Past until + 150ms falls back to None.
         assert_eq!(sound.clock(at(311)), None);
+    }
+
+    #[test]
+    fn clock_rejects_paused_or_stale_generation_and_updates_until_atomically() {
+        let sound = Sound::default();
+        let at = |ms: u64| sound.epoch + Duration::from_millis(ms);
+        sound.generation.store(2, Release);
+        sound.playing.store(true, Release);
+        // Stale generation published during a concurrent seek must not leak.
+        sound.publish_clock(1, 500_000, 100_000, 120_000, 1.0);
+        assert_eq!(sound.clock(at(110)), None);
+        // Current generation succeeds even far past an earlier until value.
+        sound.invalidate_clock();
+        sound.publish_clock(2, 10_000, 5_000_000, 5_020_000, 1.0);
+        assert_eq!(sound.clock(at(5_010)), Some((20_000, 1.0)));
+        // Pausing hides the clock immediately even before invalidation completes.
+        sound.playing.store(false, Release);
+        assert_eq!(sound.clock(at(5_010)), None);
     }
 }

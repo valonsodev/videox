@@ -70,6 +70,12 @@ impl Cancellation {
             interrupt.set(true);
         }
     }
+
+    fn reset(&self) {
+        let mut slot = self.interrupt.lock().unwrap();
+        self.cancelled.store(false, Ordering::Release);
+        *slot = None;
+    }
 }
 
 type Job = (RequestId, ThumbnailRequest);
@@ -123,10 +129,20 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
             available: Condvar::new(),
             cancel: Cancellation::default(),
         });
+        struct ExitGuard<T, E>(Arc<Shared<T, E>>);
+        impl<T, E> Drop for ExitGuard<T, E> {
+            fn drop(&mut self) {
+                let mut mailbox = self.0.mailbox.lock().unwrap();
+                mailbox.closed = true;
+                mailbox.active = None;
+                mailbox.pending = None;
+            }
+        }
         let state = shared.clone();
         let thread = std::thread::Builder::new()
             .name("video-thumbnails".into())
             .spawn(move || {
+                let _guard = ExitGuard(state.clone());
                 loop {
                     let (id, request) = {
                         let mut mailbox = state.mailbox.lock().unwrap();
@@ -138,7 +154,7 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
                         }
                         let job = mailbox.pending.take().unwrap();
                         mailbox.active = Some(job);
-                        state.cancel.cancelled.store(false, Ordering::Release);
+                        state.cancel.reset();
                         job
                     };
                     let result = provider(request, &state.cancel);
@@ -171,10 +187,10 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
     /// position also removes a now-obsolete pending position.
     pub fn request(&mut self, request: ThumbnailRequest) -> Result<RequestId, Error> {
         request.size.validate()?;
-        if self.thread.is_finished() {
+        let mut mailbox = self.shared.mailbox.lock().unwrap();
+        if mailbox.closed || self.thread.is_finished() {
             return Err(Error::WorkerStopped);
         }
-        let mut mailbox = self.shared.mailbox.lock().unwrap();
         if let Some((id, pending)) = mailbox.pending
             && pending == request
         {
@@ -219,7 +235,13 @@ impl<T, E> Drop for ThumbnailWorker<T, E> {
     fn drop(&mut self) {
         let mut mailbox = self.shared.mailbox.lock().unwrap();
         mailbox.closed = true;
+        mailbox.pending = None;
+        let old = mailbox.ready.take();
         self.shared.cancel.cancel();
         self.shared.available.notify_one();
+        drop(mailbox);
+        // Drop unread results outside the lock without waiting for an
+        // uncooperative provider thread to finish.
+        drop(old);
     }
 }

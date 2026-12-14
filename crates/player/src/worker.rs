@@ -65,11 +65,15 @@ pub(super) struct Control {
 
 // FFmpeg can reject a single damaged access unit and decode the next
 // packet normally. Bound the retry loop even when draining at EOF.
+pub(super) fn is_invalid_data(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<wgpu_video_native::InvalidData>())
+}
+
 #[derive(Default)]
 pub(super) struct Recovery(u8);
 impl Recovery {
     pub(super) fn reject(&mut self, e: anyhow::Error) -> Result<bool> {
-        if !e.is::<wgpu_video_native::InvalidData>() {
+        if !is_invalid_data(&e) {
             return Err(e);
         }
         self.0 += 1;
@@ -241,11 +245,17 @@ impl Job {
         Ok(())
     }
 
-    fn video(&self, decoder: &mut VideoDecoder, rx: Receiver<Input>) -> Result<()> {
+    fn video(
+        &self,
+        decoder: &mut VideoDecoder,
+        rx: Receiver<Input>,
+        abort: &Receiver<()>,
+    ) -> Result<()> {
         let mut errors = Recovery::default();
         loop {
             let packet = crossbeam_channel::select! {
                 recv(self.cancel)->_=>return Ok(()),
+                recv(abort)->_=>return Ok(()),
                 recv(rx)->p=>match p {
                     Ok(Input::Packet(packet)) => Some(packet),
                     Ok(Input::Flush) => None,
@@ -259,6 +269,10 @@ impl Job {
             };
             if let Err(e) = sent {
                 self.recover(&mut errors, "video", e)?;
+                if packet.is_none() {
+                    self.notify(Message::End);
+                    return Ok(());
+                }
                 continue;
             }
             loop {
@@ -303,6 +317,7 @@ impl Job {
                 errors.0 = 0;
                 crossbeam_channel::select! {
                     recv(self.cancel)->_=>return Ok(()),
+                    recv(abort)->_=>return Ok(()),
                     send(self.frames,frame)->r=>if r.is_err(){return Ok(())}
                 }
                 (self.wake)();
@@ -313,12 +328,18 @@ impl Job {
             }
         }
     }
-    fn audio(&self, decoder: &mut AudioDecoder, rx: Receiver<Input>) -> Result<()> {
+    fn audio(
+        &self,
+        decoder: &mut AudioDecoder,
+        rx: Receiver<Input>,
+        abort: &Receiver<()>,
+    ) -> Result<()> {
         let mut errors = Recovery::default();
         let (rate, ch, tx) = self.audio.as_ref().unwrap();
         loop {
             let packet = crossbeam_channel::select! {
                 recv(self.cancel)->_=>return Ok(()),
+                recv(abort)->_=>return Ok(()),
                 recv(rx)->p=>match p {
                     Ok(Input::Packet(packet)) => Some(packet),
                     _ => None,
@@ -326,6 +347,9 @@ impl Job {
             };
             if let Err(e) = decoder.send(packet.as_ref().map(|q| &q.packet)) {
                 self.recover(&mut errors, "audio", e)?;
+                if packet.is_none() {
+                    return Ok(());
+                }
                 continue;
             }
             loop {
@@ -339,8 +363,8 @@ impl Job {
                 };
                 errors.0 = 0;
                 if pts < self.target {
-                    let trim =
-                        ((self.target - pts) as u128 * *rate as u128 / 1_000_000) * *ch as u128;
+                    let trim = (self.target.abs_diff(pts) as u128 * *rate as u128 / 1_000_000)
+                        * *ch as u128;
                     if trim >= data.len() as u128 {
                         continue;
                     }
@@ -350,22 +374,27 @@ impl Job {
                 if self.sound.failed.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let mut block = audio::Block {
+                let block = audio::Block {
                     generation: self.generation,
                     pts,
                     data,
                 };
                 loop {
-                    match tx.send_timeout(block, Duration::from_millis(25)) {
-                        Ok(()) => break,
-                        Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return Ok(()),
-                        Err(crossbeam_channel::SendTimeoutError::Timeout(b)) => {
+                    crossbeam_channel::select! {
+                        recv(self.cancel) -> _ => return Ok(()),
+                        recv(abort) -> _ => return Ok(()),
+                        send(tx, block) -> r => {
+                            if r.is_err() {
+                                return Ok(());
+                            }
+                            break;
+                        }
+                        default(Duration::from_millis(25)) => {
                             if self.sound.failed.load(Ordering::Acquire)
                                 || self.sound.generation.load(Ordering::Acquire) != self.generation
                             {
                                 return Ok(());
                             }
-                            block = b;
                         }
                     }
                 }
@@ -381,6 +410,7 @@ impl Job {
         live: &mut LivePackets,
         video: Sender<Input>,
         audio: Sender<Input>,
+        abort: &Receiver<()>,
     ) -> Result<()> {
         let mut adaptive = Adaptive::default();
         let mut elapsed = Duration::ZERO;
@@ -397,8 +427,15 @@ impl Job {
         let mut wait_key = matches!(self.start, Start::Replay | Start::Drain);
         let mut started = false;
         let mut requested = -1;
+        let stopped = || {
+            self.sound.generation.load(Ordering::Acquire) != self.generation
+                || !matches!(
+                    abort.try_recv(),
+                    Err(crossbeam_channel::TryRecvError::Empty)
+                )
+        };
         loop {
-            if self.sound.generation.load(Ordering::Acquire) != self.generation {
+            if stopped() {
                 return Ok(());
             }
             // Keep the original playlist active until a keyframe arrives on
@@ -406,15 +443,7 @@ impl Job {
             let desired = self.drain.load(Ordering::Acquire);
             if desired != requested {
                 if requested >= 0 {
-                    source.select(
-                        self.tracks.video,
-                        self.tracks.audio,
-                        if self.external.is_some() {
-                            -1
-                        } else {
-                            self.tracks.subtitle
-                        },
-                    );
+                    source.select(self.tracks.video, self.tracks.audio, self.tracks.subtitle);
                 }
                 requested = desired;
                 source.enable(requested);
@@ -425,7 +454,7 @@ impl Job {
                 Ok(Some(p)) => p,
                 Ok(None) => break,
                 Err(e) => {
-                    if self.sound.generation.load(Ordering::Acquire) != self.generation {
+                    if stopped() {
                         return Ok(());
                     }
                     self.recover(&mut errors, "input", e)?;
@@ -473,20 +502,18 @@ impl Job {
                 }
                 bytes += pkt.size as u64;
             }
-            let (tx, budget, other) = if pkt.stream() == self.tracks.video
-                || (self.external.is_none() && pkt.stream() == self.tracks.subtitle)
-            {
-                (
-                    &video,
-                    &video_budget,
-                    (self.audio.is_some() && self.tracks.audio >= 0)
-                        .then_some(audio_budget.as_ref()),
-                )
-            } else if pkt.stream() == self.tracks.audio {
-                (&audio, &audio_budget, Some(video_budget.as_ref()))
-            } else {
-                continue;
-            };
+            let (tx, budget, other) =
+                if pkt.stream() == self.tracks.video || pkt.stream() == self.tracks.subtitle {
+                    (
+                        &video,
+                        &video_budget,
+                        (self.tracks.audio >= 0).then_some(audio_budget.as_ref()),
+                    )
+                } else if self.tracks.audio >= 0 && pkt.stream() == self.tracks.audio {
+                    (&audio, &audio_budget, Some(video_budget.as_ref()))
+                } else {
+                    continue;
+                };
             if self.live && !replaying {
                 // Capture before backpressure, including the packet held when
                 // cancellation arrives while a queue is full.
@@ -499,35 +526,47 @@ impl Job {
             while budget.full(other, self.live) {
                 crossbeam_channel::select! {
                     recv(self.cancel) -> _ => return Ok(()),
+                    recv(abort) -> _ => return Ok(()),
                     recv(space) -> _ => (),
                 }
             }
             let packet = Input::Packet(budget.queue(pkt));
             crossbeam_channel::select! {
                 recv(self.cancel)->_=>return Ok(()),
+                recv(abort)->_=>return Ok(()),
                 send(tx,packet)->r=>if r.is_err() && std::ptr::eq(tx,&video){return Ok(())}
             }
         }
         crossbeam_channel::select! {
             recv(self.cancel) -> _ => (),
+            recv(abort) -> _ => (),
             send(video,Input::Flush) -> _ => (),
         }
         Ok(())
     }
-    fn run(&self, source: &mut Source, live: &mut LivePackets, cache: &mut Decoders) -> Result<()> {
+    fn run(
+        &mut self,
+        source: &mut Source,
+        live: &mut LivePackets,
+        cache: &mut Decoders,
+    ) -> Result<()> {
         if self.sound.generation.load(Ordering::Acquire) != self.generation {
             return Ok(());
         }
         source.interrupt().set(false);
-        source.reset_io();
-        if self.sound.generation.load(Ordering::Acquire) != self.generation {
+        // Pair with Player::restart/drop so clearing interrupt cannot reorder past the generation check.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.sound.generation.load(Ordering::SeqCst) != self.generation {
             return Ok(());
         }
+        source.reset_io();
         let mut t = self.tracks;
+        if self.audio.is_none() {
+            t.audio = -1;
+        }
         if self.external.is_some() {
             t.subtitle = -1
         }
-        source.select(t.video, t.audio, t.subtitle);
         let (mut decoder, using_gpu) = match cache.video.take() {
             Some(mut cached)
                 if self.external.is_none()
@@ -539,7 +578,7 @@ impl Job {
                 (cached.decoder, cached.using_gpu)
             }
             _ => {
-                let open = |device: Option<Arc<Device>>| {
+                let mut open = |device: Option<Arc<Device>>| {
                     if let Some(path) = &self.external {
                         source
                             .with_subtitles(t.video, path, device.clone())
@@ -547,8 +586,20 @@ impl Job {
                                 self.notify(Message::Warning(format!("external subtitles: {e}")));
                                 source.video(t.video, -1, device.clone())
                             })
+                    } else if t.subtitle >= 0 {
+                        source
+                            .video(t.video, t.subtitle, device.clone())
+                            .or_else(|error| {
+                                let plain = source.video(t.video, -1, device)?;
+                                self.notify(Message::Warning(format!(
+                                    "could not open subtitle track {}: {error}",
+                                    t.subtitle
+                                )));
+                                t.subtitle = -1;
+                                Ok(plain)
+                            })
                     } else {
-                        source.video(t.video, t.subtitle, device)
+                        source.video(t.video, -1, device)
                     }
                 };
                 match open(self.device.clone()) {
@@ -564,6 +615,8 @@ impl Job {
                 }
             }
         };
+        self.tracks = t;
+        source.select(t.video, t.audio, t.subtitle);
         if self.start == Start::Seek
             && let Err(e) = source.seek_video(&mut decoder, self.target)
         {
@@ -597,6 +650,8 @@ impl Job {
                     Ok(a) => Some(a),
                     Err(e) => {
                         self.notify(Message::Warning(e.to_string()));
+                        self.tracks.audio = -1;
+                        source.select(t.video, -1, t.subtitle);
                         None
                     }
                 },
@@ -607,20 +662,26 @@ impl Job {
         };
         let (vtx, vrx) = bounded(512);
         let (atx, arx) = bounded(512);
+        let (abort_tx, abort_rx) = bounded::<()>(0);
+        let abort = std::sync::Mutex::new(Some(abort_tx));
+        let trigger_abort = || {
+            drop(abort.lock().unwrap().take());
+        };
         let (video_ok, audio_ok) = std::thread::scope(|scope| {
-            let vh = scope.spawn(|| match self.video(&mut decoder, vrx) {
+            let vh = scope.spawn(|| match self.video(&mut decoder, vrx, &abort_rx) {
                 Ok(()) => true,
                 Err(e) => {
-                    self.notify(if using_gpu && !e.is::<wgpu_video_native::InvalidData>() {
+                    self.notify(if using_gpu && !is_invalid_data(&e) {
                         Message::RetrySoftware(format!("video: {e:#}"))
                     } else {
                         Message::Error(PlaybackError::Video(MediaError(e)))
                     });
+                    trigger_abort();
                     false
                 }
             });
             let ah = if let Some(sound) = sound.as_mut() {
-                Some(scope.spawn(|| match self.audio(sound, arx) {
+                Some(scope.spawn(|| match self.audio(sound, arx, &abort_rx) {
                     Ok(()) => true,
                     Err(e) => {
                         self.notify(Message::Warning(format!("audio: {e:#}")));
@@ -631,10 +692,11 @@ impl Job {
                 drop(arx);
                 None
             };
-            if let Err(e) = self.demux(source, live, vtx, atx)
-                && self.sound.generation.load(Ordering::Acquire) == self.generation
-            {
-                self.notify(Message::Error(PlaybackError::Input(MediaError(e))));
+            if let Err(e) = self.demux(source, live, vtx, atx, &abort_rx) {
+                if self.sound.generation.load(Ordering::Acquire) == self.generation {
+                    self.notify(Message::Error(PlaybackError::Input(MediaError(e))));
+                }
+                trigger_abort();
             }
             let v_ok = vh.join().unwrap_or(false);
             let a_ok = ah.is_some_and(|h| h.join().unwrap_or(false));
@@ -661,25 +723,77 @@ impl Job {
     }
 }
 
-// Retain one demux owner across track changes. Scrubbing replaces the pending
-// configuration without spawning a thread for every intermediate position.
-pub(super) fn start(mut source: Source) -> (Sender<Job>, std::thread::JoinHandle<()>) {
-    let (tx, rx) = crossbeam_channel::unbounded::<Job>();
-    let thread = std::thread::spawn(move || {
-        let mut live = LivePackets::default();
-        let mut cache = Decoders::default();
-        while let Ok(mut job) = rx.recv() {
-            if let Some(newest) = rx.try_iter().last() {
-                job = newest
-            }
-            if let Err(e) = job.run(&mut source, &mut live, &mut cache)
-                && job.sound.generation.load(Ordering::Acquire) == job.generation
-            {
-                job.notify(Message::Error(PlaybackError::Setup(MediaError(e))))
+// Keep only the latest request. A single buffered notification covers any
+// number of replacements, and channel disconnection signals worker shutdown.
+pub(super) struct JobSender<T = Job> {
+    pending: Arc<std::sync::Mutex<Option<T>>>,
+    ready: Sender<()>,
+}
+
+struct JobReceiver<T> {
+    pending: Arc<std::sync::Mutex<Option<T>>>,
+    ready: Receiver<()>,
+}
+
+fn job_queue<T>() -> (JobSender<T>, JobReceiver<T>) {
+    let (tx, rx) = bounded(1);
+    let pending = Arc::new(std::sync::Mutex::new(None));
+    (
+        JobSender {
+            pending: pending.clone(),
+            ready: tx,
+        },
+        JobReceiver { pending, ready: rx },
+    )
+}
+
+impl<T> JobSender<T> {
+    pub(super) fn send(&self, job: T) -> std::result::Result<(), T> {
+        let mut pending = self.pending.lock().unwrap();
+        if let Err(crossbeam_channel::TrySendError::Disconnected(())) = self.ready.try_send(()) {
+            return Err(job);
+        }
+        let old = pending.replace(job);
+        drop(pending);
+        // Superseded jobs may own a device. Release it outside the lock.
+        drop(old);
+        Ok(())
+    }
+}
+
+impl<T> JobReceiver<T> {
+    fn recv(&self) -> Option<T> {
+        while self.ready.recv().is_ok() {
+            // A replacement may have notified us again before we took the lock.
+            if let Some(job) = self.pending.lock().unwrap().take() {
+                return Some(job);
             }
         }
-    });
-    (tx, thread)
+        None
+    }
+}
+
+// Retain one demux owner across track changes. Scrubbing replaces the pending
+// configuration without spawning a thread for every intermediate position.
+pub(super) fn start(
+    mut source: Source,
+) -> std::result::Result<(JobSender, std::thread::JoinHandle<()>), Error> {
+    let (tx, rx) = job_queue::<Job>();
+    let thread = std::thread::Builder::new()
+        .name("video-demux".into())
+        .spawn(move || {
+            let mut live = LivePackets::default();
+            let mut cache = Decoders::default();
+            while let Some(mut job) = rx.recv() {
+                if let Err(e) = job.run(&mut source, &mut live, &mut cache)
+                    && job.sound.generation.load(Ordering::Acquire) == job.generation
+                {
+                    job.notify(Message::Error(PlaybackError::Setup(MediaError(e))))
+                }
+            }
+        })
+        .map_err(Error::Spawn)?;
+    Ok((tx, thread))
 }
 
 #[cfg(test)]
@@ -718,11 +832,46 @@ mod tests {
                 n == 0
             );
         }
-        assert!(state.reject(wgpu_video_native::InvalidData.into()).is_err());
+        let terminal = state
+            .reject(wgpu_video_native::InvalidData.into())
+            .unwrap_err();
+        assert!(
+            is_invalid_data(&terminal),
+            "context-wrapped terminal InvalidData must stay classified as invalid data"
+        );
         assert!(
             Recovery::default()
                 .reject(anyhow::anyhow!("fatal"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn job_queue_delivers_last_request_before_disconnect() {
+        let (tx, rx) = job_queue::<u32>();
+        let worker = std::thread::spawn(move || {
+            let mut last = None;
+            while let Some(value) = rx.recv() {
+                assert!(last.is_none_or(|previous| previous < value));
+                last = Some(value);
+            }
+            last
+        });
+        for i in 0..1000 {
+            tx.send(i).unwrap();
+        }
+        drop(tx);
+        assert_eq!(worker.join().unwrap(), Some(999));
+    }
+
+    #[test]
+    fn job_queue_is_bounded_and_detects_worker_exit() {
+        let (tx, rx) = job_queue::<u32>();
+        for i in 0..1_000 {
+            assert_eq!(tx.send(i), Ok(()));
+        }
+        assert_eq!(rx.recv(), Some(999));
+        drop(rx);
+        assert_eq!(tx.send(1), Err(1));
     }
 }

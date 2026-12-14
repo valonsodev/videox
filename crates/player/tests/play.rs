@@ -862,3 +862,44 @@ fn speed_changes_drop_no_frames() {
         );
     }
 }
+
+#[test]
+#[ignore = "run scripts/fixture.sh first"]
+fn step_backward_mid_frame_and_extreme_refresh() {
+    let mut p = Player::builder("../../fixtures/main10.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
+    // Clearing nonexistent external subtitles should be a no-op.
+    p.clear_external_subtitles();
+    // Extreme refresh duration must never panic in Predictor or prepare_frame.
+    let _ = p.prepare_frame(PresentationTiming {
+        predicted: None,
+        refresh: Duration::MAX,
+    });
+    p.seek(Duration::from_secs(1)).unwrap();
+    p.play();
+    let mut current = frame(&mut p);
+    while current.pts < 1_200_000 {
+        current = frame(&mut p);
+    }
+    // Wait past the middle of the current frame, then step backward while playing.
+    std::thread::sleep(Duration::from_millis(25));
+    p.step_backward().unwrap();
+    let prev = frame(&mut p);
+    assert!(
+        prev.pts < current.pts,
+        "step_backward while mid-frame must step backward: {} >= {}",
+        prev.pts,
+        current.pts
+    );
+    // Repeated step_backward from paused state must continue moving backward.
+    p.step_backward().unwrap();
+    let prev2 = frame(&mut p);
+    assert!(
+        prev2.pts < prev.pts,
+        "second step_backward must step backward: {} >= {}",
+        prev2.pts,
+        prev.pts
+    );
+}

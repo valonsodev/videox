@@ -50,9 +50,10 @@ pub fn frame_due(pts: i64, target: i64, period: i64, refresh: Duration, replacin
 
 impl Predictor {
     pub fn predict(&self, now: Instant, t: PresentationTiming) -> Instant {
-        t.predicted
-            .filter(|p| *p >= now)
-            .unwrap_or(now + self.latency.unwrap_or(t.refresh))
+        t.predicted.filter(|p| *p >= now).unwrap_or_else(|| {
+            now.checked_add(self.latency.unwrap_or(t.refresh))
+                .unwrap_or(now)
+        })
     }
     pub fn record(&mut self, id: u64, now: Instant, predicted: Instant, skew: i64) {
         if self.pending.len() >= 128 {
@@ -70,7 +71,7 @@ impl Predictor {
         }
         self.latency = Some(self.latency.map_or(latency, |x| (x * 7 + latency) / 8));
         let error = delta(f.presented, pred);
-        Some((error, skew + error))
+        Some((error, skew.saturating_add(error)))
     }
 }
 
@@ -153,6 +154,27 @@ mod tests {
         assert_eq!(p.feedback(f), Some((3000, 4500)));
         assert_eq!(p.feedback(f), None);
         assert_eq!(delta(p.predict(now, Default::default()), now), 13000);
+    }
+    #[test]
+    fn predict_does_not_overflow_on_extreme_refresh() {
+        let p = Predictor::default();
+        let now = Instant::now();
+        let timing = PresentationTiming {
+            predicted: None,
+            refresh: Duration::MAX,
+        };
+        assert_eq!(p.predict(now, timing), now);
+        let future = now + Duration::from_millis(5);
+        assert_eq!(
+            p.predict(
+                now,
+                PresentationTiming {
+                    predicted: Some(future),
+                    refresh: Duration::MAX,
+                }
+            ),
+            future
+        );
     }
     #[test]
     fn hysteresis() {
