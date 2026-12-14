@@ -443,7 +443,7 @@ fn cancel_interrupts_blocked_probe() {
 }
 
 #[test]
-#[ignore = "generate fixtures/formats first"]
+#[ignore = "run scripts/fixture.sh and scripts/formats.sh first"]
 fn thumbnail_formats() {
     let dir = std::path::Path::new("../../fixtures/formats");
     for path in std::fs::read_dir(dir).unwrap().map(|p| p.unwrap().path()) {

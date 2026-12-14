@@ -530,7 +530,7 @@ fn rapid_seeks_still_play_to_eof() {
 }
 
 #[test]
-#[ignore = "generate fixtures/formats first"]
+#[ignore = "run scripts/fixture.sh and scripts/formats.sh first"]
 fn format_matrix() {
     let dir = std::path::Path::new("../../fixtures/formats");
     let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -609,7 +609,7 @@ fn format_matrix() {
 }
 
 #[test]
-#[ignore = "generate fixtures/formats first"]
+#[ignore = "run scripts/fixture.sh and scripts/formats.sh first"]
 fn controls_and_metadata() {
     // 1. Anamorphic SAR and rotation metadata display_aspect.
     let anamorphic = Source::open("../../fixtures/formats/anamorphic-16x9.mp4").unwrap();
@@ -716,7 +716,7 @@ fn controls_and_metadata() {
 }
 
 #[test]
-#[ignore = "generate fixtures/formats first"]
+#[ignore = "run scripts/fixture.sh and scripts/formats.sh first"]
 fn speed_changes_drop_no_frames() {
     for (label, refresh_us, interval_ms, speeds) in [
         (

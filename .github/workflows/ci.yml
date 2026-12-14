@@ -13,7 +13,7 @@ jobs:
         run: |
           cargo tree --locked -p wgpu-video --prefix none > deps.txt
           if grep -E '^(egui|wgpu|winit|zgui|iced|gpui|bevy) v' deps.txt; then exit 1; fi
-      - run: SIZE=640x360 scripts/fixture.sh && scripts/hdr.sh && scripts/hls.sh
+      - run: SIZE=640x360 scripts/fixture.sh && scripts/formats.sh && scripts/hdr.sh && scripts/hls.sh
       - run: cargo test --locked --workspace -- --include-ignored
       - run: scripts/native-test.sh
       - run: python3 scripts/network.py
