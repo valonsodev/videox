@@ -10,6 +10,8 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
     int status = AVERROR_EXTERNAL;
     struct pl_frame src;
     pl_frame_from_avframe(&src, f);
+    if (d->held && src.rotation == PL_ROTATION_0)
+        src.rotation = d->rotation;
     for (int i = 0; i < 2; i++)
         src.planes[i].texture = NULL;
     pl_tex target = NULL;

@@ -66,9 +66,9 @@ pub(super) struct Control {
 // FFmpeg can reject a single damaged access unit and decode the next
 // packet normally. Bound the retry loop even when draining at EOF.
 #[derive(Default)]
-struct Recovery(u8);
+pub(super) struct Recovery(u8);
 impl Recovery {
-    fn reject(&mut self, e: anyhow::Error) -> Result<bool> {
+    pub(super) fn reject(&mut self, e: anyhow::Error) -> Result<bool> {
         if !e.is::<wgpu_video_native::InvalidData>() {
             return Err(e);
         }

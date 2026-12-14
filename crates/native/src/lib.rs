@@ -29,7 +29,7 @@ struct Info {
     title: *const c_char,
 }
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Output {
     width: i32,
     height: i32,
@@ -76,7 +76,7 @@ unsafe extern "C" {
     fn video_slot_free(d: Ptr, s: Ptr);
     fn video_alloc() -> Ptr;
     fn video_abort(s: Ptr, flag: i32);
-    fn video_open(s: Ptr, url: *const c_char) -> i32;
+    fn video_open(s: Ptr, url: *const c_char, headers: *const c_char) -> i32;
     fn video_close(s: Ptr);
     fn video_info(s: Ptr, i: i32, out: *mut Info) -> i32;
     fn video_enable(s: Ptr, stream: i32);
@@ -94,6 +94,7 @@ unsafe extern "C" {
     ) -> i32;
     fn av_packet_clone(p: Ptr) -> Ptr;
     fn video_packet_free(p: Ptr);
+    fn video_packet_position(p: Ptr) -> i64;
     fn video_decoder(
         s: Ptr,
         stream: i32,
@@ -102,7 +103,9 @@ unsafe extern "C" {
         rate: i32,
         channels: i32,
         sidecar: Ptr,
+        thumbnail_threads: i32,
     ) -> Ptr;
+    fn video_swap_picture(d: Ptr);
     fn video_decoder_flush(d: Ptr, flush_subs: i32);
     fn video_decoder_free(d: Ptr);
     fn video_invalid_data(code: i32) -> i32;
@@ -425,6 +428,11 @@ pub struct Packet {
     pub pts: Option<i64>,
 }
 impl Packet {
+    /// Byte offset in the input, when reported by the demuxer.
+    pub fn position(&self) -> Option<u64> {
+        u64::try_from(unsafe { video_packet_position(self.raw) }).ok()
+    }
+
     /// Retain the compressed packet payload without borrowing the demuxer.
     pub fn try_clone(&self) -> Option<Self> {
         // SAFETY: av_packet_clone reads a live packet and creates an independently
@@ -442,11 +450,27 @@ impl Drop for Packet {
 }
 impl Source {
     pub fn open(url: &str) -> Result<Self> {
+        Self::open_with_headers(url, None)
+    }
+    /// Opens `url`. For HTTP(S) sources, `headers` holds extra request header
+    /// lines, each terminated by CRLF.
+    pub fn open_with_headers(url: &str, headers: Option<&str>) -> Result<Self> {
+        Self::open_interruptible(url, headers, |_| {})
+    }
+    /// Register the interrupt before opening or probing a potentially slow source.
+    pub fn open_interruptible(
+        url: &str,
+        headers: Option<&str>,
+        register: impl FnOnce(Interrupt),
+    ) -> Result<Self> {
         let url = CString::new(url)?;
+        let headers = headers.map(CString::new).transpose()?;
         let ptr = unsafe { video_alloc() };
         ensure!(!ptr.is_null(), "source allocation failed");
         let s = Self(Arc::new(SourceHandle(ptr)));
-        check(unsafe { video_open(ptr, url.as_ptr()) }).context("opening input")?;
+        register(s.interrupt());
+        let headers_ptr = headers.as_ref().map_or(std::ptr::null(), |h| h.as_ptr());
+        check(unsafe { video_open(ptr, url.as_ptr(), headers_ptr) }).context("opening input")?;
         Ok(s)
     }
     pub fn interrupt(&self) -> Interrupt {
@@ -552,7 +576,20 @@ impl Source {
         }))
     }
     pub fn video(&self, id: i32, subtitle: i32, device: Option<Arc<Device>>) -> Result<Decoder> {
-        self.decoder(id, subtitle, device, 0, 0, None)
+        self.decoder(id, subtitle, device, None, None, 0)
+    }
+    /// Video-only decoder with a spare picture for presentation-time lookahead.
+    pub fn thumbnail_video(
+        &self,
+        id: i32,
+        device: Option<Arc<Device>>,
+        threads: u16,
+    ) -> Result<ThumbnailVideo> {
+        ensure!(threads > 0, "thumbnail decoder needs at least one thread");
+        Ok(ThumbnailVideo {
+            decoder: self.decoder(id, -1, device, None, None, threads)?,
+            held: None,
+        })
     }
     pub fn with_subtitles(
         &self,
@@ -570,7 +607,7 @@ impl Source {
             .info()
             .first(Kind::Subtitle)
             .context("no subtitle stream")?;
-        let mut d = self.decoder(id, track, device, 0, 0, Some(&subs))?;
+        let mut d = self.decoder(id, track, device, None, Some(&subs), 0)?;
         while let Some(p) = subs.read()? {
             if p.stream == track {
                 unsafe { video_sub(d.raw, p.raw) }
@@ -581,7 +618,7 @@ impl Source {
     }
     pub fn audio(&self, id: i32, rate: u32, channels: u16) -> Result<Decoder> {
         ensure!(rate > 0 && channels > 0, "invalid output format");
-        self.decoder(id, -1, None, rate, channels, None)
+        self.decoder(id, -1, None, Some((rate, channels)), None, 0)
     }
     // Stream IDs index the demuxer's stream table. Validate just the requested
     // entry without materializing track strings and chapters for every decoder.
@@ -596,10 +633,11 @@ impl Source {
         id: i32,
         sub: i32,
         device: Option<Arc<Device>>,
-        rate: u32,
-        channels: u16,
+        audio: Option<(u32, u16)>,
         sidecar: Option<&Self>,
+        thumbnail_threads: u16,
     ) -> Result<Decoder> {
+        let (rate, channels) = audio.unwrap_or_default();
         let kind = if rate == 0 { Kind::Video } else { Kind::Audio };
         ensure!(self.has_track(id, kind), "invalid {kind:?} track {id}");
         ensure!(
@@ -615,6 +653,7 @@ impl Source {
                 rate as _,
                 channels as _,
                 sidecar.map_or(ptr::null_mut(), |s| s.0.0),
+                thumbnail_threads.into(),
             )
         };
         ensure!(!raw.is_null(), "cannot initialize decoder for stream {id}");
@@ -630,6 +669,47 @@ impl Source {
         })
     }
 }
+/// Single-owner decoder with one retained picture and one lookahead picture.
+pub struct ThumbnailVideo {
+    decoder: Decoder,
+    held: Option<Output>,
+}
+// As for Decoder, the video output metadata is private to the decoding thread.
+unsafe impl Send for ThumbnailVideo {}
+impl ThumbnailVideo {
+    pub fn flush(&mut self) {
+        self.held = None;
+        self.decoder.flush(false);
+    }
+    pub fn send(&mut self, packet: Option<&mut Packet>) -> Result<()> {
+        self.decoder.send(packet)
+    }
+    pub fn receive(&mut self) -> Result<Option<i64>> {
+        self.decoder.receive()
+    }
+    pub fn hold(&mut self) -> Result<()> {
+        ensure!(self.decoder.valid, "no decoded picture");
+        self.held = Some(self.decoder.out);
+        self.decoder.valid = false;
+        // SAFETY: only thumbnail_video constructs this type, with both frames allocated.
+        unsafe { video_swap_picture(self.decoder.raw) };
+        Ok(())
+    }
+    /// Render the held picture without consuming the lookahead or copying input pixels.
+    pub fn render(&mut self, size: (u32, u32)) -> Result<Frame> {
+        let d = &mut self.decoder;
+        let held = self.held.context("no held picture")?;
+        let next = std::mem::replace(&mut d.out, held);
+        let valid = std::mem::replace(&mut d.valid, true);
+        unsafe { video_swap_picture(d.raw) };
+        let result = d.render_at(false, 0, Some(size));
+        unsafe { video_swap_picture(d.raw) };
+        d.out = next;
+        d.valid = valid;
+        result
+    }
+}
+
 pub struct Decoder {
     raw: Ptr,
     device: Option<Arc<Device>>,

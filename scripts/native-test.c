@@ -63,9 +63,25 @@ static void test_rgba_output(void) {
     uint8_t *rgba = malloc(len + 64);
     assert(rgba && video_render_rgba(d, &o, rgba, 0) == 0);
     assert(!d->buf);
-    video_decoder_free(d);
     for (int i = 0; i < len; i++)
         assert(rgba[i] == i / (13 * 4) + 1);
+    d->held = av_frame_alloc();
+    assert(d->held);
+    video_swap_picture(d);
+    assert(d->held == f && !d->frame->width);
+    video_swap_picture(d);
+    for (int turns = 1; turns <= 3; turns++) {
+        d->rotation = turns;
+        o.width = turns == 2 ? 13 : 7;
+        o.height = turns == 2 ? 7 : 13;
+        assert(video_render_rgba(d, &o, rgba, 0) == 0);
+        for (int y = 0; y < o.height; y++)
+            for (int x = 0; x < o.width; x++) {
+                int row = turns == 1 ? 6 - x : turns == 2 ? 6 - y : x;
+                assert(rgba[4 * (y * o.width + x)] == row + 1);
+            }
+    }
+    video_decoder_free(d);
     free(rgba);
 }
 

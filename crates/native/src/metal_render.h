@@ -34,8 +34,12 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
         if (@available(macOS 14.0, *))
             opts = @{kCIImageToneMapHDRtoSDR : @(!hdr)};
         CIImage *image = [CIImage imageWithCVPixelBuffer:buffer options:opts];
-        CGFloat sx = (CGFloat)o->width / d->frame->width,
-                sy = (CGFloat)o->height / d->frame->height;
+        if (d->held && d->rotation) {
+            const int orientation[] = {1, 6, 3, 8}; // EXIF clockwise quarter turns
+            image = [image imageByApplyingOrientation:orientation[d->rotation]];
+        }
+        CGFloat sx = (CGFloat)o->width / image.extent.size.width,
+                sy = (CGFloat)o->height / image.extent.size.height;
         if (sx != 1 || sy != 1)
             image = [image imageByApplyingTransform:CGAffineTransformMakeScale(sx, sy)];
         int changed;

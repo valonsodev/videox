@@ -76,7 +76,7 @@ void video_close(Source *src) {
     avformat_close_input(&src->fmt);
     free(src);
 }
-int video_open(Source *src, const char *url) {
+int video_open(Source *src, const char *url, const char *headers) {
     src->fmt = avformat_alloc_context();
     if (!src->fmt)
         return AVERROR(ENOMEM);
@@ -89,6 +89,8 @@ int video_open(Source *src, const char *url) {
         av_dict_set(&opts, "reconnect", "1", 0);
         av_dict_set(&opts, "reconnect_streamed", "1", 0);
         av_dict_set(&opts, "reconnect_delay_max", "4", 0);
+        if (headers && *headers)
+            av_dict_set(&opts, "headers", headers, 0);
     }
     int ret = avformat_open_input(&src->fmt, url, NULL, &opts);
     av_dict_free(&opts);
@@ -193,6 +195,7 @@ int video_read(Source *s, AVPacket **out, int *size, int64_t *duration, int *key
     return pkt->stream_index + 1;
 }
 void video_packet_free(AVPacket *pkt) { av_packet_free(&pkt); }
+int64_t video_packet_position(const AVPacket *pkt) { return pkt->pos; }
 
 typedef struct {
     int width, height, hardware;
@@ -208,7 +211,7 @@ typedef struct {
     AVCodecContext *codec, *subtitle;
     AVRational time, sub_time;
     int64_t origin, next, sub_origin, preroll_pos;
-    AVFrame *frame, *download, *mapped;
+    AVFrame *frame, *download, *mapped, *held;
     AVFilterGraph *graph;
     AVBufferRef *interop;
     AVFilterContext *input, *sink;
@@ -234,7 +237,6 @@ typedef struct {
 #endif
 } Decoder;
 
-static AVCodecContext *open_codec(AVStream *st, Device *d);
 #ifdef VIDEO_PL
 static void clear_overlays(Decoder *dec) {
     for (int i = 0; i < dec->n_overlays; i++) {
@@ -300,7 +302,7 @@ static const AVCodec *find_hw_decoder(enum AVCodecID id, enum AVHWDeviceType hw_
     }
     return codec;
 }
-static AVCodecContext *open_codec(AVStream *st, Device *d) {
+static AVCodecContext *open_codec(AVStream *st, Device *d, int thumbnail_threads) {
     AVBufferRef *hw_ctx = NULL;
     const AVCodec *codec = NULL;
     if (d) {
@@ -325,6 +327,12 @@ static AVCodecContext *open_codec(AVStream *st, Device *d) {
         goto fail;
     c->pkt_timebase = st->time_base;
     c->thread_count = c->codec_type == AVMEDIA_TYPE_VIDEO ? 4 : 1;
+    if (thumbnail_threads && !hw_ctx) {
+        // A preview often drains after a single key packet. Parallelize work
+        // within that picture without buffering subsequent frames.
+        c->thread_type = FF_THREAD_SLICE;
+        c->thread_count = thumbnail_threads;
+    }
     if (hw_ctx) {
         c->hw_device_ctx = hw_ctx;
         hw_ctx = NULL;
@@ -353,6 +361,8 @@ void video_decoder_flush(Decoder *d, int flush_subs) {
     if (d->subtitle)
         avcodec_flush_buffers(d->subtitle);
     av_frame_unref(d->frame);
+    if (d->held)
+        av_frame_unref(d->held);
     av_frame_unref(d->download);
     av_frame_unref(d->mapped);
     d->next = 0;
@@ -394,6 +404,7 @@ void video_decoder_free(Decoder *d) {
     av_buffer_unref(&d->interop);
     av_frame_free(&d->download);
     av_frame_free(&d->frame);
+    av_frame_free(&d->held);
     avcodec_free_context(&d->codec);
     avcodec_free_context(&d->subtitle);
     swr_free(&d->swr);
@@ -409,7 +420,7 @@ void video_decoder_free(Decoder *d) {
     free(d);
 }
 Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate, int channels,
-                       Source *sidecar) {
+                       Source *sidecar, int thumbnail_threads) {
     Source *subs = sidecar ? sidecar : s;
     if ((unsigned)stream >= s->fmt->nb_streams ||
         (sub >= 0 && (unsigned)sub >= subs->fmt->nb_streams))
@@ -418,9 +429,11 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
     if (!d)
         return NULL;
     AVStream *st = s->fmt->streams[stream];
-    d->codec = open_codec(st, device);
+    if (thumbnail_threads && !(d->held = av_frame_alloc()))
+        goto fail;
+    d->codec = open_codec(st, device, thumbnail_threads);
     if (!d->codec && device)
-        d->codec = open_codec(st, NULL);
+        d->codec = open_codec(st, NULL, thumbnail_threads);
     d->frame = av_frame_alloc();
     d->download = av_frame_alloc();
     d->mapped = av_frame_alloc();
@@ -445,7 +458,7 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
         AVStream *subtitle = subs->fmt->streams[sub];
         d->sub_origin = sidecar ? 0 : s->origin;
         d->sub_time = subtitle->time_base;
-        d->subtitle = open_codec(subtitle, NULL);
+        d->subtitle = open_codec(subtitle, NULL, 0);
         if (!d->subtitle)
             return d;
         d->library = ass_library_init();
@@ -474,6 +487,13 @@ fail:
     video_decoder_free(d);
     return NULL;
 }
+// Thumbnail lookahead only swaps frame headers. The decoder owns both pictures.
+void video_swap_picture(Decoder *d) {
+    AVFrame *tmp = d->held;
+    d->held = d->frame;
+    d->frame = tmp;
+}
+
 int video_invalid_data(int code) { return code == AVERROR_INVALIDDATA; }
 
 static int64_t subtitle_pts(int64_t pts, int64_t packet, AVRational time, int64_t origin,
@@ -851,19 +871,48 @@ int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba, int64_t delay) {
     int ret = tone_map(d, &f);
     if (ret < 0 && ret != AVERROR_FILTER_NOT_FOUND)
         return ret;
-    d->sws = sws_getCachedContext(d->sws, f->width, f->height, f->format, o->width, o->height,
+    // Rotate thumbnail pixels after downscaling. Keep ordinary playback unchanged.
+    int turns = d->held ? d->rotation : 0;
+    int w = turns & 1 ? o->height : o->width;
+    int h = turns & 1 ? o->width : o->height;
+    // MJPEG preview tracks commonly use the legacy full-range aliases.
+    // swscale normalizes them internally, invalidating its cache on each call.
+    enum AVPixelFormat format = f->format;
+    if (d->held) {
+        switch (format) {
+        case AV_PIX_FMT_YUVJ420P: format = AV_PIX_FMT_YUV420P; break;
+        case AV_PIX_FMT_YUVJ422P: format = AV_PIX_FMT_YUV422P; break;
+        case AV_PIX_FMT_YUVJ444P: format = AV_PIX_FMT_YUV444P; break;
+        default: break;
+        }
+    }
+    d->sws = sws_getCachedContext(d->sws, f->width, f->height, format, w, h,
                                   AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->sws)
         return AVERROR(ENOSYS);
     int *coeff = (int *)sws_getCoefficients(f->colorspace == AVCOL_SPC_UNSPECIFIED ? SWS_CS_ITU709
                                                                                    : f->colorspace);
-    sws_setColorspaceDetails(d->sws, coeff, f->color_range == AVCOL_RANGE_JPEG, coeff, 1, 0, 65536,
-                             65536);
-    int stride[4] = {4 * o->width};
-    uint8_t *planes[4] = {rgba};
+    int full_range = format != f->format || f->color_range == AVCOL_RANGE_JPEG;
+    sws_setColorspaceDetails(d->sws, coeff, full_range, coeff, 1, 0, 65536, 65536);
+    int stride[4] = {4 * w};
+    if (turns) {
+        av_fast_malloc(&d->buf, &d->capacity, (size_t)w * h * 4 + 64);
+        if (!d->buf)
+            return AVERROR(ENOMEM);
+    }
+    uint8_t *planes[4] = {turns ? d->buf : rgba};
     if (sws_scale(d->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, planes,
-                  stride) != o->height)
+                  stride) != h)
         return AVERROR_EXTERNAL;
+    if (turns) {
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                int dx = turns == 1 ? h - 1 - y : turns == 2 ? w - 1 - x : y;
+                int dy = turns == 1 ? x : turns == 2 ? h - 1 - y : w - 1 - x;
+                memcpy(rgba + 4 * (dy * o->width + dx), d->buf + 4 * (y * w + x), 4);
+            }
+        return 0; // Thumbnail decoders never composite subtitles.
+    }
 #ifdef VIDEO_PL
     // A CPU render consumes libass's change flag too. Refresh cached masks
     // when the next frame can use the GPU again.

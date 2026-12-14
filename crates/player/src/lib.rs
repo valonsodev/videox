@@ -2,6 +2,7 @@ pub use wgpu_video_gpu::*;
 pub use wgpu_video_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
 
 mod audio;
+pub mod thumbnail;
 mod worker;
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -69,6 +70,9 @@ pub struct Options {
     pub hdr: bool,
     pub audio: bool,
     pub wake: Arc<dyn Fn() + Send + Sync>,
+    /// Extra HTTP(S) request header lines, each terminated by CRLF.
+    /// FFmpeg also sends them for HLS playlists and segments.
+    pub headers: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -77,11 +81,13 @@ impl Default for Options {
             hdr: false,
             audio: true,
             wake: Arc::new(|| {}),
+            headers: None,
         }
     }
 }
 
 pub struct Player {
+    url: String,
     info: MediaInfo,
     interrupt: wgpu_video_native::Interrupt,
     selection: Selection,
@@ -120,7 +126,7 @@ impl Player {
         Self::with_options(url, Options::default())
     }
     pub fn with_options(url: &str, options: Options) -> Result<Self> {
-        let source = Source::open(url)?;
+        let source = Source::open_with_headers(url, options.headers.as_deref())?;
         let interrupt = source.interrupt();
         let info = source.info();
         let selection = Selection {
@@ -147,6 +153,7 @@ impl Player {
         };
         let (jobs, worker) = worker::start(source);
         let mut p = Self {
+            url: url.into(),
             info,
             interrupt,
             selection,
@@ -241,6 +248,21 @@ impl Player {
     }
     pub fn selection(&self) -> Selection {
         self.selection
+    }
+
+    /// Create an independent, lazy thumbnail decoder using the current video
+    /// selection, HTTP headers and native device. Recreate it after switching
+    /// sources, tracks or devices to pick up the new settings.
+    pub fn thumbnail_decoder(&self) -> thumbnail::ThumbnailDecoder {
+        thumbnail::ThumbnailDecoder::new(
+            &self.url,
+            thumbnail::ThumbnailOptions {
+                video: Some(self.selection.video),
+                device: self.options.device.clone(),
+                headers: self.options.headers.clone(),
+                ..Default::default()
+            },
+        )
     }
     pub fn stats(&self) -> &PlaybackStats {
         &self.stats

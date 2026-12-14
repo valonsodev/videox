@@ -2,6 +2,38 @@
 
 Recorded on 12 December 2026 on a Ryzen 9 5900X, GeForce RTX 3060 Ti (620.85.02), Hyprland Wayland session at 144 Hz, FFmpeg 9.1, libplacebo 7.387 and libass 0.17.5. The release egui host used wgpu 30. Each original trial played about 122 seconds of 3840 × 2160 HEVC Main 10 with audio muted at the output, animated ASS and an attached font. The clips loop a six-second synthetic scene. These measurements cover the NVDEC and Vulkan playback path. The original six runs preceded the swapchain synchronization fix, bundled egui fonts, additional audio output formats and seek improvements. The shorter runs below exercise the updated player.
 
+## Seek-bar thumbnails
+
+On 14 December 2026 the Ryzen 9 5900X ran the headless release benchmark on `fixtures/bench-24.mkv` (122 seconds of local 4K HEVC Main 10 at 24 fps). Each CPU row used a fresh process and 240 × 135 RGBA output. The default extractor uses four software slice threads. CPU seconds include all process threads, startup and teardown. Peak RSS includes codec surfaces, libraries and allocator overhead.
+
+| CPU workload | First request ms | Next 24 p50 ms | Next 24 p95 ms | CPU seconds | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| Fast, one thread | 31.890 | 26.714 | 27.573 | 0.690 | 214.4 |
+| Fast, default | 19.334 | 12.267 | 14.551 | 0.758 | 214.6 |
+| Fast worker, including wake and poll | 19.325 | 12.343 | 12.718 | 0.727 | 214.1 |
+| Same keyframe, render again | 19.431 | 1.310 | 1.414 | 0.109 | 96.6 |
+| Same keyframe, host cache hit | 19.492 | 0.007 | 0.009 | 0.078 | 97.0 |
+| Pregenerated preview track | 0.824 | 0.133 | 0.141 | 0.041 | 62.8 |
+| Accurate | 74.810 | 149.940 | 267.984 | 13.165 | 268.1 |
+| Reopen for every fast request | 18.575 | 43.161 | 47.147 | 1.413 | 215.3 |
+| Repeated paused player seeks | 70.382 | 167.869 | 262.441 | 13.066 | 373.8 |
+
+Requests started at 137 ms and advanced by 7,919 ms modulo 120 seconds. Fast extraction received one picture per request on average. Accurate extraction received 25.68, including lookahead. Both rendered one. The player used its normal four codec threads with audio and subtitles disabled and returned the first frame meeting its seek threshold. These modes select different pictures. The first request includes opening and probing. Filesystem caches were uncontrolled.
+
+The two same-keyframe trials advanced by 10 ms and decoded once in 25 requests. The cache trial includes seeking, reading the first packet and looking up the prepared key in a host hash map. Only the first request rendered. A seek on a network resource can cost much more. The separate MJPEG preview track held 62 pictures in 237,139 bytes. Its generation time is excluded.
+
+On the RTX 3060 Ti, wgpu 31 with NVDEC took **267.080 ms** to prewarm after device negotiation. Over the next 96 fast requests, GPU lease extraction measured **3.693 ms p50 / 4.072 ms p95**. Including texture import and waiting for queue completion measured **4.599 ms p50 / 4.643 ms p95**. Both bridge probes exercised prewarming, reuse and retained textures with zero reported decoded pixel uploads or downloads.
+
+In separate five-second trials with the player running, playback alone delivered 120 frames with zero drops, 2.440 CPU seconds and 355.7 MiB peak RSS. Adding a fast worker at 20 requests per second delivered all 100 previews and 120 playback frames with zero drops, 5.877 CPU seconds and 510.1 MiB peak RSS. The separate decoder still needs source-resolution reference frames even for small output. These single runs exclude GUI composition and network latency.
+
+```sh
+scripts/bench-media.sh
+python3 scripts/thumbnail-bench.py
+VIDEO_THUMBNAILS=1 cargo run --release -p wgpu-video-wgpu30 --example probe30 -- fixtures/main10.mkv
+VIDEO_THUMBNAILS=1 cargo run --release -p wgpu-video-wgpu31 --example probe31 -- fixtures/main10.mkv
+VIDEO_THUMBNAILS=bench cargo run --release -p wgpu-video-wgpu31 --example probe31 -- fixtures/bench-24.mkv
+```
+
 ## Shared graphics queue
 
 On 13 December 2026 the release egui host ran 12-second excerpts with the media and host workloads forced onto one internally synchronized graphics queue. The RTX 3060 Ti also supports separate queues. These runs exercise the synchronization path on NVIDIA. AMD and Intel systems still need hardware tests. Video was processed at 4K. The GPU measurements cover libplacebo passes only.

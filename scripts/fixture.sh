@@ -37,3 +37,4 @@ ffmpeg -v error -y -f lavfi -i "testsrc2=size=${SIZE:-3840x2160}:rate=${FPS:-24}
  -map 0:v -map 1:a -map 2:s -map_chapters 3 "${codec[@]}" -profile:v main10 -g 48 -c:a aac -c:s ass \
  -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
  -attach "$font" -metadata:s:t mimetype=application/x-truetype-font "${OUTPUT:-fixtures/main10.mkv}"
+scripts/thumbnails.sh

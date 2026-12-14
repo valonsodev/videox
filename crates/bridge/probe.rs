@@ -36,6 +36,85 @@ fn main() -> Result<()> {
     if std::env::var_os("VIDEO_STRESS").is_some() {
         return stress(&output, &url);
     }
+    if let Ok(mode) = std::env::var("VIDEO_THUMBNAILS") {
+        use std::time::{Duration, Instant};
+        use wgpu_video::thumbnail::{
+            Precision, ThumbnailDecoder, ThumbnailOptions, ThumbnailRequest,
+        };
+        if mode == "bench" {
+            let mut previews = ThumbnailDecoder::new(
+                &url,
+                ThumbnailOptions {
+                    device: output.native(),
+                    ..Default::default()
+                },
+            );
+            let start = Instant::now();
+            previews.prewarm(Duration::from_millis(137), Default::default())?;
+            println!("prewarm_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
+            let mut extract = Vec::new();
+            let mut ready = Vec::new();
+            for i in 1..=96 {
+                let start = Instant::now();
+                let frame = previews.extract(ThumbnailRequest {
+                    position: Duration::from_millis((i * 7919 + 137) % 120_000),
+                    ..Default::default()
+                })?;
+                extract.push(start.elapsed().as_secs_f64() * 1000.);
+                ensure!(frame.hardware && frame.upload_bytes == 0 && frame.download_bytes == 0);
+                if i == 1 {
+                    println!("decoder={:?}", frame.decoder);
+                }
+                let _texture = output.texture(frame)?;
+                output.device().poll(w::PollType::wait_indefinitely())?;
+                ready.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            for (name, mut samples) in [("extract", extract), ("import_and_wait", ready)] {
+                samples.sort_by(f64::total_cmp);
+                println!("{name} p50_ms={:.3} p95_ms={:.3}", samples[47], samples[91]);
+            }
+            return Ok(());
+        }
+        let player = wgpu_video::Player::with_options(
+            &url,
+            wgpu_video::Options {
+                audio: false,
+                device: output.native(),
+                ..Default::default()
+            },
+        )?;
+        let mut previews = player.thumbnail_decoder();
+        drop(player);
+        previews.prewarm(Duration::ZERO, Default::default())?;
+        let mut retained = None;
+        for (index, ms) in [0, 497, 2700, 501, 3110, 1450].into_iter().enumerate() {
+            let frame = previews.extract(ThumbnailRequest {
+                position: std::time::Duration::from_millis(ms),
+                precision: if index % 2 == 0 {
+                    Precision::Fast
+                } else {
+                    Precision::Accurate
+                },
+                ..Default::default()
+            })?;
+            ensure!(
+                frame.download_bytes == 0
+                    && frame.upload_bytes == 0
+                    && matches!(frame.pixels, Pixels::Gpu(_))
+            );
+            ensure!(frame.width <= 240 && frame.height <= 135);
+            let texture = output.texture(frame)?;
+            if index == 0 {
+                retained = Some(texture);
+            }
+            output.device().poll(w::PollType::Poll)?;
+        }
+        drop(previews);
+        drop(retained);
+        output.device().poll(w::PollType::wait_indefinitely())?;
+        println!("thumbnail imports passed");
+        return Ok(());
+    }
     let (device, queue) = (output.device(), output.queue());
     let mut source = Source::open(&url)?;
     let info = source.info();
