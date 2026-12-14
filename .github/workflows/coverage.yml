@@ -25,7 +25,7 @@ jobs:
           git curl rust llvm ffmpeg libplacebo libass alsa-lib
           vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu
           python x264 x265
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: linux-coverage
@@ -59,7 +59,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-linux
           path: |

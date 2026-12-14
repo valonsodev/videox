@@ -29,7 +29,7 @@ jobs:
           git curl rust ffmpeg libplacebo libass alsa-lib
           vulkan-headers vulkan-icd-loader fontconfig ttf-dejavu
           python x264 x265
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: linux-arch
@@ -79,7 +79,7 @@ jobs:
     name: macOS
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install native dependencies
         run: brew install pkgconf ffmpeg libass
       - uses: Swatinem/rust-cache@v2
@@ -99,7 +99,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -161,7 +161,7 @@ jobs:
     name: Dependency policy (cargo-deny)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
@@ -178,7 +178,7 @@ jobs:
           pacman -Syu --noconfirm --needed
           git curl rust ffmpeg libplacebo libass alsa-lib
           vulkan-headers vulkan-icd-loader
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: Swatinem/rust-cache@v2

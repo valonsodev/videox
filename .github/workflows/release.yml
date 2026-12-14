@@ -40,7 +40,7 @@ jobs:
           pacman -Syu --noconfirm --needed
           git github-cli rust ffmpeg libplacebo libass alsa-lib
           vulkan-headers vulkan-icd-loader python
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Verify the workspace release
