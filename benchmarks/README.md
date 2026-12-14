@@ -86,7 +86,7 @@ On the 144-frame clip, [CUPTI](cuda.csv) recorded 288 device-to-device and 288 d
 
 ## Reproduce
 
-From the library root with the companion checkout alongside it, first generate the fixtures as described in the main README. The following commands overwrite the matching measurements. The timing runs need a Wayland compositor with presentation-time support. The validation script requires the Khronos validation and LunarG API dump layers and a driver with internally synchronized queues. The CUDA collector requires NVIDIA CUPTI and uses `CUDA_PATH` or `/opt/cuda`.
+Generate the [test fixtures](../docs/build.md) first. For the original 4K resolution, run `scripts/fixture.sh` without setting `SIZE`. The egui timing runs require a separate host checkout at `../wgpu-video-examples`, which is outside this repository. You can run the thumbnail benchmarks and GPU probes without that checkout. These commands overwrite matching measurements. The timing runs need a Wayland compositor with presentation-time support. The validation script requires the Khronos validation and LunarG API dump layers and a driver with internally synchronized queues. The CUDA collector requires NVIDIA CUPTI and uses `CUDA_PATH` or `/opt/cuda`.
 
 ```sh
 cargo build --release --manifest-path ../wgpu-video-examples/Cargo.toml --bin egui-player
@@ -100,6 +100,10 @@ scripts/cuda-trace.sh
 
 The full clip has 186 ms more video than audio at 24 fps. The last clock status can therefore describe a silent tail. The current benchmark requires at least 95% of delivered frames to have a valid audio clock, and logs the actual count. It rejects missing compositor feedback, decoded image transfers and logged errors.
 
-## Final build checks
+## Playback and GPU validation
 
-The six-second 4K Main 10 clip played through egui on Wayland and XWayland and through zgui on Wayland. All three used NVDEC with an active audio clock, 144 delivered frames and zero drops. The egui and zgui Wayland hosts each recorded 144 presentation feedback samples. The zgui host associates surface timestamps with the most recent submission. A separate shared-queue zgui run delivered 144 frames and reported 143 timestamps. XWayland used predicted timing. Both wgpu versions passed the Vulkan validation probes with separate queues and with a forced single internally synchronized queue on the same NVIDIA adapter. The concurrent probe performed 767 and 805 device-wide waits respectively on wgpu 30 and 783 and 815 on wgpu 31 while two players shared a device and sought to four positions each. It sampled all eight retained texture views after dropping the players. The validation layer reported no errors. The separate HDR host selected a BT.2100 PQ RGB10A2 surface for the 640 × 360 HDR fixture. The display supplied no luminance information, so physical HDR output remains unverified. Forced software playback converted the same clip to SDR and uploaded 24 frames.
+The six-second 4K Main 10 clip played through egui on Wayland and XWayland and through zgui on Wayland. All three used NVDEC with an active audio clock, 144 delivered frames and zero drops. The egui and zgui Wayland hosts each recorded 144 presentation feedback samples. The zgui host associates surface timestamps with the most recent submission. A separate shared-queue zgui run delivered 144 frames and reported 143 timestamps. XWayland used predicted timing.
+
+Both wgpu versions passed the Vulkan validation probes with separate queues and with a forced single internally synchronized queue on the same NVIDIA adapter. The concurrent probe performed 767 and 805 device-wide waits respectively on wgpu 30 and 783 and 815 on wgpu 31 while two players shared a device and sought to four positions each. It sampled all eight retained texture views after dropping the players. The validation layer reported no errors.
+
+The separate HDR host selected a BT.2100 PQ RGB10A2 surface for the 640 × 360 HDR fixture. The display supplied no luminance information, so physical HDR output remains unverified. Forced software playback converted the same clip to SDR and uploaded 24 frames.

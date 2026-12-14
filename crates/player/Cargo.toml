@@ -3,6 +3,8 @@ name = "wgpu-video"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Windowless video playback and seek previews for Rust applications"
 
 [dependencies]
 anyhow.workspace = true

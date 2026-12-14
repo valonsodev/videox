@@ -8,6 +8,7 @@ default-members = ["crates/player"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/valonsodev/wgpu-video"
 
 [workspace.dependencies]
 wgpu-video-core = { path = "crates/core" }

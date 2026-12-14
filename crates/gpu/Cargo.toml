@@ -3,6 +3,8 @@ name = "wgpu-video-gpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "GPU devices and frame leases for wgpu-video"
 
 [dependencies]
 wgpu-video-native.workspace = true

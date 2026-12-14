@@ -1,3 +1,26 @@
+//! Video playback for applications that own their render loop.
+//!
+//! Open a source with [`Player::open`] for CPU frames or pass a native device
+//! to [`Player::with_options`]. Call [`Player::prepare_frame`] on redraw.
+//! Use [`thumbnail`] for previews that leave the playhead in place.
+//!
+//! ```no_run
+//! use wgpu_video::{Player, Event};
+//!
+//! let mut player = Player::open("movie.mkv")?;
+//! player.play();
+//! // On each redraw, keep the previous image if no new frame is due.
+//! if let Some((_id, frame)) = player.prepare_frame(Default::default()) {
+//!     println!("{}x{} at {} µs", frame.width, frame.height, frame.pts);
+//! }
+//! while let Some(event) = player.event() {
+//!     if let Event::Error(message) = event {
+//!         anyhow::bail!(message);
+//!     }
+//! }
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+
 pub use wgpu_video_gpu::*;
 pub use wgpu_video_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
 
@@ -122,9 +145,11 @@ pub struct Player {
 impl Player {
     /// Opens and probes the source synchronously. Call on a loader thread for
     /// network sources. Decoding, seeking and subsequent reads are asynchronous.
+    /// Probe the source synchronously and create a paused player with CPU output.
     pub fn open(url: &str) -> Result<Self> {
         Self::with_options(url, Options::default())
     }
+    /// Probe the source synchronously and start the playback workers. Call [`Self::play`] to advance.
     pub fn with_options(url: &str, options: Options) -> Result<Self> {
         let source = Source::open_with_headers(url, options.headers.as_deref())?;
         let interrupt = source.interrupt();
@@ -299,6 +324,7 @@ impl Player {
     pub fn speed(&self) -> f64 {
         self.speed
     }
+    /// Clamp finite playback rates to 0.25 through 4.0. Ignore nonfinite rates.
     pub fn set_speed(&mut self, speed: f64) {
         if !speed.is_finite() {
             return;
@@ -554,6 +580,8 @@ impl Player {
     }
     /// Poll on the render thread. Retain the last texture on None. Associate
     /// the returned ID with the host surface commit for report_presented.
+    /// Process worker messages and return the frame due at the predicted refresh.
+    /// Keep the previous image on `None` and drain [`Self::event`] in either case.
     pub fn prepare_frame(&mut self, timing: PresentationTiming) -> Option<(u64, FrameLease)> {
         self.recover_output();
         let skipped = self.control.skipped.swap(0, Ordering::AcqRel);
@@ -675,6 +703,7 @@ impl Player {
         self.predictor.record(id, now, predicted, target - f.pts);
         Some((id, f))
     }
+    /// Record when a frame first reached the display. Omit this call if the host lacks feedback.
     pub fn report_presented(&mut self, feedback: Feedback) {
         if let Some((error, skew)) = self.predictor.feedback(feedback) {
             self.stats.prediction_error_us = Some(error);
@@ -682,6 +711,7 @@ impl Player {
             self.stats.feedback_count += 1;
         }
     }
+    /// Return the next redraw time. Worker wakeups can request an earlier redraw.
     pub fn next_deadline(&self, timing: PresentationTiming) -> Option<Instant> {
         if !self.running || !self.ready {
             return None;

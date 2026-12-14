@@ -3,6 +3,8 @@ name = "wgpu-video-wgpu30"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Texture import and presentation for wgpu-video and wgpu 30"
 
 [dependencies]
 wgpu = { version = "30", default-features = false, features = ["std","vulkan","metal","dx12","wgsl"] }

@@ -3,6 +3,8 @@ name = "wgpu-video-native"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "FFmpeg decoding, subtitle rendering and native GPU interop for wgpu-video"
 
 [dependencies]
 anyhow.workspace = true
