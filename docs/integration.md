@@ -18,13 +18,12 @@ Call `Output::negotiate` before the framework creates its renderer. Use the retu
 ```rust
 use wgpu_video_wgpu::wgpu31 as bridge;
 use bridge::{Output, wgpu};
-use std::sync::Arc;
-use wgpu_video::{Options, Player};
+use wgpu_video::Player;
 
 async fn open(
     adapter: &wgpu::Adapter,
     url: &str,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> anyhow::Result<(Output, Player)> {
     let desc = wgpu::DeviceDescriptor::default();
     let output = match Output::negotiate(adapter, &desc) {
@@ -34,9 +33,10 @@ async fn open(
             Output::attach(&device, &queue)
         }
     };
-    let mut player = Player::with_options(url, Options {
-        device: output.native(), wake, ..Default::default()
-    })?;
+    let mut player = Player::builder(url)
+        .device(output.native())
+        .wake(wake)
+        .open()?;
     player.play();
     Ok((output, player))
 }

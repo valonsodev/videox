@@ -1,8 +1,11 @@
 use super::{FrameLease, Precision, ThumbnailRequest};
-use anyhow::{Result, ensure};
-use std::sync::{
-    Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
+use crate::Error;
+use std::{
+    fmt,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use wgpu_video_native::Interrupt;
 
@@ -13,21 +16,17 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(u64);
 
+/// A completed request, successful or not.
 #[derive(Debug)]
-pub struct ThumbnailResult<T = FrameLease> {
+#[non_exhaustive]
+pub struct ThumbnailResult<T = FrameLease, E = Error> {
+    /// The ID returned by [`ThumbnailWorker::request`].
     pub id: RequestId,
+    /// The request as submitted.
     pub request: ThumbnailRequest,
-    pub result: Result<T>,
+    /// The provider's output.
+    pub result: Result<T, E>,
 }
-
-#[derive(Debug)]
-pub(super) struct Cancelled;
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("thumbnail request cancelled")
-    }
-}
-impl std::error::Error for Cancelled {}
 
 /// Cooperative cancellation for the duration of a provider call.
 #[derive(Default)]
@@ -35,14 +34,28 @@ pub struct Cancellation {
     cancelled: AtomicBool,
     interrupt: Mutex<Option<Interrupt>>,
 }
+impl fmt::Debug for Cancellation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cancellation")
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Cancellation {
+    /// Whether the current request was superseded or cancelled.
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    pub(super) fn check(&self) -> Result<()> {
-        ensure!(!self.is_cancelled(), Cancelled);
-        Ok(())
+    /// Fail with [`Error::Cancelled`] once cancelled. Call between expensive steps.
+    pub fn check(&self) -> Result<(), Error> {
+        if self.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     pub(super) fn register(&self, interrupt: Interrupt) {
@@ -61,14 +74,14 @@ impl Cancellation {
 
 type Job = (RequestId, ThumbnailRequest);
 
-struct Mailbox<T> {
+struct Mailbox<T, E> {
     pending: Option<Job>,
     active: Option<Job>,
-    ready: Option<ThumbnailResult<T>>,
+    ready: Option<ThumbnailResult<T, E>>,
     closed: bool,
 }
-struct Shared<T> {
-    mailbox: Mutex<Mailbox<T>>,
+struct Shared<T, E> {
+    mailbox: Mutex<Mailbox<T, E>>,
     available: Condvar,
     cancel: Cancellation,
 }
@@ -77,20 +90,29 @@ struct Shared<T> {
 /// Fast work runs to completion so continuous pointer motion cannot starve
 /// previews. New positions replace pending work and cancel accurate work.
 /// Dropping the handle requests shutdown without joining the provider thread.
-pub struct ThumbnailWorker<T = FrameLease> {
-    shared: Arc<Shared<T>>,
+pub struct ThumbnailWorker<T = FrameLease, E = Error> {
+    shared: Arc<Shared<T, E>>,
     thread: std::thread::JoinHandle<()>,
     sequence: u64,
 }
 
-impl<T: Send + 'static> ThumbnailWorker<T> {
+impl<T, E> fmt::Debug for ThumbnailWorker<T, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThumbnailWorker")
+            .field("sequence", &self.sequence)
+            .field("stopped", &self.thread.is_finished())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
     /// Run a caller-defined source, e.g. an atlas lookup or image service.
     /// Check cancellation between expensive operations. An uncooperative
     /// provider can delay subsequent requests and outlive the worker handle.
     pub fn with_provider(
         wake: Wake,
-        mut provider: impl FnMut(ThumbnailRequest, &Cancellation) -> Result<T> + Send + 'static,
-    ) -> Result<Self> {
+        mut provider: impl FnMut(ThumbnailRequest, &Cancellation) -> Result<T, E> + Send + 'static,
+    ) -> Result<Self, Error> {
         let shared = Arc::new(Shared {
             mailbox: Mutex::new(Mailbox {
                 pending: None,
@@ -136,7 +158,8 @@ impl<T: Send + 'static> ThumbnailWorker<T> {
                     drop(old);
                     wake();
                 }
-            })?;
+            })
+            .map_err(Error::Spawn)?;
         Ok(Self {
             shared,
             thread,
@@ -146,9 +169,11 @@ impl<T: Send + 'static> ThumbnailWorker<T> {
 
     /// Submit without waiting for I/O or decoding. Returning to the active
     /// position also removes a now-obsolete pending position.
-    pub fn request(&mut self, request: ThumbnailRequest) -> Result<RequestId> {
+    pub fn request(&mut self, request: ThumbnailRequest) -> Result<RequestId, Error> {
         request.size.validate()?;
-        ensure!(!self.thread.is_finished(), "thumbnail worker stopped");
+        if self.thread.is_finished() {
+            return Err(Error::WorkerStopped);
+        }
         let mut mailbox = self.shared.mailbox.lock().unwrap();
         if let Some((id, pending)) = mailbox.pending
             && pending == request
@@ -174,7 +199,7 @@ impl<T: Send + 'static> ThumbnailWorker<T> {
     }
 
     /// Take the newest completion, including errors, without waiting.
-    pub fn poll(&mut self) -> Option<ThumbnailResult<T>> {
+    pub fn poll(&mut self) -> Option<ThumbnailResult<T, E>> {
         self.shared.mailbox.lock().unwrap().ready.take()
     }
 
@@ -190,7 +215,7 @@ impl<T: Send + 'static> ThumbnailWorker<T> {
         drop(old);
     }
 }
-impl<T> Drop for ThumbnailWorker<T> {
+impl<T, E> Drop for ThumbnailWorker<T, E> {
     fn drop(&mut self) {
         let mut mailbox = self.shared.mailbox.lock().unwrap();
         mailbox.closed = true;

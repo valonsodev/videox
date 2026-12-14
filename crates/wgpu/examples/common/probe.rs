@@ -40,17 +40,11 @@ pub fn run() -> Result<()> {
     }
     if let Ok(mode) = std::env::var("VIDEO_THUMBNAILS") {
         use std::time::{Duration, Instant};
-        use wgpu_video::thumbnail::{
-            Precision, ThumbnailDecoder, ThumbnailOptions, ThumbnailRequest,
-        };
+        use wgpu_video::thumbnail::{Precision, ThumbnailDecoder, ThumbnailRequest};
         if mode == "bench" {
-            let mut previews = ThumbnailDecoder::new(
-                &url,
-                ThumbnailOptions {
-                    device: output.native(),
-                    ..Default::default()
-                },
-            );
+            let mut previews = ThumbnailDecoder::builder(&url)
+                .device(output.native())
+                .build();
             let start = Instant::now();
             previews.prewarm(Duration::from_millis(137), Default::default())?;
             println!("prewarm_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
@@ -58,10 +52,9 @@ pub fn run() -> Result<()> {
             let mut ready = Vec::new();
             for i in 1..=96 {
                 let start = Instant::now();
-                let frame = previews.extract(ThumbnailRequest {
-                    position: Duration::from_millis((i * 7919 + 137) % 120_000),
-                    ..Default::default()
-                })?;
+                let frame = previews.extract(ThumbnailRequest::at(Duration::from_millis(
+                    (i * 7919 + 137) % 120_000,
+                )))?;
                 extract.push(start.elapsed().as_secs_f64() * 1000.);
                 ensure!(frame.hardware && frame.upload_bytes == 0 && frame.download_bytes == 0);
                 if i == 1 {
@@ -77,28 +70,22 @@ pub fn run() -> Result<()> {
             }
             return Ok(());
         }
-        let player = wgpu_video::Player::with_options(
-            &url,
-            wgpu_video::Options {
-                audio: false,
-                device: output.native(),
-                ..Default::default()
-            },
-        )?;
+        let player = wgpu_video::Player::builder(&url)
+            .audio(false)
+            .device(output.native())
+            .open()?;
         let mut previews = player.thumbnail_decoder();
         drop(player);
         previews.prewarm(Duration::ZERO, Default::default())?;
         let mut retained = None;
         for (index, ms) in [0, 497, 2700, 501, 3110, 1450].into_iter().enumerate() {
-            let frame = previews.extract(ThumbnailRequest {
-                position: std::time::Duration::from_millis(ms),
-                precision: if index % 2 == 0 {
+            let frame = previews.extract(
+                ThumbnailRequest::at(Duration::from_millis(ms)).precision(if index % 2 == 0 {
                     Precision::Fast
                 } else {
                     Precision::Accurate
-                },
-                ..Default::default()
-            })?;
+                }),
+            )?;
             ensure!(
                 frame.download_bytes == 0
                     && frame.upload_bytes == 0
@@ -256,17 +243,13 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 #[cfg(target_os = "linux")]
 fn stress(output: &bridge::Output, url: &str) -> Result<()> {
     use std::time::{Duration, Instant};
-    use wgpu_video::{Event, Options, Player};
+    use wgpu_video::{Event, Player};
     let (device, queue) = (output.device(), output.queue());
     let open = || {
-        Player::with_options(
-            url,
-            Options {
-                device: output.native(),
-                audio: false,
-                ..Default::default()
-            },
-        )
+        Player::builder(url)
+            .device(output.native())
+            .audio(false)
+            .open()
     };
     let mut players = [open()?, open()?];
     let mut views = Vec::new();

@@ -19,14 +19,10 @@ fn frame(p: &mut Player) -> FrameLease {
 #[test]
 #[ignore = "run scripts/fixture.sh first"]
 fn playback() {
-    let mut p = Player::with_options(
-        "../../fixtures/main10.mkv",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let path = std::path::Path::new("../../fixtures/main10.mkv");
+    let mut p = Player::builder(path).audio(false).open().unwrap();
+    assert_eq!(p.location().as_path(), Some(path));
+    assert!(p.duration().unwrap().abs_diff(Duration::from_secs(6)) < Duration::from_millis(100));
     assert_eq!(p.info().chapters.len(), 2);
     assert_eq!(p.info().tracks[0].depth, 10);
     assert!(p.info().first(Kind::Attachment).is_some());
@@ -41,11 +37,7 @@ fn playback() {
     }
     let f = frame(&mut p);
     assert!((1_999_000..2_100_000).contains(&f.pts), "{}", f.pts);
-    p.select(Selection {
-        subtitle: -1,
-        ..p.selection()
-    })
-    .unwrap();
+    p.select_subtitle(None).unwrap();
     let clean = frame(&mut p);
     assert_eq!(clean.pts, f.pts);
     if let (Pixels::Rgba(a), Pixels::Rgba(b)) = (f.pixels, clean.pixels) {
@@ -59,48 +51,61 @@ fn playback() {
 }
 #[test]
 fn bad_input() {
-    assert!(Player::open("missing/file.mkv").is_err());
+    assert!(matches!(
+        Player::open("missing/file.mkv"),
+        Err(Error::Open(_))
+    ));
+    assert!(matches!(
+        Player::open(std::path::Path::new("missing/http:file.mkv")),
+        Err(Error::Open(_))
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"missing/\xff.mkv"));
+        assert!(matches!(Player::open(path), Err(Error::InvalidPath(_))));
+    }
 }
 #[test]
 #[ignore = "run scripts/hls.sh first"]
 fn hls() {
     let source =
         std::env::var("VIDEO_TEST_HLS").unwrap_or_else(|_| "../../fixtures/hls/master.m3u8".into());
-    let mut p = Player::with_options(
-        &source,
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder(&source).audio(false).open().unwrap();
     let variants = p.variants();
     assert_eq!(variants.len(), 2, "{:?}", p.info());
-    assert!(p.set_quality(Quality::Track(-1)).is_err());
+    assert!(matches!(
+        p.set_quality(Quality::Fixed(VideoTrackId::from_index(u32::MAX))),
+        Err(Error::UnknownVariant(_))
+    ));
     assert_eq!(p.quality(), Quality::Auto);
     let first = frame(&mut p);
     assert_eq!(first.width, 320);
+    // Local playlists opened as paths resolve their segments as files too.
+    let mut local = Player::builder(std::path::Path::new("../../fixtures/hls/master.m3u8"))
+        .audio(false)
+        .open()
+        .unwrap();
+    assert_eq!(local.variants(), variants);
+    assert_eq!(frame(&mut local).width, 320);
     p.seek(Duration::from_secs(3)).unwrap();
     let pos = frame(&mut p).pts;
-    p.set_quality(Quality::Track(variants[1].0)).unwrap();
+    assert!(variants[0].bitrate < variants[1].bitrate);
+    p.set_quality(Quality::Fixed(variants[1].track)).unwrap();
     let next = frame(&mut p);
     assert_eq!(next.width, 640);
     assert!((next.pts - pos).abs() < 50000, "{} -> {}", pos, next.pts);
-    p.set_quality(Quality::Track(variants[0].0)).unwrap();
+    p.set_quality(Quality::Fixed(variants[0].track)).unwrap();
     assert_eq!(frame(&mut p).width, 320);
 }
 
 #[test]
 #[ignore = "run scripts/hdr.sh first"]
 fn hdr_sdr_fallback() {
-    let mut p = Player::with_options(
-        "../../fixtures/hdr.mkv",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder("../../fixtures/hdr.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
     assert_eq!(p.info().tracks[0].transfer, 16);
     let Pixels::Rgba(bytes) = frame(&mut p).pixels else {
         panic!("expected CPU conversion")
@@ -117,22 +122,18 @@ fn hdr_sdr_fallback() {
 #[test]
 #[ignore = "run scripts/fixture.sh first"]
 fn external_subtitles() {
-    let mut p = Player::with_options(
-        "../../fixtures/main10.mkv",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    p.select(Selection {
-        subtitle: -1,
-        ..p.selection()
-    })
-    .unwrap();
+    let mut p = Player::builder("../../fixtures/main10.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
+    p.select_subtitle(None).unwrap();
     p.seek(Duration::from_secs(1)).unwrap();
     let no = frame(&mut p);
-    p.external_subtitles(Some("../../fixtures/test.ass".into()));
+    p.set_external_subtitles("../../fixtures/test.ass").unwrap();
+    assert_eq!(
+        p.external_subtitles(),
+        Some(std::path::Path::new("../../fixtures/test.ass"))
+    );
     let sub = frame(&mut p);
     assert_eq!(sub.pts, no.pts);
     match (no.pixels, sub.pixels) {
@@ -145,14 +146,7 @@ fn external_subtitles() {
 fn hls_automatic() {
     let source =
         std::env::var("VIDEO_TEST_HLS").unwrap_or_else(|_| "../../fixtures/hls/master.m3u8".into());
-    let mut p = Player::with_options(
-        &source,
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder(&source).audio(false).open().unwrap();
     p.play();
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -169,17 +163,10 @@ fn live_window() {
     let Ok(source) = std::env::var("VIDEO_TEST_HLS") else {
         return;
     };
-    let mut p = Player::with_options(
-        &source,
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder(&source).audio(false).open().unwrap();
     assert!(!p.info().seekable);
     let list = p.variants();
-    p.set_quality(Quality::Track(list[0].0)).unwrap();
+    p.set_quality(Quality::Fixed(list[0].track)).unwrap();
     p.play();
     assert_eq!(frame(&mut p).width, 320);
     let until = Instant::now() + Duration::from_secs(2);
@@ -195,10 +182,10 @@ fn live_window() {
         resumed.pts
     );
     let before = p.position();
-    p.set_quality(Quality::Track(list[1].0)).unwrap();
+    p.set_quality(Quality::Fixed(list[1].track)).unwrap();
     // Already queued frames must play through the next keyframe.
     let first = frame(&mut p);
-    assert!(first.pts - (before.as_micros() as i64) < 120_000);
+    assert!(first.pts - before.as_micros() < 120_000);
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut previous = first.pts;
     loop {
@@ -269,27 +256,27 @@ fn resampled_audio() {
 #[test]
 #[ignore = "run scripts/hdr.sh first"]
 fn replay_and_stale_feedback() {
-    let mut p = Player::with_options(
-        "../../fixtures/hdr.mkv",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder("../../fixtures/hdr.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
     let first = frame(&mut p);
     let id = p.stats().frames;
     let previous = p.selection();
-    assert!(
-        p.select(Selection {
-            video: -1,
-            ..previous
+    assert!(matches!(
+        p.select_video(VideoTrackId::from_index(999)),
+        Err(Error::UnknownTrack {
+            kind: Kind::Video,
+            index: 999
         })
-        .is_err()
-    );
+    ));
+    assert!(p.select_audio(Some(AudioTrackId::from_index(0))).is_err());
     assert_eq!(p.selection(), previous);
-    assert!(p.chapter(999).is_err());
-    assert!(p.set_quality(Quality::Track(999)).is_err());
+    assert!(matches!(p.chapter(999), Err(Error::UnknownChapter(999))));
+    assert!(
+        p.set_quality(Quality::Fixed(VideoTrackId::from_index(999)))
+            .is_err()
+    );
     assert_eq!(p.quality(), Quality::Auto);
     p.set_volume(5.0);
     assert_eq!(p.volume(), 1.0);
@@ -325,22 +312,14 @@ fn replay_and_stale_feedback() {
 #[test]
 #[ignore = "run scripts/fixture.sh first"]
 fn subtitles_survive_seek_across_keyframe() {
-    let mut p = Player::with_options(
-        "../../fixtures/main10.mkv",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder("../../fixtures/main10.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
     // The second line starts at 2 s and continues past the next keyframe at 4 s.
     p.seek(Duration::from_millis(4500)).unwrap();
     let styled = frame(&mut p);
-    p.select(Selection {
-        subtitle: -1,
-        ..p.selection()
-    })
-    .unwrap();
+    p.select_subtitle(None).unwrap();
     let plain = frame(&mut p);
     assert_eq!(styled.pts, plain.pts);
     match (styled.pixels, plain.pixels) {
@@ -352,16 +331,19 @@ fn subtitles_survive_seek_across_keyframe() {
 #[test]
 #[ignore = "run scripts/fixture.sh first"]
 fn host_output_size_and_delay() {
-    let mut p = Player::with_options(
-        "../../fixtures/main10.mkv",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(p.set_output_size(Some((0, 100))).is_err());
+    let mut p = Player::builder("../../fixtures/main10.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
+    assert!(matches!(
+        p.set_output_size(Some((0, 100))),
+        Err(Error::InvalidSize {
+            width: 0,
+            height: 100
+        })
+    ));
     p.set_output_size(Some((480, 270))).unwrap();
+    assert_eq!(p.output_size(), Some((480, 270)));
     p.seek(Duration::from_secs(1)).unwrap();
     let f = frame(&mut p);
     assert_eq!((f.width, f.height), (480, 270));
@@ -370,7 +352,8 @@ fn host_output_size_and_delay() {
     };
     assert_eq!(styled.len(), 480 * 270 * 4);
     assert_eq!(f.upload_bytes, styled.len() as u64);
-    p.set_subtitle_delay(5_000_000);
+    p.set_subtitle_delay(Duration::from_secs(5));
+    assert_eq!(p.subtitle_delay(), SubtitleDelay::from_millis(5000));
     assert!(p.prepare_frame(Default::default()).is_none());
     p.seek(Duration::from_secs(1)).unwrap();
     let Pixels::Rgba(delayed) = frame(&mut p).pixels else {
@@ -378,6 +361,7 @@ fn host_output_size_and_delay() {
     };
     assert!(styled != delayed);
     p.set_output_size(None).unwrap();
+    assert_eq!(p.output_size(), None);
     p.chapter(0).unwrap();
     assert_eq!(frame(&mut p).width, p.info().tracks[0].width);
 }
@@ -388,19 +372,17 @@ fn no_range() {
     let Ok(url) = std::env::var("VIDEO_TEST_HLS") else {
         return;
     };
-    let mut p = Player::with_options(
-        &url,
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder(&url).audio(false).open().unwrap();
     assert!(p.info().duration.is_some() && !p.info().seekable);
-    assert!(p.seek(Duration::from_secs(1)).is_err());
+    assert!(!p.is_seekable());
+    assert!(matches!(
+        p.seek(Duration::from_secs(1)),
+        Err(Error::NotSeekable)
+    ));
+    assert!(matches!(p.step_backward(), Err(Error::NotSeekable)));
     p.play();
     let first = frame(&mut p);
-    p.set_subtitle_delay(1_000_000);
+    p.set_subtitle_delay(SubtitleDelay::from_micros(1_000_000));
     let mut previous = frame(&mut p).pts;
     assert!(previous > first.pts);
     // Rebuilding the output must resume from the playhead even though
@@ -431,14 +413,10 @@ fn no_range() {
 #[test]
 #[ignore = "run scripts/hls.sh first"]
 fn late_frames_skip_composition() {
-    let mut p = Player::with_options(
-        "../../fixtures/hls/variant0.m3u8",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder("../../fixtures/hls/variant0.m3u8")
+        .audio(false)
+        .open()
+        .unwrap();
     p.play();
     frame(&mut p);
     std::thread::sleep(Duration::from_millis(650));
@@ -454,14 +432,10 @@ fn late_frames_skip_composition() {
 #[test]
 #[ignore = "run scripts/hls.sh first"]
 fn damaged_packet_does_not_end_playback() {
-    let mut p = Player::with_options(
-        "../../fixtures/hls/damaged.avi",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder("../../fixtures/hls/damaged.avi")
+        .audio(false)
+        .open()
+        .unwrap();
     let mut warned = false;
     let mut last = 0;
     let end = Instant::now() + Duration::from_secs(5);
@@ -486,14 +460,10 @@ fn damaged_packet_does_not_end_playback() {
 #[test]
 #[ignore = "run scripts/fixture.sh first"]
 fn rapid_seeks_still_play_to_eof() {
-    let mut p = Player::with_options(
-        "../../fixtures/main10.mkv",
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder("../../fixtures/main10.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
     p.play();
     frame(&mut p);
     // Interrupt active demux reads repeatedly, then play all the way to EOF.
@@ -547,14 +517,10 @@ fn format_matrix() {
     assert!(!files.is_empty());
     for path in files {
         let label = path.file_name().unwrap().to_string_lossy().into_owned();
-        let mut p = Player::with_options(
-            path.to_str().unwrap(),
-            Options {
-                audio: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_or_else(|e| panic!("{label}: open failed: {e:#}"));
+        let mut p = Player::builder(path.to_str().unwrap())
+            .audio(true)
+            .open()
+            .unwrap_or_else(|e| panic!("{label}: open failed: {e:#}"));
         p.set_volume(0.0);
         let first = frame(&mut p);
         assert!(first.width > 0 && first.height > 0, "{label}: zero size");
@@ -564,7 +530,7 @@ fn format_matrix() {
             .max(500_000)
             .min(dur_us.saturating_sub(500_000));
         if p.info().seekable {
-            p.seek(Duration::from_micros(target_us as u64))
+            p.seek(Timestamp::from_micros(target_us))
                 .unwrap_or_else(|e| panic!("{label}: seek failed: {e:#}"));
             let s = frame(&mut p);
             assert!(
@@ -576,7 +542,7 @@ fn format_matrix() {
         // Seek near end and play cleanly to EOF with zero errors.
         if p.info().seekable && dur_us > 1_000_000 {
             let near_end = dur_us - 600_000;
-            p.seek(Duration::from_micros(near_end as u64)).unwrap();
+            p.seek(Timestamp::from_micros(near_end)).unwrap();
         }
         p.play();
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -635,30 +601,14 @@ fn controls_and_metadata() {
     assert!((rt.display_aspect().unwrap() - (9.0 / 16.0)).abs() < 0.01);
 
     // 2. Multi-track audio + subtitle switching, chapters, frame stepping, and 2x speed.
-    let mut p = Player::with_options(
-        "../../fixtures/formats/multitrack.mkv",
-        Options {
-            audio: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut p = Player::builder("../../fixtures/formats/multitrack.mkv")
+        .audio(true)
+        .open()
+        .unwrap();
     p.set_volume(0.0);
     assert_eq!(p.info().chapters.len(), 3);
-    let audios: Vec<_> = p
-        .info()
-        .tracks
-        .iter()
-        .filter(|t| t.kind == Kind::Audio)
-        .map(|t| t.id)
-        .collect();
-    let subs: Vec<_> = p
-        .info()
-        .tracks
-        .iter()
-        .filter(|t| t.kind == Kind::Subtitle)
-        .map(|t| t.id)
-        .collect();
+    let audios: Vec<_> = p.info().audio_tracks().map(|(id, _)| id).collect();
+    let subs: Vec<_> = p.info().subtitle_tracks().map(|(id, _)| id).collect();
     assert_eq!(audios.len(), 2);
     assert_eq!(subs.len(), 2);
 
@@ -676,14 +626,15 @@ fn controls_and_metadata() {
     assert!(fb.pts < f2.pts, "step_backward: {} >= {}", fb.pts, f2.pts);
 
     // Switch audio track (5.1 AC3 -> stereo Opus) and subtitle track (ASS -> SRT -> Off).
-    p.select(Selection {
-        audio: audios[1],
-        subtitle: subs[1],
-        ..p.selection()
-    })
+    p.select(
+        p.selection()
+            .with_audio(Some(audios[1]))
+            .with_subtitle(Some(subs[1])),
+    )
     .unwrap();
+    assert_eq!(p.selection().audio, Some(audios[1]));
     let _ = frame(&mut p);
-    p.set_subtitle_delay(200_000);
+    p.set_subtitle_delay(SubtitleDelay::from_millis(200));
     // Jump to chapter 2 ("Finale", 4.0s) and play to EOF at 2.0x speed.
     p.chapter(2).unwrap();
     let chap_frame = frame(&mut p);
@@ -746,14 +697,10 @@ fn speed_changes_drop_no_frames() {
             &[2.0, 0.25, 2.0, 0.5, 1.5, 0.25, 2.0, 1.0, 2.0, 0.25][..],
         ),
     ] {
-        let mut p = Player::with_options(
-            "../../fixtures/formats/multitrack.mkv",
-            Options {
-                audio: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut p = Player::builder("../../fixtures/formats/multitrack.mkv")
+            .audio(true)
+            .open()
+            .unwrap();
         p.set_volume(0.0);
         p.play();
         let _ = frame(&mut p);
@@ -833,14 +780,10 @@ fn speed_changes_drop_no_frames() {
     // while a previous commit already occupies `next_vsync`, so the held frame targets
     // `next_vsync + refresh`. Also play through EOF and replay at 2x speed.
     {
-        let mut p = Player::with_options(
-            "../../fixtures/formats/multitrack.mkv",
-            Options {
-                audio: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut p = Player::builder("../../fixtures/formats/multitrack.mkv")
+            .audio(true)
+            .open()
+            .unwrap();
         p.set_volume(0.0);
         p.play();
         let _ = frame(&mut p);

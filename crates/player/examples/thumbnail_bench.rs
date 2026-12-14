@@ -5,21 +5,12 @@ use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use wgpu_video::{Event, Options, Player, thumbnail::*};
+use wgpu_video::{Event, Player, thumbnail::*};
 
 fn player(url: &str) -> Result<Player> {
-    let mut player = Player::with_options(
-        url,
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )?;
+    let mut player = Player::builder(url).audio(false).open()?;
     player.set_output_size(Some((240, 135)))?;
-    player.select(wgpu_video::Selection {
-        subtitle: -1,
-        ..player.selection()
-    })?;
+    player.select_subtitle(None)?;
     Ok(player)
 }
 fn poll(player: &mut Player) -> Result<bool> {
@@ -33,11 +24,7 @@ fn poll(player: &mut Player) -> Result<bool> {
 }
 
 fn request(i: u64, precision: Precision) -> ThumbnailRequest {
-    ThumbnailRequest {
-        position: Duration::from_millis((i * 7919 + 137) % 120_000),
-        precision,
-        ..Default::default()
-    }
+    ThumbnailRequest::at(Duration::from_millis((i * 7919 + 137) % 120_000)).precision(precision)
 }
 
 fn playback(url: &str, with_previews: bool) -> Result<()> {
@@ -80,15 +67,15 @@ fn main() -> Result<()> {
     if mode == "play" || mode == "both" {
         return playback(&url, mode == "both");
     }
-    let mut options = ThumbnailOptions::default();
+    let mut builder = ThumbnailDecoder::builder(&url);
     if mode == "single" {
-        options.threads = 1;
+        builder = builder.threads(std::num::NonZeroU16::MIN);
     }
-    let mut decoder = ThumbnailDecoder::new(&url, options);
     if mode == "preview" {
         let path = std::env::args().nth(3).context("pass a preview track")?;
-        decoder = decoder.with_preview_track(&path, Default::default());
+        builder = builder.preview_track(ThumbnailDecoder::builder(path));
     }
+    let mut decoder = builder.build();
     let mut cache = HashMap::new();
     let mut player = None;
     let mut worker = None;
@@ -120,11 +107,10 @@ fn main() -> Result<()> {
             "worker" => {
                 if worker.is_none() {
                     let wake = tx.clone();
-                    worker = Some(ThumbnailDecoder::new(&url, Default::default()).into_worker(
-                        Arc::new(move || {
+                    worker =
+                        Some(ThumbnailDecoder::new(&url).into_worker(Arc::new(move || {
                             let _ = wake.send(());
-                        }),
-                    )?);
+                        }))?);
                 }
                 let w = worker.as_mut().unwrap();
                 w.request(req)?;
@@ -132,10 +118,8 @@ fn main() -> Result<()> {
                 w.poll().context("missing preview")?.result?;
             }
             "same" | "cached" => {
-                let req = ThumbnailRequest {
-                    position: Duration::from_millis(137 + 10 * i),
-                    ..req
-                };
+                let req = ThumbnailRequest::at(Duration::from_millis(137 + 10 * i))
+                    .precision(req.precision);
                 if mode == "cached" {
                     let prepared = decoder.prepare(req)?;
                     let key = prepared.key().context("missing key packet")?;
@@ -150,7 +134,7 @@ fn main() -> Result<()> {
             }
             "fast" | "single" | "preview" | "reopen" | "accurate" => {
                 if mode == "reopen" {
-                    decoder = ThumbnailDecoder::new(&url, Default::default());
+                    decoder = ThumbnailDecoder::new(&url);
                 }
                 let before = decoder.stats().decoded_frames;
                 decoder.extract(req)?;

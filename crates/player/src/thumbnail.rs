@@ -6,12 +6,17 @@
 mod worker;
 pub use worker::{Cancellation, RequestId, ThumbnailResult, ThumbnailWorker, Wake};
 
-use crate::{Device, FrameLease, Kind, MediaInfo, Source, Track, worker::Recovery};
+use crate::{
+    Device, Error, FrameLease, Headers, Kind, Location, MediaInfo, Source, Timestamp, Track,
+    VideoTrackId, worker::Recovery,
+};
 use anyhow::{Context, Result, ensure};
-use std::{sync::Arc, time::Duration};
-use wgpu_video_native::{Packet, ThumbnailVideo, validate_size};
+use std::{fmt, num::NonZeroU16, sync::Arc};
+use wgpu_video_native::{Packet, ThumbnailVideo};
 
+/// How closely a thumbnail must match the requested position.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Precision {
     /// First decodable picture after a backward seek. May be a GOP away.
     #[default]
@@ -20,7 +25,9 @@ pub enum Precision {
     Accurate,
 }
 
+/// Output dimensions of a thumbnail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Size {
     /// Largest aspect-preserving image inside these bounds, without padding.
     Fit(u32, u32),
@@ -35,9 +42,9 @@ impl Default for Size {
     }
 }
 impl Size {
-    fn validate(self) -> Result<()> {
+    fn validate(self) -> Result<(), Error> {
         match self {
-            Self::Fit(w, h) | Self::Exact(w, h) => validate_size(w, h),
+            Self::Fit(w, h) | Self::Exact(w, h) => Error::size(w, h),
             Self::Original => Ok(()),
         }
     }
@@ -66,53 +73,158 @@ impl Size {
                 }
             }
         };
-        validate_size(size.0, size.1)?;
+        Error::size(size.0, size.1)?;
         Ok(size)
     }
 }
 
+/// A thumbnail position, size and precision.
+///
+/// ```
+/// use std::time::Duration;
+/// use wgpu_video::thumbnail::{Precision, Size, ThumbnailRequest};
+///
+/// let request = ThumbnailRequest::at(Duration::from_secs(90))
+///     .size(Size::Fit(320, 180))
+///     .accurate();
+/// assert_eq!(request.precision, Precision::Accurate);
+/// ```
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ThumbnailRequest {
-    pub position: Duration,
+    /// Requested presentation time. Times before the origin use the first picture.
+    pub position: Timestamp,
+    /// Output dimensions. Defaults to fitting inside 240x135.
     pub size: Size,
+    /// Defaults to [`Precision::Fast`].
     pub precision: Precision,
 }
 
 impl ThumbnailRequest {
+    /// A fast request at `position` with the default size.
+    #[must_use]
+    pub fn at(position: impl Into<Timestamp>) -> Self {
+        Self {
+            position: position.into(),
+            ..Self::default()
+        }
+    }
+    /// Replace the output dimensions.
+    #[must_use]
+    pub const fn size(self, size: Size) -> Self {
+        Self { size, ..self }
+    }
+    /// Replace the precision.
+    #[must_use]
+    pub const fn precision(self, precision: Precision) -> Self {
+        Self { precision, ..self }
+    }
+    /// Use [`Precision::Accurate`].
+    #[must_use]
+    pub const fn accurate(self) -> Self {
+        self.precision(Precision::Accurate)
+    }
+
     fn target(self) -> i64 {
-        self.position.as_micros().min(i64::MAX as u128) as i64
+        self.position.as_micros().max(0)
     }
 }
 
 #[derive(Clone)]
-pub struct ThumbnailOptions {
-    /// Prefer SDR GPU leases on this device. CPU fallback produces packed RGBA8.
-    pub device: Option<Arc<Device>>,
-    /// A fixed video stream ID, independent of the player's adaptive selection.
-    pub video: Option<i32>,
-    /// Extra CRLF-terminated HTTP(S) header lines, including for HLS segments.
-    pub headers: Option<String>,
-    /// Software slice threads. Defaults to four. Set to one for a small CPU
-    /// budget. Codecs without slice support may decode on a single thread.
-    pub threads: u16,
+struct InputConfig {
+    location: Location,
+    device: Option<Arc<Device>>,
+    video: Option<VideoTrackId>,
+    headers: Headers,
+    threads: NonZeroU16,
 }
-impl Default for ThumbnailOptions {
-    fn default() -> Self {
-        Self {
-            device: None,
-            video: None,
-            headers: None,
-            threads: 4,
+
+impl fmt::Debug for InputConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Input")
+            .field("location", &self.location)
+            .field("device", &self.device.is_some())
+            .field("video", &self.video)
+            .field("headers", &self.headers)
+            .field("threads", &self.threads)
+            .finish()
+    }
+}
+
+/// Configures a [`ThumbnailDecoder`]. Create with [`ThumbnailDecoder::builder`]
+/// or [`Player::thumbnails`](crate::Player::thumbnails).
+///
+/// ```no_run
+/// use std::{num::NonZeroU16, path::Path};
+/// use wgpu_video::thumbnail::{ThumbnailDecoder, ThumbnailRequest};
+///
+/// let mut previews = ThumbnailDecoder::builder(Path::new("movie.mkv"))
+///     .threads(NonZeroU16::MIN)
+///     .preview_track(ThumbnailDecoder::builder(Path::new("movie-preview.mkv")))
+///     .build();
+/// let frame = previews.extract(ThumbnailRequest::at(std::time::Duration::from_secs(5)))?;
+/// # Ok::<(), wgpu_video::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+#[must_use = "call `build` to create the decoder"]
+pub struct ThumbnailBuilder {
+    main: InputConfig,
+    preview: Option<InputConfig>,
+}
+
+impl ThumbnailBuilder {
+    /// Prefer SDR GPU leases on this device. CPU fallback produces packed RGBA8.
+    pub fn device(mut self, device: impl Into<Option<Arc<Device>>>) -> Self {
+        self.main.device = device.into();
+        self
+    }
+    /// A fixed video stream, independent of a player's adaptive selection.
+    /// Defaults to the first video stream.
+    pub fn video(mut self, video: impl Into<Option<VideoTrackId>>) -> Self {
+        self.main.video = video.into();
+        self
+    }
+    /// Extra HTTP(S) request headers, including for HLS segments.
+    pub fn headers(mut self, headers: Headers) -> Self {
+        self.main.headers = headers;
+        self
+    }
+    /// Software slice threads. Defaults to four. Use one for a small CPU
+    /// budget. Codecs without slice support may decode on a single thread.
+    pub fn threads(mut self, threads: NonZeroU16) -> Self {
+        self.main.threads = threads;
+        self
+    }
+    /// Route fast requests to an aligned, pregenerated video track. Use the
+    /// same location and another video ID for an embedded track. Accurate
+    /// requests always use the original input. The preview's headers, device
+    /// and threads are independent; its own preview track is ignored. Errors
+    /// are returned without silently fetching the full-resolution video.
+    pub fn preview_track(mut self, preview: ThumbnailBuilder) -> Self {
+        self.preview = Some(preview.main);
+        self
+    }
+    /// Create the decoder. This performs no I/O.
+    pub fn build(self) -> ThumbnailDecoder {
+        ThumbnailDecoder {
+            main: Input::new(self.main),
+            preview: self.preview.map(|p| Box::new(Input::new(p))),
+            stats: ThumbnailStats::default(),
         }
     }
 }
 
 /// Cumulative work performed by a blocking extractor.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct ThumbnailStats {
+    /// Demuxer seeks.
     pub seeks: u64,
+    /// Pictures decoded.
     pub decoded_frames: u64,
+    /// Pictures scaled and rendered.
     pub rendered_frames: u64,
+    /// Fast requests served from the held key picture.
     pub reused_keyframes: u64,
 }
 
@@ -120,15 +232,21 @@ pub struct ThumbnailStats {
 /// Scope host caches to one source, preview track and device. An individual
 /// timestamp may repeat, so the byte offset is part of the identity too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ThumbnailKey {
-    pub video: i32,
-    pub pts: i64,
+    /// The decoded video stream.
+    pub video: VideoTrackId,
+    /// Presentation time of the key packet.
+    pub pts: Timestamp,
+    /// Byte offset of the key packet.
     pub offset: u64,
+    /// Output dimensions.
     pub size: (u32, u32),
 }
 
 /// A fast seek has already located the first packet. Drop on a cache hit,
 /// or call [`render`](Self::render) to continue without seeking again.
+#[must_use = "drop on a cache hit, or call `render`"]
 pub struct PreparedThumbnail<'a> {
     input: &'a mut Input,
     stats: &'a mut ThumbnailStats,
@@ -141,11 +259,12 @@ pub struct PreparedThumbnail<'a> {
 impl PreparedThumbnail<'_> {
     /// Available for fast requests landing directly on a timestamped key
     /// packet with a known offset. Accurate requests always return `None`.
+    #[must_use]
     pub fn key(&self) -> Option<ThumbnailKey> {
         let p = self.first.as_ref().filter(|p| p.key)?;
         Some(ThumbnailKey {
-            video: p.stream,
-            pts: p.pts?,
+            video: VideoTrackId::from_raw(p.stream)?,
+            pts: Timestamp::from_micros(p.pts?),
             offset: p.position()?,
             size: self.size,
         })
@@ -153,30 +272,28 @@ impl PreparedThumbnail<'_> {
 
     /// Return an independently owned frame. A repeated key packet reuses the
     /// held picture even when the caller requests a different output size.
-    pub fn render(self) -> Result<FrameLease> {
+    pub fn render(self) -> Result<FrameLease, Error> {
         let cancel = Cancellation::default();
         let cancel = self.cancel.unwrap_or(&cancel);
         cancel.check()?;
-        let key = self.key().map(|k| (k.pts, k.offset));
+        let key = self.key().map(|k| (k.pts.as_micros(), k.offset));
         let session = self.input.session.as_mut().unwrap();
         let result = session.extract(self.request, self.size, self.first, key, cancel, self.stats);
-        if let Err(error) = &result {
-            self.input.recover(error);
-        }
-        result
+        result.map_err(|error| {
+            self.input.recover(&error);
+            Error::from_internal(error)
+        })
     }
 }
 
 struct Input {
-    url: String,
-    options: ThumbnailOptions,
+    options: InputConfig,
     session: Option<Session>,
 }
 
 impl Input {
-    fn new(url: &str, options: ThumbnailOptions) -> Self {
+    fn new(options: InputConfig) -> Self {
         Self {
-            url: url.into(),
             options,
             session: None,
         }
@@ -186,13 +303,16 @@ impl Input {
         if let Some(session) = &self.session {
             cancel.register(session.source.interrupt());
         } else {
-            self.session = Some(Session::open(&self.url, &self.options, cancel)?);
+            self.session = Some(Session::open(&self.options, cancel)?);
         }
         Ok(self.session.as_mut().unwrap())
     }
 
     fn recover(&mut self, error: &anyhow::Error) {
-        if error.is::<worker::Cancelled>() {
+        if error
+            .downcast_ref::<Error>()
+            .is_some_and(Error::is_cancelled)
+        {
             // Cancellation between packets leaves the transport usable.
             let session = self.session.as_mut().unwrap();
             session.held = None;
@@ -211,30 +331,48 @@ pub struct ThumbnailDecoder {
     stats: ThumbnailStats,
 }
 
+impl fmt::Debug for ThumbnailDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThumbnailDecoder")
+            .field("main", &self.main.options)
+            .field("preview", &self.preview.as_ref().map(|p| &p.options))
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ThumbnailDecoder {
-    pub fn new(url: &str, options: ThumbnailOptions) -> Self {
-        Self {
-            main: Input::new(url, options),
-            preview: None,
-            stats: ThumbnailStats::default(),
-        }
+    /// A decoder with default settings. Equivalent to `builder(location).build()`.
+    #[must_use]
+    pub fn new(location: impl Into<Location>) -> Self {
+        Self::builder(location).build()
     }
 
-    /// Route fast requests to an aligned, pregenerated video track. Use the
-    /// same URL and another video ID for an embedded track. Accurate requests
-    /// always use the original input. Headers and device are independent.
-    /// Errors are returned without silently fetching the full-resolution video.
-    pub fn with_preview_track(mut self, url: &str, options: ThumbnailOptions) -> Self {
-        self.preview = Some(Box::new(Input::new(url, options)));
-        self
+    /// Configure a decoder for a file or URL.
+    pub fn builder(location: impl Into<Location>) -> ThumbnailBuilder {
+        ThumbnailBuilder {
+            main: InputConfig {
+                location: location.into(),
+                device: None,
+                video: None,
+                headers: Headers::new(),
+                threads: NonZeroU16::new(4).unwrap(),
+            },
+            preview: None,
+        }
     }
 
     /// Synchronously open and probe the original input. This does not decode
     /// a picture or initialize the rendering pipeline.
-    pub fn open(&mut self) -> Result<&MediaInfo> {
-        Ok(&self.main.open(&Cancellation::default())?.info)
+    pub fn open(&mut self) -> Result<&MediaInfo, Error> {
+        match self.main.open(&Cancellation::default()) {
+            Ok(session) => Ok(&session.info),
+            Err(error) => Err(Error::from_internal(error)),
+        }
     }
 
+    /// Cumulative work counters.
+    #[must_use]
     pub fn stats(&self) -> ThumbnailStats {
         self.stats
     }
@@ -242,18 +380,14 @@ impl ThumbnailDecoder {
     /// Initialize the fast path, including the first decode, scale and GPU
     /// render, on a loader thread. Use the intended hover size and position.
     /// Use [`extract`](Self::extract) instead to retain the first image.
-    pub fn prewarm(&mut self, position: Duration, size: Size) -> Result<()> {
-        self.extract(ThumbnailRequest {
-            position,
-            size,
-            precision: Precision::Fast,
-        })
-        .map(drop)
+    pub fn prewarm(&mut self, position: impl Into<Timestamp>, size: Size) -> Result<(), Error> {
+        self.extract(ThumbnailRequest::at(position).size(size))
+            .map(drop)
     }
 
     /// Resolve a fast request for a host cache lookup before decoding. This
     /// can perform I/O. Use a loader thread or a custom worker provider.
-    pub fn prepare(&mut self, request: ThumbnailRequest) -> Result<PreparedThumbnail<'_>> {
+    pub fn prepare(&mut self, request: ThumbnailRequest) -> Result<PreparedThumbnail<'_>, Error> {
         self.prepare_inner(request, None)
     }
 
@@ -262,7 +396,7 @@ impl ThumbnailDecoder {
         &'a mut self,
         request: ThumbnailRequest,
         cancel: &'a Cancellation,
-    ) -> Result<PreparedThumbnail<'a>> {
+    ) -> Result<PreparedThumbnail<'a>, Error> {
         self.prepare_inner(request, Some(cancel))
     }
 
@@ -270,7 +404,7 @@ impl ThumbnailDecoder {
         &'a mut self,
         request: ThumbnailRequest,
         token: Option<&'a Cancellation>,
-    ) -> Result<PreparedThumbnail<'a>> {
+    ) -> Result<PreparedThumbnail<'a>, Error> {
         request.size.validate()?;
         let cancel = Cancellation::default();
         let cancel = token.unwrap_or(&cancel);
@@ -279,16 +413,17 @@ impl ThumbnailDecoder {
             Precision::Fast => self.preview.as_deref_mut().unwrap_or(&mut self.main),
             Precision::Accurate => &mut self.main,
         };
-        let session = input.open(cancel)?;
+        let session = input.open(cancel).map_err(Error::from_internal)?;
         let size = request
             .size
-            .dimensions(&session.info.tracks[session.track])?;
+            .dimensions(&session.info.tracks[session.track])
+            .map_err(Error::from_internal)?;
         let first = if request.precision == Precision::Fast {
             match session.seek_first(request.target(), cancel, &mut self.stats) {
                 Ok(packet) => packet,
                 Err(error) => {
                     input.recover(&error);
-                    return Err(error);
+                    return Err(Error::from_internal(error));
                 }
             }
         } else {
@@ -306,7 +441,7 @@ impl ThumbnailDecoder {
 
     /// Block until a thumbnail is available. The returned PTS is in microseconds
     /// relative to the source origin and can differ from the requested position.
-    pub fn extract(&mut self, request: ThumbnailRequest) -> Result<FrameLease> {
+    pub fn extract(&mut self, request: ThumbnailRequest) -> Result<FrameLease, Error> {
         self.prepare(request)?.render()
     }
 
@@ -316,12 +451,12 @@ impl ThumbnailDecoder {
         &mut self,
         request: ThumbnailRequest,
         cancel: &Cancellation,
-    ) -> Result<FrameLease> {
+    ) -> Result<FrameLease, Error> {
         self.prepare_with_cancel(request, cancel)?.render()
     }
 
     /// Move this extractor (including any warmed decoder) onto a dedicated thread.
-    pub fn into_worker(mut self, wake: Wake) -> Result<ThumbnailWorker> {
+    pub fn into_worker(mut self, wake: Wake) -> Result<ThumbnailWorker, Error> {
         ThumbnailWorker::with_provider(wake, move |request, cancel| {
             self.extract_with_cancel(request, cancel)
         })
@@ -340,29 +475,32 @@ struct Session {
 }
 
 impl Session {
-    fn open(url: &str, options: &ThumbnailOptions, cancel: &Cancellation) -> Result<Self> {
-        ensure!(
-            options.threads > 0,
-            "thumbnail decoder needs at least one thread"
-        );
-        let mut source =
-            Source::open_interruptible(url, options.headers.as_deref(), |interrupt| {
-                cancel.register(interrupt)
-            })?;
+    fn open(options: &InputConfig, cancel: &Cancellation) -> Result<Self> {
+        let url = options.location.to_ffmpeg()?;
+        let headers = options.headers.to_ffmpeg();
+        let mut source = Source::open_interruptible(&url, headers.as_deref(), |interrupt| {
+            cancel.register(interrupt)
+        })
+        .map_err(Error::open)?;
         cancel.check()?;
         let info = source.info();
-        ensure!(info.seekable, "thumbnail input is not seekable");
+        ensure!(info.seekable, Error::NotSeekable);
         let track = info
             .tracks
             .iter()
-            .position(|t| t.kind == Kind::Video && options.video.is_none_or(|id| t.id == id))
-            .context("missing thumbnail video track")?;
+            .position(|t| t.kind == Kind::Video && options.video.is_none_or(|id| t.id == id.raw()))
+            .ok_or(match options.video {
+                Some(id) => Error::UnknownTrack {
+                    kind: Kind::Video,
+                    index: id.index(),
+                },
+                None => Error::NoVideo,
+            })?;
         let id = info.tracks[track].id;
+        let threads = options.threads.get();
         source.select(id, -1, -1);
-        let video = match source.thumbnail_video(id, options.device.clone(), options.threads) {
-            Err(_) if options.device.is_some() => {
-                source.thumbnail_video(id, None, options.threads)?
-            }
+        let video = match source.thumbnail_video(id, options.device.clone(), threads) {
+            Err(_) if options.device.is_some() => source.thumbnail_video(id, None, threads)?,
             result => result?,
         };
         Ok(Self {

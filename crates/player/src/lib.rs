@@ -1,13 +1,15 @@
 //! Video playback for applications that own their render loop.
 //!
-//! Open a source with [`Player::open`] for CPU frames or pass a native device
-//! to [`Player::with_options`]. Call [`Player::prepare_frame`] on redraw.
-//! Use [`thumbnail`] for previews that leave the playhead in place.
+//! Open a file or URL with [`Player::open`] for CPU frames, or use
+//! [`Player::builder`] to pass a native device, HTTP headers or a wake
+//! callback. Call [`Player::prepare_frame`] on redraw. Use [`thumbnail`] for
+//! previews that leave the playhead in place.
 //!
 //! ```no_run
-//! use wgpu_video::{Player, Event};
+//! use std::path::Path;
+//! use wgpu_video::{Event, Player};
 //!
-//! let mut player = Player::open("movie.mkv")?;
+//! let mut player = Player::builder(Path::new("movie.mkv")).audio(false).open()?;
 //! player.play();
 //! // On each redraw, keep the previous image if no new frame is due.
 //! if let Some((_id, frame)) = player.prepare_frame(Default::default()) {
@@ -20,19 +22,70 @@
 //! }
 //! # Ok::<(), anyhow::Error>(())
 //! ```
+//!
+//! Track IDs are typed by kind, so an audio ID cannot select video:
+//!
+//! ```compile_fail
+//! # fn f(player: &mut wgpu_video::Player) {
+//! let audio = wgpu_video::AudioTrackId::from_index(1);
+//! player.select_video(audio);
+//! # }
+//! ```
+//!
+//! ```compile_fail
+//! use wgpu_video::{Selection, SubtitleTrackId, VideoTrackId};
+//! let _ = Selection {
+//!     video: VideoTrackId::from_index(0),
+//!     audio: Some(SubtitleTrackId::from_index(1)),
+//!     subtitle: None,
+//! };
+//! ```
+//!
+//! Statistics and events may grow, so they cannot be built or matched exhaustively:
+//!
+//! ```compile_fail
+//! let _ = wgpu_video::PlaybackStats { frames: 0, ..Default::default() };
+//! ```
+//!
+//! ```compile_fail
+//! fn describe(event: wgpu_video::Event) -> &'static str {
+//!     match event {
+//!         wgpu_video::Event::Warning(_) => "warning",
+//!         wgpu_video::Event::Error(_) => "error",
+//!         wgpu_video::Event::Ended => "ended",
+//!         wgpu_video::Event::DecodePath(_) => "path",
+//!         wgpu_video::Event::QualityChanged(_) => "quality",
+//!     }
+//! }
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub use wgpu_video_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
 pub use wgpu_video_native::{Device, Frame as FrameLease, GpuFrame, Pixels};
 
 mod audio;
+mod error;
+mod location;
 mod state;
 pub mod thumbnail;
+mod time;
+mod track;
 mod worker;
-use anyhow::{Context, Result, ensure};
+pub use error::{Error, MediaError};
+pub use location::{Headers, Location};
+pub use time::{SubtitleDelay, Timestamp};
+pub use track::{AudioTrackId, MediaInfoExt, Selection, SubtitleTrackId, TrackId, VideoTrackId};
+
+// The worker shares this module's imports, including anyhow's Result.
+use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use state::{Clock, Finish, Resume, State};
 use std::{
     collections::VecDeque,
+    fmt,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering},
@@ -43,80 +96,183 @@ use wgpu_video_core::{Adaptive, Predictor, delta};
 pub use wgpu_video_core::{Feedback, PresentationTiming};
 use worker::{Job, Message, Start};
 
+/// Native stream indices for the worker. `-1` disables audio or subtitles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Selection {
+pub(crate) struct Tracks {
     pub video: i32,
     pub audio: i32,
     pub subtitle: i32,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+
+/// How the player picks among adaptive streaming [`Variant`]s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Quality {
+    /// Switch variants from measured throughput while playing.
+    #[default]
     Auto,
-    Track(i32),
+    /// Stay on one variant.
+    Fixed(VideoTrackId),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Path {
+
+/// An adaptive streaming rendition, such as an HLS variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Variant {
+    /// The video stream carrying this rendition.
+    pub track: VideoTrackId,
+    /// Advertised bitrate in bits per second.
+    pub bitrate: u64,
+}
+
+/// Where decoding and color conversion ran for the latest frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecodePath {
+    /// Hardware decode, converted on the GPU.
     Hardware,
+    /// Software decode, uploaded and converted on the GPU.
     SoftwareGpu,
+    /// Hardware decode, downloaded for CPU conversion.
     HardwareDownload,
+    /// Software decode and CPU conversion.
     Software,
 }
-#[derive(Clone, Debug)]
+
+/// Asynchronous notifications. Drain with [`Player::event`] after each poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
+    /// A recoverable problem, such as a skipped corrupt packet.
     Warning(String),
+    /// Playback stopped and paused because of a fatal failure.
     Error(String),
+    /// The last frame was presented.
     Ended,
-    Path(Path),
-    QualityChanged(i32),
+    /// The decode path changed.
+    DecodePath(DecodePath),
+    /// The selected adaptive variant changed.
+    QualityChanged(VideoTrackId),
 }
+
+/// Cumulative playback counters, reset when the player is created.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct PlaybackStats {
+    /// Decoder used for the latest frame.
     pub decoder: Option<DecoderKind>,
     /// Whether the last poll used an audio device clock.
     pub audio_clock: bool,
     /// Number of delivered frames selected while the audio clock was valid.
     pub audio_clock_frames: u64,
+    /// Frames returned by [`Player::prepare_frame`].
     pub frames: u64,
+    /// Frames decoded but never presented.
     pub dropped: u64,
     /// Subset of dropped frames skipped before color conversion and composition.
     pub skipped_before_render: u64,
+    /// Frames converted and waiting for presentation.
     pub queued: usize,
+    /// Total GPU conversion time.
     pub gpu_pass_ns: u64,
+    /// Total subtitle mask bytes uploaded.
     pub mask_bytes: u64,
+    /// Total bytes uploaded to the GPU.
     pub upload_bytes: u64,
+    /// Total bytes downloaded from the GPU.
     pub download_bytes: u64,
-    pub path: Option<Path>,
+    /// Decode path of the latest frame.
+    pub path: Option<DecodePath>,
+    /// Number of [`Player::report_presented`] calls matched to a frame.
     pub feedback_count: u64,
+    /// Latest refresh prediction error in microseconds.
     pub prediction_error_us: Option<i64>,
+    /// Latest media time skew at presentation in microseconds.
     pub media_skew_us: Option<i64>,
 }
-pub struct Options {
-    pub device: Option<Arc<Device>>,
-    pub hdr: bool,
-    pub audio: bool,
-    pub wake: Arc<dyn Fn() + Send + Sync>,
-    /// Extra HTTP(S) request header lines, each terminated by CRLF.
-    /// FFmpeg also sends them for HLS playlists and segments.
-    pub headers: Option<String>,
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+struct Config {
+    device: Option<Arc<Device>>,
+    hdr: bool,
+    audio: bool,
+    wake: Wake,
+    headers: Headers,
 }
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            device: None,
-            hdr: false,
-            audio: true,
-            wake: Arc::new(|| {}),
-            headers: None,
-        }
+
+/// Configures and opens a [`Player`]. Create with [`Player::builder`].
+///
+/// ```no_run
+/// use wgpu_video::{Headers, Player};
+///
+/// let headers = Headers::new().with("Authorization", "Bearer token")?;
+/// let player = Player::builder("https://example.com/master.m3u8")
+///     .headers(headers)
+///     .audio(false)
+///     .wake(|| { /* request a redraw */ })
+///     .open()?;
+/// # Ok::<(), wgpu_video::Error>(())
+/// ```
+#[must_use = "call `open` to create the player"]
+pub struct PlayerBuilder {
+    location: Location,
+    config: Config,
+}
+
+impl PlayerBuilder {
+    /// Produce GPU frames on this native device. `None` (the default) produces RGBA8 frames.
+    pub fn device(mut self, device: impl Into<Option<Arc<Device>>>) -> Self {
+        self.config.device = device.into();
+        self
+    }
+    /// Request HDR output when the device and source support it. Defaults to `false`.
+    pub fn hdr(mut self, hdr: bool) -> Self {
+        self.config.hdr = hdr;
+        self
+    }
+    /// Decode audio and use the default output device as the clock. Defaults to `true`.
+    pub fn audio(mut self, audio: bool) -> Self {
+        self.config.audio = audio;
+        self
+    }
+    /// Called from worker threads when a new frame or event is ready. Request a redraw and return.
+    pub fn wake(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.config.wake = Arc::new(wake);
+        self
+    }
+    /// Extra HTTP(S) request headers, also sent for HLS playlists and segments.
+    pub fn headers(mut self, headers: Headers) -> Self {
+        self.config.headers = headers;
+        self
+    }
+    /// Probe the source synchronously and start the paused playback workers.
+    /// Call on a loader thread for network sources. Decoding, seeking and
+    /// subsequent reads are asynchronous. Call [`Player::play`] to advance.
+    pub fn open(self) -> Result<Player, Error> {
+        Player::start(self.location, self.config)
     }
 }
 
+impl fmt::Debug for PlayerBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlayerBuilder")
+            .field("location", &self.location)
+            .field("device", &self.config.device.is_some())
+            .field("hdr", &self.config.hdr)
+            .field("audio", &self.config.audio)
+            .field("headers", &self.config.headers)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A paused-by-default video player. Poll it from the render thread.
 pub struct Player {
-    url: String,
+    location: Location,
     info: MediaInfo,
     interrupt: wgpu_video_native::Interrupt,
     selection: Selection,
-    options: Options,
+    options: Config,
     quality: Quality,
     control: Arc<worker::Control>,
     drain: Arc<AtomicI32>,
@@ -138,30 +294,53 @@ pub struct Player {
     jobs: Option<Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
-impl Player {
-    /// Probe the source synchronously and create a paused player with CPU output.
-    /// Call on a loader thread for network sources. Decoding, seeking and
-    /// subsequent reads are asynchronous.
-    pub fn open(url: &str) -> Result<Self> {
-        Self::with_options(url, Options::default())
+
+impl fmt::Debug for Player {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Player")
+            .field("location", &self.location)
+            .field("selection", &self.selection)
+            .field("quality", &self.quality)
+            .field("playing", &self.playing())
+            .field("ended", &self.ended())
+            .field("position", &self.position())
+            .finish_non_exhaustive()
     }
-    /// Probe the source synchronously and start the playback workers. Call [`Self::play`] to advance.
-    pub fn with_options(url: &str, options: Options) -> Result<Self> {
-        let source = Source::open_with_headers(url, options.headers.as_deref())?;
+}
+
+impl Player {
+    /// Open a file or URL with defaults: CPU frames and audio playback.
+    /// Equivalent to `Player::builder(location).open()`.
+    pub fn open(location: impl Into<Location>) -> Result<Self, Error> {
+        Self::builder(location).open()
+    }
+    /// Configure a player for a file or URL.
+    pub fn builder(location: impl Into<Location>) -> PlayerBuilder {
+        PlayerBuilder {
+            location: location.into(),
+            config: Config {
+                device: None,
+                hdr: false,
+                audio: true,
+                wake: Arc::new(|| {}),
+                headers: Headers::new(),
+            },
+        }
+    }
+    fn start(location: Location, options: Config) -> Result<Self, Error> {
+        let url = location.to_ffmpeg()?;
+        let source = Source::open_with_headers(&url, options.headers.to_ffmpeg().as_deref())
+            .map_err(Error::open)?;
         let interrupt = source.interrupt();
         let info = source.info();
         let selection = Selection {
-            video: info.first(Kind::Video).context("no video stream")?,
-            audio: if options.audio {
-                info.first(Kind::Audio).unwrap_or(-1)
-            } else {
-                -1
-            },
-            subtitle: info.first(Kind::Subtitle).unwrap_or(-1),
+            video: info.first_of().ok_or(Error::NoVideo)?,
+            audio: if options.audio { info.first_of() } else { None },
+            subtitle: info.first_of(),
         };
         let sound = Arc::<audio::Sound>::default();
         let mut events = VecDeque::new();
-        let sink = if selection.audio >= 0 {
+        let sink = if selection.audio.is_some() {
             match audio::Sink::open(sound.clone()) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -174,7 +353,7 @@ impl Player {
         };
         let (jobs, worker) = worker::start(source);
         let mut p = Self {
-            url: url.into(),
+            location,
             info,
             interrupt,
             selection,
@@ -231,7 +410,7 @@ impl Player {
             generation,
             target,
             start,
-            tracks: self.selection,
+            tracks: self.selection.raw(),
             device: self.options.device.clone(),
             audio: self
                 .sink
@@ -246,7 +425,7 @@ impl Player {
             cancel: stop,
             wake: self.options.wake.clone(),
             sound: self.sound.clone(),
-            variants: self.variants(),
+            variants: self.raw_variants(),
             live: !self.info.seekable,
         };
         if self.jobs.as_ref().unwrap().send(job).is_err() {
@@ -254,39 +433,74 @@ impl Player {
                 .push_back(Event::Error("demux worker stopped".into()));
         }
     }
+    /// The location this player was opened from.
+    #[must_use]
+    pub fn location(&self) -> &Location {
+        &self.location
+    }
+    /// Container metadata probed when the player was opened.
+    #[must_use]
     pub fn info(&self) -> &MediaInfo {
         &self.info
     }
+    /// Container duration, when known.
+    #[must_use]
+    pub fn duration(&self) -> Option<Duration> {
+        self.info
+            .duration
+            .and_then(|d| u64::try_from(d).ok())
+            .map(Duration::from_micros)
+    }
+    /// Whether [`seek`](Self::seek), [`chapter`](Self::chapter) and
+    /// [`step_backward`](Self::step_backward) are available.
+    #[must_use]
+    pub fn is_seekable(&self) -> bool {
+        self.info.seekable
+    }
+    /// The decoded streams.
+    #[must_use]
     pub fn selection(&self) -> Selection {
         self.selection
     }
 
+    /// Configure an independent, lazy thumbnail decoder with the current
+    /// location, video selection, HTTP headers and native device.
+    pub fn thumbnails(&self) -> thumbnail::ThumbnailBuilder {
+        let builder = thumbnail::ThumbnailDecoder::builder(self.location.clone())
+            .video(self.selection.video)
+            .headers(self.options.headers.clone());
+        match &self.options.device {
+            Some(device) => builder.device(device.clone()),
+            None => builder,
+        }
+    }
     /// Create an independent, lazy thumbnail decoder using the current video
     /// selection, HTTP headers and native device. Recreate it after switching
     /// sources, tracks or devices to pick up the new settings.
+    #[must_use]
     pub fn thumbnail_decoder(&self) -> thumbnail::ThumbnailDecoder {
-        thumbnail::ThumbnailDecoder::new(
-            &self.url,
-            thumbnail::ThumbnailOptions {
-                video: Some(self.selection.video),
-                device: self.options.device.clone(),
-                headers: self.options.headers.clone(),
-                ..Default::default()
-            },
-        )
+        self.thumbnails().build()
     }
+    /// Cumulative playback counters.
+    #[must_use]
     pub fn stats(&self) -> &PlaybackStats {
         &self.stats
     }
+    /// Take the oldest pending event.
     pub fn event(&mut self) -> Option<Event> {
         self.events.pop_front()
     }
+    /// Whether playback is running, including while waiting for the first frame.
+    #[must_use]
     pub fn playing(&self) -> bool {
         self.state.running()
     }
+    /// Whether the last frame was presented. Cleared by [`play`](Self::play), which rewinds.
+    #[must_use]
     pub fn ended(&self) -> bool {
         self.state.ended()
     }
+    /// Start or resume playback. After the end, restart from the beginning.
     pub fn play(&mut self) {
         match self.state.resume(self.info.seekable) {
             Resume::InPlace => {}
@@ -300,6 +514,7 @@ impl Player {
                 .store(self.state.ready(), Ordering::Release)
         }
     }
+    /// Pause playback, keeping the current frame.
     pub fn pause(&mut self) {
         let now = Instant::now();
         self.clock.set(now, self.time(now));
@@ -307,6 +522,8 @@ impl Player {
         self.sound.playing.store(false, Ordering::SeqCst);
         self.sound.invalidate_clock();
     }
+    /// Requested playback rate.
+    #[must_use]
     pub fn speed(&self) -> f64 {
         self.clock.speed
     }
@@ -327,8 +544,8 @@ impl Player {
         self.state.step();
     }
     /// Pause if playing and step back by one video frame duration.
-    pub fn step_backward(&mut self) -> Result<()> {
-        ensure!(self.info.seekable, "input is not seekable");
+    pub fn step_backward(&mut self) -> Result<(), Error> {
+        self.ensure_seekable()?;
         if self.state.running() {
             self.pause();
         }
@@ -338,9 +555,12 @@ impl Player {
         self.restart(target, Start::Seek);
         Ok(())
     }
+    /// Output volume in `0.0..=1.0`.
+    #[must_use]
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.sound.volume.load(Ordering::Relaxed))
     }
+    /// Clamp finite volumes to `0.0..=1.0`. Ignore nonfinite values.
     pub fn set_volume(&self, v: f32) {
         if v.is_finite() {
             self.sound
@@ -348,40 +568,37 @@ impl Player {
                 .store(v.clamp(0., 1.).to_bits(), Ordering::Relaxed)
         }
     }
-    pub fn seek(&mut self, position: Duration) -> Result<()> {
-        ensure!(self.info.seekable, "input is not seekable");
-        let target = position
-            .as_micros()
-            .min(self.info.duration.unwrap_or(i64::MAX) as u128) as i64;
+    fn ensure_seekable(&self) -> Result<(), Error> {
+        if self.info.seekable {
+            Ok(())
+        } else {
+            Err(Error::NotSeekable)
+        }
+    }
+    /// Seek to a position, clamped to the source's duration. Accepts a
+    /// [`Timestamp`] or a [`Duration`] from the origin.
+    pub fn seek(&mut self, position: impl Into<Timestamp>) -> Result<(), Error> {
+        self.ensure_seekable()?;
+        let mut target = position.into().as_micros().max(0);
+        if let Some(duration) = self.info.duration.filter(|d| *d >= 0) {
+            target = target.min(duration);
+        }
         self.restart(target, Start::Seek);
         Ok(())
     }
-    pub fn chapter(&mut self, index: usize) -> Result<()> {
-        self.seek(Duration::from_micros(
-            self.info
-                .chapters
-                .get(index)
-                .context("unknown chapter")?
-                .start
-                .max(0) as u64,
-        ))
+    /// Seek to the start of a chapter in [`MediaInfo::chapters`].
+    pub fn chapter(&mut self, index: usize) -> Result<(), Error> {
+        let chapter = self
+            .info
+            .chapters
+            .get(index)
+            .ok_or(Error::UnknownChapter(index))?;
+        self.seek(Timestamp::from_micros(chapter.start.max(0)))
     }
-    pub fn select(&mut self, selection: Selection) -> Result<()> {
-        for (kind, id) in [
-            (Kind::Video, selection.video),
-            (Kind::Audio, selection.audio),
-            (Kind::Subtitle, selection.subtitle),
-        ] {
-            ensure!(
-                (kind != Kind::Video && id == -1)
-                    || self
-                        .info
-                        .tracks
-                        .iter()
-                        .any(|t| t.kind == kind && t.id == id),
-                "unknown {kind:?} track"
-            );
-        }
+    /// Change the decoded streams, keeping the playhead. Fails without side
+    /// effects if any track is unknown.
+    pub fn select(&mut self, selection: Selection) -> Result<(), Error> {
+        selection.validate(&self.info)?;
         let target = self.time(Instant::now());
         if self.selection.subtitle != selection.subtitle {
             self.external = None;
@@ -392,40 +609,85 @@ impl Player {
         }
         Ok(())
     }
+    /// Switch to another video track. This fixes the quality on adaptive streams
+    /// only if you also call [`set_quality`](Self::set_quality).
+    pub fn select_video(&mut self, video: VideoTrackId) -> Result<(), Error> {
+        self.select(Selection {
+            video,
+            ..self.selection
+        })
+    }
+    /// Switch audio track, or disable audio with `None`.
+    pub fn select_audio(&mut self, audio: Option<AudioTrackId>) -> Result<(), Error> {
+        self.select(self.selection.with_audio(audio))
+    }
+    /// Switch embedded subtitle track, or disable embedded subtitles with `None`.
+    pub fn select_subtitle(&mut self, subtitle: Option<SubtitleTrackId>) -> Result<(), Error> {
+        self.select(self.selection.with_subtitle(subtitle))
+    }
     fn reconfigure(&mut self, target: i64) {
         if self.info.seekable {
             self.restart(target, Start::Seek);
         } else {
             // Finish already queued live frames before replacing the decoders.
-            self.drain.store(self.selection.video, Ordering::Release);
+            self.drain
+                .store(self.selection.video.raw(), Ordering::Release);
         }
     }
-    pub fn external_subtitles(&mut self, path: Option<String>) {
+    /// Render subtitles from a local file (for example ASS or SRT, up to
+    /// 32 MiB) instead of the embedded track, which is deselected. Selecting
+    /// any embedded subtitle track afterwards drops the file. Loading errors
+    /// arrive as an [`Event::Warning`].
+    pub fn set_external_subtitles(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
+        let path = path.as_ref();
+        let path = path
+            .to_str()
+            .ok_or_else(|| Error::InvalidPath(path.to_owned()))?;
         // External subtitles replace the embedded track, so selecting any
         // embedded track afterwards counts as a change and drops the file.
-        if path.is_some() {
-            self.selection.subtitle = -1;
-        }
-        self.external = path;
+        self.selection.subtitle = None;
+        self.external = Some(path.to_owned());
+        self.reconfigure(self.time(Instant::now()));
+        Ok(())
+    }
+    /// Stop rendering the external subtitle file, if any.
+    pub fn clear_external_subtitles(&mut self) {
+        self.external = None;
         self.reconfigure(self.time(Instant::now()));
     }
+    /// The external subtitle file being rendered.
+    #[must_use]
+    pub fn external_subtitles(&self) -> Option<&Path> {
+        self.external.as_deref().map(Path::new)
+    }
     /// Applies to subsequent renders, leaving queued frames and the demuxer intact.
-    pub fn set_subtitle_delay(&mut self, us: i64) {
+    pub fn set_subtitle_delay(&mut self, delay: impl Into<SubtitleDelay>) {
         self.control
             .delay
-            .store(us.clamp(-86_400_000_000, 86_400_000_000), Ordering::Release);
+            .store(delay.into().as_micros(), Ordering::Release);
+    }
+    /// Current subtitle offset.
+    #[must_use]
+    pub fn subtitle_delay(&self) -> SubtitleDelay {
+        SubtitleDelay::from_micros(self.control.delay.load(Ordering::Acquire))
     }
     /// Set the physical size of the video content box. The host chooses
     /// the aspect ratio. None restores source resolution on subsequent renders.
-    pub fn set_output_size(&self, size: Option<(u32, u32)>) -> Result<()> {
+    pub fn set_output_size(&self, size: Option<(u32, u32)>) -> Result<(), Error> {
         let packed = if let Some((w, h)) = size {
-            wgpu_video_native::validate_size(w, h)?;
+            Error::size(w, h)?;
             ((w as u64) << 32) | h as u64
         } else {
             0
         };
         self.control.size.store(packed, Ordering::Release);
         Ok(())
+    }
+    /// The output size set with [`set_output_size`](Self::set_output_size).
+    #[must_use]
+    pub fn output_size(&self) -> Option<(u32, u32)> {
+        let size = self.control.size.load(Ordering::Acquire);
+        (size != 0).then_some(((size >> 32) as u32, size as u32))
     }
     /// Replace a lost device immediately. On non-seekable inputs, replay
     /// compressed packets from a recent keyframe when available.
@@ -453,7 +715,20 @@ impl Player {
             self.restart(resume, Start::Replay);
         }
     }
-    pub fn variants(&self) -> Vec<(i32, i64)> {
+    /// Adaptive streaming renditions: video tracks with an advertised bitrate.
+    #[must_use]
+    pub fn variants(&self) -> Vec<Variant> {
+        self.raw_variants()
+            .into_iter()
+            .filter_map(|(id, bitrate)| {
+                Some(Variant {
+                    track: VideoTrackId::from_raw(id)?,
+                    bitrate: u64::try_from(bitrate).ok()?,
+                })
+            })
+            .collect()
+    }
+    fn raw_variants(&self) -> Vec<(i32, i64)> {
         self.info
             .tracks
             .iter()
@@ -461,35 +736,39 @@ impl Player {
             .map(|t| (t.id, t.bitrate))
             .collect()
     }
+    /// The variant selection policy.
+    #[must_use]
     pub fn quality(&self) -> Quality {
         self.quality
     }
-    pub fn set_quality(&mut self, q: Quality) -> Result<()> {
-        if let Quality::Track(video) = q {
+    /// Choose a variant policy. [`Quality::Fixed`] switches immediately.
+    pub fn set_quality(&mut self, quality: Quality) -> Result<(), Error> {
+        if let Quality::Fixed(video) = quality {
             self.switch(video)?;
         }
-        self.quality = q;
+        self.quality = quality;
         Ok(())
     }
-    fn switch(&mut self, video: i32) -> Result<()> {
+    fn switch(&mut self, video: VideoTrackId) -> Result<(), Error> {
         let rate = self
             .info
             .tracks
             .iter()
-            .find(|t| t.id == video && t.kind == Kind::Video && t.bitrate > 0)
-            .context("unknown variant")?
+            .find(|t| t.id == video.raw() && t.kind == Kind::Video && t.bitrate > 0)
+            .ok_or(Error::UnknownVariant(video))?
             .bitrate;
         if video != self.selection.video {
             let mut s = self.selection;
             s.video = video;
-            if s.audio >= 0
+            if s.audio.is_some()
                 && let Some(a) = self
                     .info
                     .tracks
                     .iter()
                     .find(|t| t.kind == Kind::Audio && t.bitrate == rate)
+                    .and_then(|t| AudioTrackId::from_raw(t.id))
             {
-                s.audio = a.id
+                s.audio = Some(a)
             }
             self.select(s)?;
             self.events.push_back(Event::QualityChanged(video));
@@ -504,8 +783,10 @@ impl Player {
             .time(t)
             .map_or_else(|| self.clock.monotonic(t), |pts| pts.max(0))
     }
-    pub fn position(&self) -> Duration {
-        Duration::from_micros(self.time(Instant::now()).max(0) as u64)
+    /// The playhead. Never before the origin.
+    #[must_use]
+    pub fn position(&self) -> Timestamp {
+        Timestamp::from_micros(self.time(Instant::now()).max(0))
     }
     // Let video continue on the monotonic clock while a failed audio
     // output is replaced. Opening a default device can block for seconds.
@@ -525,7 +806,7 @@ impl Player {
             match rx.try_recv() {
                 Ok(Ok(sink)) => {
                     self.sink = Some(sink);
-                    if self.selection.audio >= 0 {
+                    if self.selection.audio.is_some() {
                         self.reconfigure(self.time(Instant::now()));
                     }
                 }
@@ -535,7 +816,7 @@ impl Player {
             self.reopening = None;
         }
         if self.sink.is_none()
-            && self.selection.audio >= 0
+            && self.selection.audio.is_some()
             && self.state.running()
             && Instant::now() >= self.retry_audio
         {
@@ -574,7 +855,8 @@ impl Player {
                     self.pause();
                 }
                 Message::Variant(id) => {
-                    if self.state.running()
+                    if let Some(id) = VideoTrackId::from_raw(id)
+                        && self.state.running()
                         && self.quality == Quality::Auto
                         && self.drain.load(Ordering::Acquire) < 0
                     {
@@ -665,13 +947,13 @@ impl Player {
         self.last_end = f.pts + f.duration.max(1);
         let gpu = matches!(f.pixels, Pixels::Gpu(_));
         let path = match (f.hardware, gpu) {
-            (true, true) => Path::Hardware,
-            (true, false) => Path::HardwareDownload,
-            (false, true) => Path::SoftwareGpu,
-            (false, false) => Path::Software,
+            (true, true) => DecodePath::Hardware,
+            (true, false) => DecodePath::HardwareDownload,
+            (false, true) => DecodePath::SoftwareGpu,
+            (false, false) => DecodePath::Software,
         };
         if self.stats.path != Some(path) {
-            self.events.push_back(Event::Path(path));
+            self.events.push_back(Event::DecodePath(path));
             self.stats.path = Some(path)
         }
         self.stats.decoder = Some(f.decoder);
@@ -694,6 +976,7 @@ impl Player {
         }
     }
     /// Return the next redraw time. Worker wakeups can request an earlier redraw.
+    #[must_use]
     pub fn next_deadline(&self, timing: PresentationTiming) -> Option<Instant> {
         if !self.state.advancing() {
             return None;

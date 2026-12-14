@@ -2,19 +2,16 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
-use wgpu_video::{FrameLease, Kind, Options, Pixels, Player, Source, thumbnail::*};
+use wgpu_video::{
+    Error, FrameLease, Headers, Kind, MediaInfoExt, Pixels, Player, Source, Timestamp,
+    VideoTrackId, thumbnail::*,
+};
 
 fn at(ms: u64) -> ThumbnailRequest {
-    ThumbnailRequest {
-        position: Duration::from_millis(ms),
-        ..Default::default()
-    }
+    ThumbnailRequest::at(Duration::from_millis(ms))
 }
 fn accurate(ms: u64) -> ThumbnailRequest {
-    ThumbnailRequest {
-        precision: Precision::Accurate,
-        ..at(ms)
-    }
+    at(ms).accurate()
 }
 fn receive<T>(rx: &mpsc::Receiver<T>) -> T {
     rx.recv_timeout(Duration::from_secs(8))
@@ -32,7 +29,7 @@ fn latest_pending_fast_results_and_duplicate_ids() {
             started.send(req).unwrap();
             receive(&releases);
             assert!(!cancel.is_cancelled());
-            Ok(req.position)
+            Ok::<_, Error>(req.position)
         },
     )
     .unwrap();
@@ -54,7 +51,7 @@ fn latest_pending_fast_results_and_duplicate_ids() {
     receive(&wakes);
     let result = worker.poll().unwrap();
     assert_eq!(result.id, last);
-    assert_eq!(result.result.unwrap(), Duration::from_secs(1));
+    assert_eq!(result.result.unwrap(), Timestamp::from_secs(1));
 }
 
 #[test]
@@ -65,7 +62,7 @@ fn cancellation_errors_and_unread_replacement() {
     let mut worker = ThumbnailWorker::with_provider(
         Arc::new(move || wake.send(()).unwrap()),
         move |req, cancel| {
-            if req.position.is_zero() {
+            if req.position == Timestamp::ZERO {
                 started.send(()).unwrap();
                 receive(&releases);
                 assert!(cancel.is_cancelled());
@@ -110,7 +107,7 @@ fn drop_signals_shutdown_without_waiting_for_provider() {
             started.send(()).unwrap();
             receive(&releases);
             done.send(cancel.is_cancelled()).unwrap();
-            Ok(())
+            cancel.check()
         })
         .unwrap();
     worker.request(at(0)).unwrap();
@@ -122,25 +119,29 @@ fn drop_signals_shutdown_without_waiting_for_provider() {
 
 #[test]
 fn lazy_errors_and_validation() {
-    let mut decoder = ThumbnailDecoder::new("missing/movie", Default::default());
-    let bad = ThumbnailRequest {
-        size: Size::Fit(0, 100),
-        ..at(0)
-    };
-    assert!(
-        decoder
-            .extract(bad)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("dimensions")
-    );
-    assert!(decoder.open().is_err());
+    let mut decoder = ThumbnailDecoder::new("missing/movie");
+    let bad = at(0).size(Size::Fit(0, 100));
+    let error = decoder.extract(bad).err().unwrap();
+    assert!(matches!(
+        error,
+        Error::InvalidSize {
+            width: 0,
+            height: 100
+        }
+    ));
+    assert!(error.to_string().contains("dimensions"));
+    assert!(matches!(decoder.open(), Err(Error::Open(_))));
+    let cancel = Cancellation::default();
+    assert!(cancel.check().is_ok());
+    assert!(format!("{decoder:?}").contains("missing/movie"));
     let (wake, wakes) = mpsc::channel();
     let mut worker = decoder
         .into_worker(Arc::new(move || wake.send(()).unwrap()))
         .unwrap();
-    assert!(worker.request(bad).is_err());
+    assert!(matches!(
+        worker.request(bad),
+        Err(Error::InvalidSize { .. })
+    ));
     let id = worker.request(at(0)).unwrap();
     receive(&wakes);
     let result = worker.poll().unwrap();
@@ -178,7 +179,7 @@ fn accurate_matches_linear_decode_and_reuses_lookahead() {
         }
     }
     assert!(reference.windows(2).any(|p| p[1].0 - p[0].0 > 100_000));
-    let mut decoder = ThumbnailDecoder::new(VFR, Default::default());
+    let mut decoder = ThumbnailDecoder::new(VFR);
     let positions = [
         0,
         5,
@@ -195,15 +196,12 @@ fn accurate_matches_linear_decode_and_reuses_lookahead() {
         0,
     ];
     for ms in positions {
-        let req = ThumbnailRequest {
-            size: Size::Fit(160, 160),
-            ..accurate(ms)
-        };
+        let req = accurate(ms).size(Size::Fit(160, 160));
         let frame = decoder.extract(req).unwrap();
         let wanted = reference
             .iter()
             .rev()
-            .find(|(pts, _)| *pts as u128 <= req.position.as_micros())
+            .find(|(pts, _)| *pts <= req.position.as_micros())
             .unwrap();
         assert_eq!((frame.width, frame.height), (160, 90));
         assert_eq!(frame.pts, wanted.0, "target {ms}");
@@ -224,42 +222,26 @@ fn accurate_matches_linear_decode_and_reuses_lookahead() {
 #[ignore = "run scripts/thumbnails.sh first"]
 fn rotation_sizing_and_warmed_worker() {
     let mut decoder =
-        ThumbnailDecoder::new("../../fixtures/thumbnail-rotated.mp4", Default::default());
+        ThumbnailDecoder::new(std::path::Path::new("../../fixtures/thumbnail-rotated.mp4"));
     let track = &decoder.open().unwrap().tracks[0];
     assert_eq!(track.rotation, 270);
-    let original = decoder
-        .extract(ThumbnailRequest {
-            size: Size::Original,
-            ..at(0)
-        })
-        .unwrap();
+    let original = decoder.extract(at(0).size(Size::Original)).unwrap();
     assert_eq!((original.width, original.height), (120, 213));
-    let fit = decoder
-        .extract(ThumbnailRequest {
-            size: Size::Fit(160, 160),
-            ..at(0)
-        })
-        .unwrap();
+    let fit = decoder.extract(at(0).size(Size::Fit(160, 160))).unwrap();
     assert_eq!((fit.width, fit.height), (90, 160));
     let (wake, wakes) = mpsc::channel();
     let mut worker = decoder
         .into_worker(Arc::new(move || wake.send(()).unwrap()))
         .unwrap();
     worker
-        .request(ThumbnailRequest {
-            size: Size::Exact(72, 101),
-            ..accurate(55)
-        })
+        .request(accurate(55).size(Size::Exact(72, 101)))
         .unwrap();
     receive(&wakes);
     let rotated = rgba(worker.poll().unwrap().result.unwrap());
-    let mut plain = ThumbnailDecoder::new(VFR, Default::default());
+    let mut plain = ThumbnailDecoder::new(VFR);
     let pixels = rgba(
         plain
-            .extract(ThumbnailRequest {
-                size: Size::Exact(101, 72),
-                ..accurate(55)
-            })
+            .extract(accurate(55).size(Size::Exact(101, 72)))
             .unwrap(),
     );
     for y in 0..72 {
@@ -275,19 +257,12 @@ fn rotation_sizing_and_warmed_worker() {
 #[ignore = "run scripts/fixture.sh first"]
 fn previews_do_not_move_or_reconfigure_playback() {
     let path = "../../fixtures/main10.mkv";
-    let mut player = Player::with_options(
-        path,
-        Options {
-            audio: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut player = Player::builder(path).audio(false).open().unwrap();
     let selection = player.selection();
     let mut decoder = player.thumbnail_decoder();
     let frame = decoder.extract(at(3720)).unwrap();
     assert_eq!((frame.width, frame.height, frame.mask_bytes), (240, 135, 0));
-    assert_eq!(player.position(), Duration::ZERO);
+    assert_eq!(player.position(), Timestamp::ZERO);
     assert!(!player.playing());
     player.play();
     player.seek(Duration::from_secs(2)).unwrap();
@@ -295,7 +270,7 @@ fn previews_do_not_move_or_reconfigure_playback() {
     assert!(preview.pts <= 105_000);
     assert_eq!(player.selection(), selection);
     assert!(player.playing());
-    assert_eq!(player.position(), Duration::from_secs(2));
+    assert_eq!(player.position(), Timestamp::from_secs(2));
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     loop {
         if let Some((_, f)) = player.prepare_frame(Default::default()) {
@@ -310,33 +285,22 @@ fn previews_do_not_move_or_reconfigure_playback() {
 #[test]
 #[ignore = "run scripts/hdr.sh and scripts/hls.sh first"]
 fn hdr_corruption_and_variant_selection() {
-    let mut decoder = ThumbnailDecoder::new("../../fixtures/hdr.mkv", Default::default());
+    let mut decoder = ThumbnailDecoder::new("../../fixtures/hdr.mkv");
     rgba(decoder.extract(accurate(320)).unwrap());
-    let mut decoder = ThumbnailDecoder::new("../../fixtures/hls/damaged.avi", Default::default());
+    let mut decoder = ThumbnailDecoder::new("../../fixtures/hls/damaged.avi");
     assert!(decoder.extract(accurate(550)).unwrap().pts <= 550_000);
     let path = "../../fixtures/hls/master.m3u8";
-    let mut decoder = ThumbnailDecoder::new(path, Default::default());
+    let mut decoder = ThumbnailDecoder::new(path);
     let track = decoder
         .open()
         .unwrap()
-        .tracks
-        .iter()
-        .filter(|t| t.kind == Kind::Video)
-        .max_by_key(|t| t.width)
+        .video_tracks()
+        .max_by_key(|(_, t)| t.width)
         .unwrap()
-        .id;
-    let mut decoder = ThumbnailDecoder::new(
-        path,
-        ThumbnailOptions {
-            video: Some(track),
-            ..Default::default()
-        },
-    );
+        .0;
+    let mut decoder = ThumbnailDecoder::builder(path).video(track).build();
     let frame = decoder
-        .extract(ThumbnailRequest {
-            size: Size::Original,
-            ..accurate(3550)
-        })
+        .extract(accurate(3550).size(Size::Original))
         .unwrap();
     assert_eq!(frame.width, 640);
     assert!(
@@ -344,17 +308,16 @@ fn hdr_corruption_and_variant_selection() {
         "{}",
         frame.pts
     );
-    assert!(
-        ThumbnailDecoder::new(
-            path,
-            ThumbnailOptions {
-                video: Some(-1),
-                ..Default::default()
-            }
-        )
-        .open()
-        .is_err()
-    );
+    assert!(matches!(
+        ThumbnailDecoder::builder(path)
+            .video(VideoTrackId::from_index(u32::MAX))
+            .build()
+            .open(),
+        Err(Error::UnknownTrack {
+            kind: Kind::Video,
+            index: u32::MAX
+        })
+    ));
 }
 
 #[test]
@@ -363,28 +326,26 @@ fn thumbnail_network() {
     let Ok(base) = std::env::var("VIDEO_TEST_THUMBNAIL") else {
         return;
     };
-    let options = ThumbnailOptions {
-        headers: Some("X-Preview: allowed\r\n".into()),
-        ..Default::default()
-    };
-    let player = Player::with_options(
-        &format!("{base}/protected/movie.mp4"),
-        Options {
-            audio: false,
-            headers: options.headers.clone(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let headers = Headers::new().with("X-Preview", "allowed").unwrap();
+    let player = Player::builder(format!("{base}/protected/movie.mp4"))
+        .audio(false)
+        .headers(headers.clone())
+        .open()
+        .unwrap();
     let mut inherited = player.thumbnail_decoder();
     assert!(inherited.extract(at(400)).is_ok());
     let mut independent = player
-        .thumbnail_decoder()
-        .with_preview_track(&format!("{base}/protected/movie.mp4"), Default::default());
+        .thumbnails()
+        .preview_track(ThumbnailDecoder::builder(format!(
+            "{base}/protected/movie.mp4"
+        )))
+        .build();
     assert!(independent.extract(at(400)).is_err());
     for path in ["protected/movie.mp4", "protected/master.m3u8"] {
         let url = format!("{base}/{path}");
-        let mut decoder = ThumbnailDecoder::new(&url, options.clone());
+        let mut decoder = ThumbnailDecoder::builder(&url)
+            .headers(headers.clone())
+            .build();
         for ms in [1200, 100, 2400] {
             let frame = decoder.extract(accurate(ms)).unwrap();
             assert!(
@@ -394,14 +355,12 @@ fn thumbnail_network() {
             );
         }
     }
-    let mut decoder = ThumbnailDecoder::new(&format!("{base}/norange.mp4"), options);
-    assert!(
-        decoder
-            .open()
-            .unwrap_err()
-            .to_string()
-            .contains("not seekable")
-    );
+    let mut decoder = ThumbnailDecoder::builder(format!("{base}/norange.mp4"))
+        .headers(headers)
+        .build();
+    let error = decoder.open().unwrap_err();
+    assert!(matches!(error, Error::NotSeekable));
+    assert!(error.to_string().contains("not seekable"));
 }
 
 #[test]
@@ -414,7 +373,7 @@ fn cancel_interrupts_blocked_probe() {
     let url = format!("http://{}/stall.mp4", listener.local_addr().unwrap());
     let (connected, connections) = mpsc::channel();
     let (wake, wakes) = mpsc::channel();
-    let mut worker = ThumbnailDecoder::new(&url, Default::default())
+    let mut worker = ThumbnailDecoder::new(&url)
         .into_worker(Arc::new(move || wake.send(()).unwrap()))
         .unwrap();
     std::thread::spawn(move || {
@@ -453,7 +412,7 @@ fn thumbnail_formats() {
         ) {
             continue;
         }
-        let mut decoder = ThumbnailDecoder::new(path.to_str().unwrap(), Default::default());
+        let mut decoder = ThumbnailDecoder::new(&path);
         let Some(duration) = decoder.open().unwrap().duration else {
             continue;
         };
@@ -465,7 +424,7 @@ fn thumbnail_formats() {
             assert!(frame.width <= 240 && frame.height <= 135);
             if req.precision == Precision::Accurate {
                 assert!(
-                    frame.pts.abs_diff(req.position.as_micros() as i64) < 200_000,
+                    frame.pts.abs_diff(req.position.as_micros()) < 200_000,
                     "{path:?} {req:?} got {}",
                     frame.pts
                 );
@@ -477,22 +436,18 @@ fn thumbnail_formats() {
 #[test]
 #[ignore = "run scripts/thumbnails.sh first"]
 fn prepared_keys_and_automatic_reuse() {
-    let mut decoder = ThumbnailDecoder::new(VFR, Default::default());
+    let mut decoder = ThumbnailDecoder::new(VFR);
     let first = decoder.prepare(at(1100)).unwrap();
     let key = first.key().unwrap();
-    assert_eq!(key.pts, 1_000_000);
+    assert_eq!(key.pts, Timestamp::from_secs(1));
+    assert_eq!(key.video, VideoTrackId::from_index(0));
     let picture = rgba(first.render().unwrap());
     assert_eq!(decoder.prepare(at(1400)).unwrap().key(), Some(key));
     assert_ne!(decoder.prepare(at(2200)).unwrap().key(), Some(key));
     // Both lookups were host cache hits. Neither should disturb the held frame.
     assert_eq!(decoder.stats().rendered_frames, 1);
     assert_eq!(rgba(decoder.extract(at(1500)).unwrap()), picture);
-    let small = decoder
-        .prepare(ThumbnailRequest {
-            size: Size::Exact(80, 40),
-            ..at(1200)
-        })
-        .unwrap();
+    let small = decoder.prepare(at(1200).size(Size::Exact(80, 40))).unwrap();
     assert_ne!(small.key().unwrap(), key);
     assert_eq!(small.render().unwrap().width, 80);
     assert_eq!(decoder.stats().decoded_frames, 1);
@@ -517,12 +472,10 @@ fn prepared_keys_and_automatic_reuse() {
 fn preview_tracks_are_lazy_and_accurate_uses_original() {
     let preview = "../../fixtures/thumbnail-preview.mkv";
     let embedded = "../../fixtures/thumbnail-embedded.mkv";
-    let req = ThumbnailRequest {
-        size: Size::Original,
-        ..at(1500)
-    };
-    let mut decoder = ThumbnailDecoder::new("missing/original", Default::default())
-        .with_preview_track(preview, Default::default());
+    let req = at(1500).size(Size::Original);
+    let mut decoder = ThumbnailDecoder::builder("missing/original")
+        .preview_track(ThumbnailDecoder::builder(preview))
+        .build();
     decoder.prewarm(req.position, req.size).unwrap();
     assert!(decoder.open().is_err());
     let frame = decoder.extract(req).unwrap();
@@ -533,32 +486,27 @@ fn preview_tracks_are_lazy_and_accurate_uses_original() {
     assert_eq!(decoder.stats().reused_keyframes, 1);
     assert!(decoder.extract(accurate(1500)).is_err());
 
-    for (main, path, video) in [(VFR, preview, None), (embedded, embedded, Some(1))] {
-        let mut decoder = ThumbnailDecoder::new(main, Default::default()).with_preview_track(
-            path,
-            ThumbnailOptions {
-                video,
-                ..Default::default()
-            },
-        );
+    for (main, path, video) in [
+        (VFR, preview, None),
+        (embedded, embedded, Some(VideoTrackId::from_index(1))),
+    ] {
+        let mut decoder = ThumbnailDecoder::builder(main)
+            .preview_track(ThumbnailDecoder::builder(path).video(video))
+            .build();
         let preview = decoder.extract(req).unwrap();
         assert_eq!(
             (preview.width, preview.height, preview.pts),
             (240, 135, 1_000_000)
         );
-        let original = decoder
-            .extract(ThumbnailRequest {
-                precision: Precision::Accurate,
-                ..req
-            })
-            .unwrap();
+        let original = decoder.extract(req.accurate()).unwrap();
         assert_eq!((original.width, original.height), (213, 120));
         assert!(original.pts.abs_diff(1_500_000) < 45_000);
         assert_eq!(decoder.extract(at(1800)).unwrap().pts, preview.pts);
         assert_eq!(decoder.stats().reused_keyframes, 1);
     }
-    let mut bad = ThumbnailDecoder::new(VFR, Default::default())
-        .with_preview_track("missing/preview", Default::default());
+    let mut bad = ThumbnailDecoder::builder(VFR)
+        .preview_track(ThumbnailDecoder::builder("missing/preview"))
+        .build();
     assert!(bad.extract(req).is_err());
     assert!(bad.extract(accurate(1500)).is_ok());
 }
@@ -567,15 +515,11 @@ fn preview_tracks_are_lazy_and_accurate_uses_original() {
 #[ignore = "run scripts/fixture.sh first"]
 fn slice_threads_match_single_thread_and_prewarm() {
     let path = "../../fixtures/main10.mkv";
-    let mut single = ThumbnailDecoder::new(
-        path,
-        ThumbnailOptions {
-            threads: 1,
-            ..Default::default()
-        },
-    );
-    let mut parallel = ThumbnailDecoder::new(path, Default::default());
-    assert_eq!(ThumbnailOptions::default().threads, 4);
+    let mut single = ThumbnailDecoder::builder(path)
+        .threads(std::num::NonZeroU16::MIN)
+        .build();
+    let mut parallel = ThumbnailDecoder::new(path);
+    assert!(format!("{:?}", ThumbnailDecoder::builder(path)).contains("threads: 4"));
     parallel.prewarm(Duration::ZERO, Size::default()).unwrap();
     for req in [at(200), at(2900), accurate(135)] {
         let a = single.extract(req).unwrap();

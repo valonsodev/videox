@@ -171,7 +171,7 @@ pub(super) struct Job {
     pub generation: u64,
     pub target: i64,
     pub start: Start,
-    pub tracks: Selection,
+    pub tracks: Tracks,
 
     pub device: Option<Arc<Device>>,
     pub audio: Option<(u32, u16, Sender<audio::Block>)>,

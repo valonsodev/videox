@@ -1,4 +1,6 @@
 //! Timing and adaptation policy. Media coordinates are signed microseconds.
+#![forbid(unsafe_code)]
+
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]

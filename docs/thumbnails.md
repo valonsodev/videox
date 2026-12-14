@@ -4,7 +4,7 @@ Use `wgpu_video::thumbnail` to preview a seekable file, HTTP resource or HLS VOD
 
 ```rust
 use std::time::Duration;
-use wgpu_video::thumbnail::{Precision, Size, ThumbnailRequest};
+use wgpu_video::thumbnail::{Size, ThumbnailRequest};
 
 // Once, on a loader thread. The first render can initialize GPU pipelines.
 let mut decoder = player.thumbnail_decoder();
@@ -12,10 +12,7 @@ decoder.prewarm(Duration::ZERO, Size::default())?;
 let mut previews = decoder.into_worker(wake)?;
 
 // On pointer movement. The UI never waits for a seek.
-let request = ThumbnailRequest {
-    position: Duration::from_millis(42_500),
-    ..Default::default()
-};
+let request = ThumbnailRequest::at(Duration::from_millis(42_500));
 let id = previews.request(request)?;
 
 // On redraw. Retain the previous texture if nothing is ready.
@@ -27,13 +24,13 @@ if let Some(done) = previews.poll().filter(|done| done.id == id) {
 }
 
 // Optional, once the pointer settles.
-let id = previews.request(ThumbnailRequest { precision: Precision::Accurate, ..request })?;
+let id = previews.request(request.accurate())?;
 
 // On pointer leave, hide the preview and invalidate unfinished work.
 previews.cancel();
 ```
 
-For lazy startup, omit `prewarm`. To warm up without a loader thread, send an initial `request` to the worker before the first hover and use the returned image. `open()` alone probes the original source without rendering. For standalone use, construct `ThumbnailDecoder::new(url, options)` and pass `ThumbnailOptions { device: output.native(), ..Default::default() }` to use the bridge's native device. With no device the output is packed SDR RGBA8. Software decoding defaults to four slice threads for parallel work within one picture. Set `threads: 1` to limit CPU use. Codec and bitstream support determine the speedup.
+For lazy startup, omit `prewarm`. To warm up without a loader thread, send an initial `request` to the worker before the first hover and use the returned image. `open()` alone probes the original source without rendering. For standalone use, use `ThumbnailDecoder::new(url)` for CPU output or `ThumbnailDecoder::builder(url).device(output.native()).build()` for the bridge's device. With no device the output is packed SDR RGBA8. Software decoding defaults to four slice threads for parallel work within one picture. Call `.threads(std::num::NonZeroU16::MIN)` on the builder to limit CPU use. Codec and bitstream support determine the speedup.
 
 ## Pregenerated previews
 
@@ -45,12 +42,15 @@ cargo run -p wgpu-video --example thumbnails -- movie.mkv movie-previews.mkv
 ```
 
 ```rust
-let decoder = player.thumbnail_decoder()
-    .with_preview_track("movie-previews.mkv", Default::default());
+use wgpu_video::thumbnail::ThumbnailDecoder;
+
+let decoder = player.thumbnails()
+    .preview_track(ThumbnailDecoder::builder("movie-previews.mkv"))
+    .build();
 let mut previews = decoder.into_worker(wake)?;
 ```
 
-`Fast` now reads only the preview input. `Accurate` uses the original video. Both open independently on demand, so a failed preview returns an error without fetching the original. For an embedded preview stream, pass the movie URL and `ThumbnailOptions { video: Some(preview_id), ..Default::default() }` to `with_preview_track`. Preview headers and device are configured separately. Supplying another URL never forwards the original's credentials. A remote preview uses additional bandwidth.
+`Fast` now reads only the preview input. `Accurate` uses the original video. Both open independently on demand, so a failed preview returns an error without fetching the original. For an embedded preview stream, pass `ThumbnailDecoder::builder(url).video(preview_id)` to `preview_track`. Preview headers and device are configured separately. Supplying another URL never forwards the original's credentials. A remote preview uses additional bandwidth.
 
 ## Reusing pictures and caching
 
@@ -64,7 +64,7 @@ One worker runs one provider call and keeps one replaceable pending position and
 
 ## Precision
 
-`Fast` returns the first decodable picture from a backward seek. Keyframe spacing can put it seconds from the pointer. `Accurate` decodes through the requested time and uses the next presentation timestamp to resolve variable frame durations. It returns the first or last available picture outside the video interval. Positions use `Duration` and the actual frame PTS uses microseconds.
+`Fast` returns the first decodable picture from a backward seek. Keyframe spacing can put it seconds from the pointer. `Accurate` decodes through the requested time and uses the next presentation timestamp to resolve variable frame durations. It returns the first or last available picture outside the video interval. Requests accept `Duration` or `Timestamp` and the actual frame PTS uses microseconds.
 
 ## Sizing
 
@@ -76,6 +76,6 @@ Run `decoder.extract(request)?` on your own thread in the order you want. Nearby
 
 ## Custom sources
 
-`ThumbnailWorker::with_provider(wake, move |request, cancel| { ... })` accepts a stateful provider returning `anyhow::Result<T>` for any `Send + 'static` output. Return a sprite-sheet index, shared image or remote preview for sources that cannot seek. Check `cancel.is_cancelled()` between expensive steps, or call `decoder.extract_with_cancel(request, cancel)` inside a wrapper. Dropping the worker signals shutdown without waiting for a running provider.
+`ThumbnailWorker::with_provider(wake, move |request, cancel| { ... })` accepts a stateful provider returning `Result<T, E>` with `Send + 'static` output and error types. Return a sprite-sheet index, shared image or remote preview for sources that cannot seek. Check `cancel.is_cancelled()` between expensive steps, or call `decoder.extract_with_cancel(request, cancel)` inside a wrapper. Dropping the worker signals shutdown without waiting for a running provider.
 
 See [thumbnail measurements](../benchmarks/README.md#seek-bar-thumbnails) for latency, CPU and memory costs.
