@@ -1,17 +1,16 @@
 static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay) {
     Device *dev = d->device;
     AVFrame *f = d->frame;
-    if (f->format != AV_PIX_FMT_D3D11)
+    if (f->format != AV_PIX_FMT_D3D11 || !f->hw_frames_ctx || !f->data[0])
         return AVERROR(ENOSYS);
     AVHWFramesContext *frames = (void *)f->hw_frames_ctx->data;
     int ten = frames->sw_format == AV_PIX_FMT_P010;
     if (!ten && frames->sw_format != AV_PIX_FMT_NV12)
         return AVERROR(ENOSYS);
     int status = AVERROR_EXTERNAL;
-    struct pl_frame src;
+    struct pl_frame src = {0};
     pl_frame_from_avframe(&src, f);
-    if (d->held && src.rotation == PL_ROTATION_0)
-        src.rotation = d->rotation;
+    src.rotation = d->held ? d->rotation : PL_ROTATION_0;
     for (int i = 0; i < 2; i++)
         src.planes[i].texture = NULL;
     pl_tex target = NULL;

@@ -100,7 +100,7 @@ Device *video_platform_new(ID3D12Device *host, ID3D12CommandQueue *queue) {
     d->log = pl_log_create(PL_API_VER, pl_log_params(.log_cb = pl_log_simple, .log_priv = stderr,
                                                      .log_level = PL_LOG_WARN));
     d->pl = pl_d3d11_create(d->log, pl_d3d11_params(.device = hw->device));
-    if (!d->pl)
+    if (!d->pl || !d->pl->gpu)
         goto fail;
     d->gpu = d->pl->gpu;
     CloseHandle(handle);

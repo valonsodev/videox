@@ -7,6 +7,51 @@ use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use wgpu_video::{Device as Native, FrameLease, Pixels};
 
+fn frame_texture_format(hdr: bool) -> wgpu::TextureFormat {
+    if hdr {
+        wgpu::TextureFormat::Rgba16Float
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    }
+}
+
+fn validate_frame_extent(width: u32, height: u32, max_dim: u32) -> Result<()> {
+    ensure!(
+        width > 0 && height > 0 && width <= max_dim && height <= max_dim,
+        "frame extent {width}x{height} out of device limits (1..={max_dim})"
+    );
+    Ok(())
+}
+
+fn rgba_upload_layout(width: u32, height: u32, bytes_len: usize) -> Result<(u32, usize)> {
+    let bytes_per_row = width.checked_mul(4).context("RGBA row stride overflow")?;
+    let expected_len = (bytes_per_row as usize)
+        .checked_mul(height as usize)
+        .context("RGBA buffer size overflow")?;
+    ensure!(
+        bytes_len >= expected_len,
+        "RGBA buffer smaller than frame extent"
+    );
+    Ok((bytes_per_row, expected_len))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn validate_vulkan_handles(image: u64, sem: u64, value: u64) -> Result<()> {
+    ensure!(
+        image != 0 && sem != 0 && value != 0,
+        "empty Vulkan frame handle"
+    );
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn non_null_handle_addr(handle: u64, kind: &str) -> Result<usize> {
+    usize::try_from(handle)
+        .ok()
+        .filter(|&addr| addr != 0)
+        .with_context(|| format!("empty {kind}"))
+}
+
 /// A host's graphics handles and the optional matching video device.
 #[derive(Clone)]
 pub struct Output {
@@ -17,11 +62,10 @@ pub struct Output {
 
 impl Output {
     pub fn attach(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let native = None;
         Self {
             device: device.clone(),
             queue: queue.clone(),
-            native,
+            native: None,
         }
     }
     pub fn device(&self) -> &wgpu::Device {
@@ -130,6 +174,11 @@ impl Output {
     /// Imports a lease as a read-only sampled texture. Cloning the texture or
     /// retaining a bind group extends its lifetime, even across a seek.
     pub fn texture(&self, frame: FrameLease) -> Result<wgpu::Texture> {
+        validate_frame_extent(
+            frame.width,
+            frame.height,
+            self.device.limits().max_texture_dimension_2d,
+        )?;
         let hdr = matches!(&frame.pixels, Pixels::Gpu(f) if f.hdr());
         let mut desc = descriptor!(wgpu::TextureDescriptor {
             label: Some("video frame"),
@@ -141,32 +190,19 @@ impl Output {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: if hdr {
-                wgpu::TextureFormat::Rgba16Float
-            } else {
-                wgpu::TextureFormat::Rgba8Unorm
-            },
+            format: frame_texture_format(hdr),
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[]
         });
         match frame.pixels {
             Pixels::Rgba(bytes) => {
-                let bytes_per_row = frame
-                    .width
-                    .checked_mul(4)
-                    .context("RGBA row stride overflow")?;
-                let expected_len = (bytes_per_row as usize)
-                    .checked_mul(frame.height as usize)
-                    .context("RGBA buffer size overflow")?;
-                ensure!(
-                    bytes.len() >= expected_len,
-                    "RGBA buffer smaller than frame extent"
-                );
+                let (bytes_per_row, expected_len) =
+                    rgba_upload_layout(frame.width, frame.height, bytes.len())?;
                 desc.usage |= wgpu::TextureUsages::COPY_DST;
                 let texture = self.device.create_texture(&desc);
                 self.queue.write_texture(
                     texture.as_image_copy(),
-                    &bytes,
+                    &bytes[..expected_len],
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(bytes_per_row),
@@ -176,10 +212,7 @@ impl Output {
                 );
                 Ok(texture)
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
             Pixels::Gpu(f) => {
-                use ash::vk::{self, Handle};
-                use wgpu::hal::{self, api::Vulkan};
                 ensure!(
                     self.native
                         .as_ref()
@@ -190,64 +223,71 @@ impl Output {
                     f.size() == (frame.width, frame.height),
                     "frame extent mismatch"
                 );
-                let (sem, value) = f.ready();
-                ensure!(f.image() != 0 && sem != 0, "empty Vulkan frame handle");
-                let image = vk::Image::from_raw(f.image());
-                let retained = Arc::new(f);
-                let owned = retained.clone();
-                let hd = descriptor!(hal::TextureDescriptor {
-                    label: None,
-                    size: desc.size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: desc.dimension,
-                    format: desc.format,
-                    usage: wgpu::TextureUses::RESOURCE,
-                    memory_flags: hal::MemoryFlags::empty(),
-                    view_formats: vec![]
-                });
-                // SAFETY: `image` was created on `self.native` (verified via `Arc::ptr_eq`)
-                // with format/extent matching `hd` and is owned externally by `owned`,
-                // which stays alive until `wgpu-hal` invokes the drop callback.
-                let raw = unsafe {
-                    self.device
-                        .as_hal::<Vulkan>()
-                        .context("not a Vulkan device")?
-                        .texture_from_raw(
-                            image,
-                            &hd,
-                            Some(Box::new(move || drop(owned))),
-                            hal::vulkan::TextureMemory::External,
-                        )
-                };
-                // SAFETY: `sem` is a live timeline semaphore on this Vulkan device owned
-                // by `retained`; libplacebo signaled `value` after transitioning `image`
-                // to `SHADER_READ_ONLY_OPTIMAL`. The HAL queue guard drops before `submit`.
-                unsafe {
-                    self.queue
-                        .as_hal::<Vulkan>()
-                        .context("not a Vulkan queue")?
-                        .add_wait_semaphore(
-                            vk::Semaphore::from_raw(sem),
-                            Some(value),
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
-                        );
-                }
-                // vkQueueSubmit wait scope includes later operations in
-                // submission order on this queue. Submit now so even an
-                // unused texture has a definite semaphore retirement point.
-                self.queue.submit([]);
-                self.queue.on_submitted_work_done(move || drop(retained));
-                // SAFETY: `raw` belongs to `self.device`, matches `desc`, was fully
-                // written by libplacebo, and is in `SHADER_READ_ONLY_OPTIMAL` (`RESOURCE`),
-                // synchronized by the timeline semaphore wait submitted above.
-                Ok(unsafe {
-                    import::<Vulkan>(&self.device, raw, &desc, wgpu::TextureUses::RESOURCE)
-                })
+                self.import_gpu(f, &desc)
             }
-            #[cfg(any(windows, target_os = "macos"))]
-            Pixels::Gpu(f) => self.import_platform(f, &desc),
         }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn import_gpu(
+        &self,
+        f: wgpu_video::GpuFrame,
+        desc: &wgpu::TextureDescriptor<'_>,
+    ) -> Result<wgpu::Texture> {
+        use ash::vk::{self, Handle};
+        use wgpu::hal::{self, api::Vulkan};
+        let (sem, value) = f.ready();
+        validate_vulkan_handles(f.image(), sem, value)?;
+        let image = vk::Image::from_raw(f.image());
+        let retained = Arc::new(f);
+        let owned = retained.clone();
+        let hd = descriptor!(hal::TextureDescriptor {
+            label: None,
+            size: desc.size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: desc.dimension,
+            format: desc.format,
+            usage: wgpu::TextureUses::RESOURCE,
+            memory_flags: hal::MemoryFlags::empty(),
+            view_formats: vec![]
+        });
+        // SAFETY: `image` was created on `self.native` (verified via `Arc::ptr_eq`)
+        // with format/extent matching `hd` and is owned externally by `owned`,
+        // which stays alive until `wgpu-hal` invokes the drop callback.
+        let raw = unsafe {
+            self.device
+                .as_hal::<Vulkan>()
+                .context("not a Vulkan device")?
+                .texture_from_raw(
+                    image,
+                    &hd,
+                    Some(Box::new(move || drop(owned))),
+                    hal::vulkan::TextureMemory::External,
+                )
+        };
+        // SAFETY: `sem` is a live timeline semaphore on this Vulkan device owned
+        // by `retained`; libplacebo signaled `value` after transitioning `image`
+        // to `SHADER_READ_ONLY_OPTIMAL`. The HAL queue guard drops before `submit`.
+        unsafe {
+            self.queue
+                .as_hal::<Vulkan>()
+                .context("not a Vulkan queue")?
+                .add_wait_semaphore(
+                    vk::Semaphore::from_raw(sem),
+                    Some(value),
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                );
+        }
+        // vkQueueSubmit wait scope includes later operations in
+        // submission order on this queue. Submit now so even an
+        // unused texture has a definite semaphore retirement point.
+        self.queue.submit([]);
+        self.queue.on_submitted_work_done(move || drop(retained));
+        // SAFETY: `raw` belongs to `self.device`, matches `desc`, was fully
+        // written by libplacebo, and is in `SHADER_READ_ONLY_OPTIMAL` (`RESOURCE`),
+        // synchronized by the timeline semaphore wait submitted above.
+        Ok(unsafe { import::<Vulkan>(&self.device, raw, desc, wgpu::TextureUses::RESOURCE) })
     }
 }
 
@@ -302,28 +342,15 @@ impl Output {
         }
     }
 
-    fn import_platform(
+    fn import_gpu(
         &self,
         frame: wgpu_video::GpuFrame,
         desc: &wgpu::TextureDescriptor<'_>,
     ) -> Result<wgpu::Texture> {
-        ensure!(
-            self.native
-                .as_ref()
-                .is_some_and(|d| Arc::ptr_eq(d, frame.device())),
-            "GPU device mismatch"
-        );
-        ensure!(
-            frame.size() == (desc.size.width, desc.size.height),
-            "frame extent mismatch"
-        );
         #[cfg(windows)]
         {
             use windows::{Win32::Graphics::Direct3D12::ID3D12Resource, core::Interface};
-            let addr = usize::try_from(frame.image())
-                .ok()
-                .filter(|&addr| addr != 0)
-                .context("empty resource")?;
+            let addr = non_null_handle_addr(frame.image(), "resource")?;
             let ptr: *mut std::ffi::c_void = std::ptr::with_exposed_provenance_mut(addr);
             // SAFETY: `frame` belongs to `self.native` (verified via `Arc::ptr_eq`), so
             // `ptr` is a live `ID3D12Resource*` owned by `frame`'s slot for this borrow.
@@ -343,10 +370,7 @@ impl Output {
         #[cfg(target_os = "macos")]
         {
             use objc2::rc::Retained;
-            let addr = usize::try_from(frame.image())
-                .ok()
-                .filter(|&addr| addr != 0)
-                .context("empty Metal texture")?;
+            let addr = non_null_handle_addr(frame.image(), "Metal texture")?;
             let ptr = std::ptr::with_exposed_provenance_mut(addr);
             // SAFETY: `frame` belongs to `self.native` (verified via `Arc::ptr_eq`), so
             // `ptr` is a live `id<MTLTexture>` owned by `frame`'s slot. `Retained::retain`
@@ -399,5 +423,48 @@ impl Blitter {
         target: &wgpu::TextureView,
     ) {
         self.0.copy(device, encoder, source, target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_format_matches_sdr_and_hdr_contract() {
+        assert_eq!(frame_texture_format(false), wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(frame_texture_format(true), wgpu::TextureFormat::Rgba16Float);
+    }
+
+    #[test]
+    fn frame_extent_and_rgba_layout_validate_bounds() {
+        assert!(validate_frame_extent(1, 1, 16_384).is_ok());
+        assert!(validate_frame_extent(16_384, 16_384, 16_384).is_ok());
+        assert!(validate_frame_extent(0, 1080, 16_384).is_err());
+        assert!(validate_frame_extent(1920, 0, 16_384).is_err());
+        assert!(validate_frame_extent(8_193, 1080, 8_192).is_err());
+        assert!(validate_frame_extent(1920, 8_193, 8_192).is_err());
+
+        assert_eq!(rgba_upload_layout(4, 3, 48).unwrap(), (16, 48));
+        // Padded buffers larger than width * height * 4 are accepted and sliced to expected_len.
+        assert_eq!(rgba_upload_layout(4, 3, 64).unwrap(), (16, 48));
+        assert!(rgba_upload_layout(4, 3, 47).is_err());
+        assert!(rgba_upload_layout(u32::MAX, 1, usize::MAX).is_err());
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn vulkan_handle_validation_rejects_empty_handles_or_zero_value() {
+        assert!(validate_vulkan_handles(1, 2, 1).is_ok());
+        assert!(validate_vulkan_handles(0, 2, 1).is_err());
+        assert!(validate_vulkan_handles(1, 0, 1).is_err());
+        assert!(validate_vulkan_handles(1, 2, 0).is_err());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn platform_handle_validation_rejects_zero() {
+        assert_eq!(non_null_handle_addr(0x1000, "resource").unwrap(), 0x1000);
+        assert!(non_null_handle_addr(0, "resource").is_err());
     }
 }

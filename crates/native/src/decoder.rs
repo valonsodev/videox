@@ -185,28 +185,35 @@ enum Media {
     Audio { rate: u32, channels: u16 },
 }
 
+/// GPU rendering state retained only by video codecs opened with a [`Device`].
+struct GpuState {
+    // Dropped before `Codec`'s own device ref. Each `Slot` also holds an
+    // `Arc<Device>`, so `Device` always outlives `video_slot_free`.
+    pool: Arc<SlotPool<Slot>>,
+    device: Arc<Device>,
+}
+
 /// Private shared owner of one native decoder (`AVCodecContext` plus optional
 /// libass/libplacebo state). Only the typed wrappers in this module construct
 /// it, and each calls just the operations valid for its media kind.
 struct Codec {
     raw: NonNull<NativeDecoder>,
     // Retained until after `video_decoder_free` runs in `Drop`.
-    device: Option<Arc<Device>>,
-    pool: Arc<SlotPool<Slot>>,
+    gpu: Option<GpuState>,
     out: Output,
     valid: bool,
     input: Origin,
 }
 // SAFETY: A `Codec` and its FFmpeg/libass/libplacebo renderer are exclusively owned
-// by one thread (`!Sync`), and `self.device` (`Arc<Device>`) is `Send + Sync`.
-// `self.out.pixels` only borrows decoder-owned memory and is never dereferenced
-// without `&mut self`.
+// by one thread (`!Sync`), and `self.gpu` (`Arc<Device>`, `Arc<SlotPool<Slot>>`)
+// is `Send + Sync`. `self.out.pixels` only borrows decoder-owned memory and is
+// never dereferenced without `&mut self`.
 unsafe impl Send for Codec {}
 impl Drop for Codec {
     fn drop(&mut self) {
         // SAFETY: `self.raw` was created by `video_decoder` and is uniquely owned here.
-        // `Drop::drop` runs before fields drop, so `self.device` remains alive throughout
-        // `video_decoder_free`.
+        // `Drop::drop` runs before fields drop, so `self.gpu` keeps `Device` alive
+        // throughout `video_decoder_free`.
         unsafe { ffi::video_decoder_free(self.raw.as_ptr()) }
     }
 }
@@ -265,8 +272,10 @@ impl Codec {
         .with_context(|| format!("cannot initialize decoder for stream {id}"))?;
         Ok(Self {
             raw,
-            device,
-            pool: Arc::default(),
+            gpu: device.map(|device| GpuState {
+                pool: Arc::default(),
+                device,
+            }),
             out: Output::default(),
             valid: false,
             input: Origin {
@@ -278,6 +287,7 @@ impl Codec {
 
     fn flush(&mut self, flush_subs: bool) {
         self.valid = false;
+        self.out = Output::default();
         // SAFETY: `self.raw` is a live `NativeDecoder` borrowed exclusively.
         unsafe { ffi::video_decoder_flush(self.raw.as_ptr(), c_int::from(flush_subs)) }
     }
@@ -336,16 +346,17 @@ impl Codec {
     /// Render the received frame of a video codec.
     fn render_at(&mut self, hdr: bool, delay: i64, size: Option<(u32, u32)>) -> Result<Frame> {
         ensure!(self.valid, "no video frame");
+        let (width, height) = match size {
+            Some((w, h)) => {
+                validate_size(w, h)?;
+                (w, h)
+            }
+            None => validate_output_extent(self.out.width, self.out.height)?,
+        };
         self.valid = false;
         let o = &mut self.out;
-        let (width, height) = if let Some((w, h)) = size {
-            validate_size(w, h)?;
-            o.width = w as c_int;
-            o.height = h as c_int;
-            (w, h)
-        } else {
-            validate_output_extent(o.width, o.height)?
-        };
+        o.width = width as c_int;
+        o.height = height as c_int;
         let spec = SlotSpec::new(width, height, hdr);
         let decoder = DecoderKind::from_native(o.decoder);
         let source_color = SourceColor {
@@ -369,15 +380,21 @@ impl Codec {
             upload_bytes: 0,
             download_bytes: 0,
         };
-        if let Some(device) = &self.device {
-            let mut slot = self
+        if let Some(gpu) = &self.gpu {
+            let mut slot = gpu
                 .pool
                 .acquire(spec)
-                .unwrap_or_else(|| Slot::empty(device.clone()));
+                .unwrap_or_else(|| Slot::empty(gpu.device.clone()));
+            o.image = 0;
+            o.sem = 0;
+            o.value = 0;
+            o.pass_ns = 0;
+            o.mask_bytes = 0;
+            o.upload_bytes = 0;
             // SAFETY: Only `VideoDecoder` and `ThumbnailVideo` call this, so `self.raw` is
             // an exclusively borrowed video decoder holding a valid decoded frame
             // (`self.valid`), `o` has validated dimensions in `1..=16384`, and
-            // `slot.raw` is either NULL or a retired slot belonging to `self.device`
+            // `slot.raw` is either NULL or a retired slot belonging to `gpu.device`
             // with matching `spec` (whose `Arc<Device>` stays alive inside `slot`).
             let rendered = unsafe {
                 ffi::video_render_gpu(
@@ -388,10 +405,15 @@ impl Codec {
                     delay,
                 )
             };
-            if rendered >= 0 && !slot.raw.is_null() {
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let ready =
+                rendered >= 0 && !slot.raw.is_null() && o.image != 0 && o.sem != 0 && o.value != 0;
+            #[cfg(any(windows, target_os = "macos"))]
+            let ready = rendered >= 0 && !slot.raw.is_null() && o.image != 0;
+            if ready {
                 out.pixels = Pixels::Gpu(GpuFrame {
                     slot: Some(slot),
-                    pool: Arc::downgrade(&self.pool),
+                    pool: Arc::downgrade(&gpu.pool),
                     spec,
                     image: o.image,
                     sem: o.sem,
@@ -405,6 +427,7 @@ impl Codec {
             // On failure `slot` drops here (freeing any native allocation)
             // without returning to the pool, then falls back to CPU RGBA.
         }
+        o.download_bytes = 0;
         // SAFETY: `o` is a valid `Output` with dimensions validated in `1..=16384`.
         let len = usize::try_from(check(unsafe { ffi::video_rgba_size(o) })?)
             .context("invalid RGBA buffer size")?;
@@ -580,6 +603,7 @@ impl ThumbnailVideo {
             }
         }
 
+        validate_size(size.0, size.1)?;
         let held = self.held.context("no held picture")?;
         let d = &mut self.decoder;
         let next = std::mem::replace(&mut d.out, held);
@@ -605,6 +629,7 @@ impl Source {
         subtitle: i32,
         device: Option<Arc<Device>>,
     ) -> Result<VideoDecoder> {
+        let subtitle = if subtitle >= 0 { subtitle } else { -1 };
         let codec = Codec::open(self, id, Media::Video, subtitle, None, device, 0)?;
         let subtitles = if subtitle >= 0 {
             Subtitles::Embedded(Origin {
@@ -634,6 +659,7 @@ impl Source {
             .info()
             .first(Kind::Subtitle)
             .context("no subtitle stream")?;
+        subs.select(-1, -1, track);
         let codec = Codec::open(self, id, Media::Video, track, Some(&subs), device, 0)?;
         let mut raw = AvPacket::alloc()?;
         while let Some(meta) = subs.read_into(&mut raw)? {

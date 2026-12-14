@@ -470,7 +470,7 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
         d->sub_time = subtitle->time_base;
         d->subtitle = open_codec(subtitle, NULL, 0, 0);
         if (!d->subtitle)
-            return d;
+            goto fail;
         d->library = ass_library_init();
         if (!d->library)
             goto fail;
@@ -575,7 +575,8 @@ int video_receive(Decoder *d, Output *o) {
         return ret;
     o->pts = f->best_effort_timestamp == AV_NOPTS_VALUE
                  ? d->next
-                 : av_rescale_q(f->best_effort_timestamp, d->time, AV_TIME_BASE_Q) - d->origin;
+                 : av_sat_sub64(av_rescale_q(f->best_effort_timestamp, d->time, AV_TIME_BASE_Q),
+                                d->origin);
     o->duration = av_rescale_q(f->duration, d->time, AV_TIME_BASE_Q);
     d->next = av_sat_add64(o->pts, o->duration);
     o->width = f->width;
@@ -808,8 +809,8 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
     if (!input ||
         !pl_map_avframe_ex(gpu, &src, pl_avframe_params(.frame = input, .tex = d->planes)))
         return AVERROR_EXTERNAL;
-    if (src.rotation == PL_ROTATION_0 && d->rotation)
-        src.rotation = d->rotation;
+    // Playback uses coded orientation. Only previews bake in stream rotation.
+    src.rotation = d->held ? d->rotation : PL_ROTATION_0;
     if (!o->hardware) {
         int bytes =
             av_image_get_buffer_size(d->frame->format, d->frame->width, d->frame->height, 1);

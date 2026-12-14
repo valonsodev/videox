@@ -60,14 +60,9 @@ impl SlotSpec {
     }
 }
 
-struct PooledSlot<T> {
-    spec: SlotSpec,
-    item: T,
-}
-
 struct PoolState<T> {
     active_spec: Option<SlotSpec>,
-    slots: Vec<PooledSlot<T>>,
+    slots: Vec<T>,
 }
 
 /// Spec-aware, bounded LIFO pool for retired GPU output slots.
@@ -75,6 +70,7 @@ struct PoolState<T> {
 /// Guarantees:
 /// - Only slots whose [`SlotSpec`] exactly matches the active render target are
 ///   reused.
+/// - Steady-state `acquire` pops in O(1) with zero heap allocations.
 /// - Incompatible slots (after a resize or SDR/HDR toggle) and excess slots
 ///   beyond `max_slots` are dropped *outside* the mutex so native destruction
 ///   (e.g. Vulkan semaphore waits or COM/CF releases) never blocks pool peers.
@@ -104,45 +100,29 @@ impl<T> SlotPool<T> {
     /// Acquires the most recently retired slot matching `target`, evicting any
     /// incompatible slots outside the lock.
     pub(crate) fn acquire(&self, target: SlotSpec) -> Option<T> {
-        let mut evicted = Vec::new();
-        let matched = {
+        let evicted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active_spec == Some(target) {
+                return state.slots.pop();
+            }
             state.active_spec = Some(target);
-            let mut chosen = None;
-            let mut kept = Vec::with_capacity(state.slots.len());
-            for entry in state.slots.drain(..) {
-                if entry.spec == target {
-                    kept.push(entry);
-                } else {
-                    evicted.push(entry.item);
-                }
-            }
-            if let Some(last) = kept.pop() {
-                chosen = Some(last.item);
-            }
-            state.slots = kept;
-            chosen
+            std::mem::take(&mut state.slots)
         };
         // Drop evicted native slots after releasing the mutex.
         drop(evicted);
-        matched
+        None
     }
 
     /// Returns a retired slot to the pool if it still matches the active target
     /// specification and the pool has spare capacity; otherwise drops it outside
     /// the mutex.
     pub(crate) fn release(&self, spec: SlotSpec, item: T) {
-        let dropped = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let compatible = state.active_spec.is_none_or(|active| active == spec);
-            if compatible && state.slots.len() < self.max_slots {
-                state.slots.push(PooledSlot { spec, item });
-                None
-            } else {
-                Some(item)
-            }
-        };
-        drop(dropped);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.slots.len() < self.max_slots && *state.active_spec.get_or_insert(spec) == spec {
+            state.slots.push(item);
+        }
+        // Release the lock before the destructor of a rejected item can run.
+        drop(state);
     }
 
     #[cfg(test)]
@@ -354,5 +334,80 @@ mod tests {
         assert!(validate_output_extent(-16, 1080).is_err());
         assert!(validate_output_extent(1920, -1).is_err());
         assert!(validate_output_extent(16_385, 1080).is_err());
+    }
+
+    #[test]
+    fn pool_drops_evicted_stale_and_overflow_slots_outside_mutex() {
+        struct LockCheckSlot {
+            pool: Weak<SlotPool<LockCheckSlot>>,
+            drops: Arc<AtomicUsize>,
+            unlocked_drops: Arc<AtomicUsize>,
+        }
+        impl Drop for LockCheckSlot {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                if let Some(pool) = self.pool.upgrade() {
+                    // Attempting to acquire the pool mutex from `Drop` succeeds
+                    // if and only if `SlotPool` dropped us outside its lock.
+                    if pool.state.try_lock().is_ok() {
+                        self.unlocked_drops.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(SlotPool::<LockCheckSlot>::new(2));
+        let make = || LockCheckSlot {
+            pool: Arc::downgrade(&pool),
+            drops: Arc::clone(&drops),
+            unlocked_drops: Arc::clone(&unlocked),
+        };
+
+        let sdr_1080 = SlotSpec::new(1920, 1080, false);
+        let hdr_1080 = SlotSpec::new(1920, 1080, true);
+        let hdr_720 = SlotSpec::new(1280, 720, true);
+
+        pool.acquire(sdr_1080);
+        pool.release(sdr_1080, make());
+        pool.release(sdr_1080, make());
+        // Capacity overflow drop happens outside the mutex.
+        pool.release(sdr_1080, make());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(unlocked.load(Ordering::SeqCst), 1);
+
+        // HDR toggle eviction drops both pooled slots outside the mutex.
+        assert!(pool.acquire(hdr_1080).is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        assert_eq!(unlocked.load(Ordering::SeqCst), 3);
+
+        // Stale late return after HDR toggle drops outside the mutex.
+        pool.release(sdr_1080, make());
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        assert_eq!(unlocked.load(Ordering::SeqCst), 4);
+
+        // Resize eviction drops outside the mutex.
+        pool.release(hdr_1080, make());
+        assert!(pool.acquire(hdr_720).is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+        assert_eq!(unlocked.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn zero_capacity_pool_never_retains_slots() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let pool = SlotPool::new(0);
+        let spec = SlotSpec::new(1920, 1080, false);
+
+        pool.release(spec, MockSlot::new(1, &drops));
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.active_spec(), None);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        assert!(pool.acquire(spec).is_none());
+        pool.release(spec, MockSlot::new(2, &drops));
+        assert_eq!(pool.len(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }

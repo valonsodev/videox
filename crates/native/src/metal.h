@@ -20,6 +20,7 @@ void video_device_free(Device *d) {
     free(d);
 }
 void video_slot_free(Device *d, Slot *slot) {
+    (void)d;
     if (slot) {
         if (slot->texture)
             CFRelease(slot->texture);

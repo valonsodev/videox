@@ -356,10 +356,11 @@ void video_slot_free(Device *d, Slot *s) {
                                         .pValues = &s->ready.value};
             vkWaitSemaphores(d->vk->device, &wait, UINT64_MAX);
         }
-        // A failed render may have queued work that waits on ready.sem without
-        // signaling a new value, so the wait above does not cover it.
-        pl_gpu_finish(gpu);
+        // Destroy the texture before finishing: pl_vulkan_release_ex can retain
+        // a wait on ready.sem even when the subsequent render failed. Waiting
+        // for its last signaled value alone does not retire that dependency.
         pl_tex_destroy(gpu, &s->texture);
+        pl_gpu_finish(gpu);
         pl_vulkan_sem_destroy(gpu, &s->ready.sem);
     }
     free(s);

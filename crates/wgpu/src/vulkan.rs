@@ -17,11 +17,13 @@ static DEVICES: Mutex<Vec<RegisteredDevice>> = Mutex::new(Vec::new());
 pub(crate) struct Registration(Arc<Native>);
 impl Drop for Registration {
     fn drop(&mut self) {
-        let handle = self.0.handle();
+        let owner = Arc::as_ptr(&self.0);
         DEVICES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|entry| entry.handle != handle && entry.device.strong_count() > 0);
+            .retain(|entry| {
+                entry.device.strong_count() > 0 && !std::ptr::eq(entry.device.as_ptr(), owner)
+            });
     }
 }
 
@@ -92,14 +94,15 @@ unsafe extern "system" fn get_flagged_queue(
 }
 
 pub(crate) fn register(raw: ash::Device, native: &Arc<Native>) -> (ash::Device, Registration) {
-    DEVICES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(RegisteredDevice {
-            handle: native.handle(),
-            device: Arc::downgrade(native),
-            get_device_queue2: raw.fp_v1_1().get_device_queue2,
-        });
+    let handle = native.handle();
+    let mut devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    devices.retain(|entry| entry.handle != handle && entry.device.strong_count() > 0);
+    devices.push(RegisteredDevice {
+        handle,
+        device: Arc::downgrade(native),
+        get_device_queue2: raw.fp_v1_1().get_device_queue2,
+    });
+    drop(devices);
     let mut table = raw.fp_v1_0().clone();
     if native.internally_synchronized() {
         table.get_device_queue = get_flagged_queue;
@@ -123,17 +126,19 @@ mod tests {
 
     #[test]
     fn unregistered_device_hooks_fail_safely() {
-        // SAFETY: `vk::Device::null()` is never registered in `DEVICES`, so `wait_idle`
-        // returns `ERROR_DEVICE_LOST` without calling into Vulkan.
-        let res = unsafe { wait_idle(vk::Device::null()) };
-        assert_eq!(res, vk::Result::ERROR_DEVICE_LOST);
+        for dev in [vk::Device::null(), vk::Device::from_raw(0xdead_beef)] {
+            // SAFETY: Neither handle is registered in `DEVICES`, so `wait_idle`
+            // returns `ERROR_DEVICE_LOST` without calling into Vulkan.
+            let res = unsafe { wait_idle(dev) };
+            assert_eq!(res, vk::Result::ERROR_DEVICE_LOST);
 
-        // SAFETY: NULL `out` is explicitly ignored by `get_flagged_queue`.
-        unsafe { get_flagged_queue(vk::Device::null(), 0, 0, std::ptr::null_mut()) };
+            // SAFETY: NULL `out` is explicitly ignored by `get_flagged_queue`.
+            unsafe { get_flagged_queue(dev, 0, 0, std::ptr::null_mut()) };
 
-        let mut queue = vk::Queue::from_raw(0x1234);
-        // SAFETY: `queue` is a valid writable local; unregistered handle zeroes it.
-        unsafe { get_flagged_queue(vk::Device::null(), 0, 0, &mut queue) };
-        assert_eq!(queue, vk::Queue::null());
+            let mut queue = vk::Queue::from_raw(0x1234);
+            // SAFETY: `queue` is a valid writable local; unregistered handle zeroes it.
+            unsafe { get_flagged_queue(dev, 0, 0, &mut queue) };
+            assert_eq!(queue, vk::Queue::null());
+        }
     }
 }

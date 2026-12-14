@@ -185,7 +185,26 @@ static void test_vulkan_ffi_guards(void) {
     video_slot_free(NULL, NULL);
 }
 
+static void test_unavailable_subtitle(void) {
+    Source s = {.fmt = avformat_alloc_context()};
+    assert(s.fmt);
+    AVStream *video = avformat_new_stream(s.fmt, NULL);
+    AVStream *sub = avformat_new_stream(s.fmt, NULL);
+    assert(video && sub);
+    video->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    video->codecpar->codec_id = AV_CODEC_ID_MJPEG;
+    video->time_base = sub->time_base = (AVRational){1, 1000};
+    sub->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
+    sub->codecpar->codec_id = AV_CODEC_ID_NONE;
+    assert(!video_decoder(&s, 0, 1, NULL, 0, 0, NULL, 0, 0));
+    Decoder *plain = video_decoder(&s, 0, -1, NULL, 0, 0, NULL, 0, 0);
+    assert(plain);
+    video_decoder_free(plain);
+    avformat_free_context(s.fmt);
+}
+
 int main(void) {
+    test_unavailable_subtitle();
     test_vulkan_ffi_guards();
     test_overlay_recovery();
     test_rgba_output();

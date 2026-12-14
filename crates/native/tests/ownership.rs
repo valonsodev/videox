@@ -245,6 +245,9 @@ fn audio_decode_and_thumbnail_hold_render() {
         }
     }
     assert!(held, "expected a decoded thumbnail picture");
+    // Invalid sizes are rejected without losing the held picture.
+    assert!(thumb.render((0, 160)).is_err());
+    assert!(thumb.render((16_385, 160)).is_err());
     // Render twice to verify SwapGuard restores the held picture cleanly.
     for _ in 0..2 {
         let frame = thumb.render((90, 160)).unwrap();
@@ -267,6 +270,7 @@ fn typed_decoders_reject_mismatched_and_foreign_packets() {
     src.select(v_id, a_id, s_id);
     let mut video = src.video(v_id, s_id, None).unwrap();
     let mut audio = src.audio(a_id, 48_000, 2).unwrap();
+    let mut thumb = src.thumbnail_video(v_id, None, 1).unwrap();
 
     let mut by_stream = std::collections::HashMap::new();
     while by_stream.len() < 3 {
@@ -285,10 +289,13 @@ fn typed_decoders_reject_mismatched_and_foreign_packets() {
     assert!(video.send_subtitle(&v_pkt).is_err());
     assert!(video.send(Some(&a_pkt)).is_err());
     assert!(audio.send(Some(&v_pkt)).is_err());
+    assert!(thumb.send(Some(&a_pkt)).is_err());
+    assert!(thumb.send(Some(&s_pkt)).is_err());
     let cloned = v_pkt.try_clone().unwrap();
     assert_eq!(cloned.stream(), v_id);
     assert!(audio.send(Some(&cloned)).is_err());
     video.send(Some(&cloned)).unwrap();
+    thumb.send(Some(&cloned)).unwrap();
     video.send_subtitle(&s_pkt).unwrap();
     audio.send(Some(&a_pkt)).unwrap();
 
@@ -296,16 +303,23 @@ fn typed_decoders_reject_mismatched_and_foreign_packets() {
     let mut other = Source::open(&fixture("main10.mkv")).unwrap();
     other.select(v_id, a_id, s_id);
     let mut foreign_video = other.video(v_id, s_id, None).unwrap();
+    let mut foreign_audio = other.audio(a_id, 48_000, 2).unwrap();
+    let mut foreign_thumb = other.thumbnail_video(v_id, None, 1).unwrap();
     let foreign_pkt = v_pkt.try_clone().unwrap();
     assert!(foreign_video.send(Some(&foreign_pkt)).is_err());
+    assert!(foreign_audio.send(Some(&a_pkt)).is_err());
+    assert!(foreign_thumb.send(Some(&foreign_pkt)).is_err());
     assert!(!foreign_video.is_subtitle(&s_pkt));
+    assert!(foreign_video.send_subtitle(&s_pkt).is_err());
     assert!(other.seek_video(&mut video, 0).is_err());
     other.seek_video(&mut foreign_video, 0).unwrap();
     src.seek_video(&mut video, 0).unwrap();
 
-    // Flushing keeps the decoders usable.
+    // Flushing keeps the decoders usable and resets cached frame duration.
     video.flush();
+    assert_eq!(video.frame_duration(), 0);
     audio.flush();
+    thumb.flush();
     video.send(Some(&v_pkt)).unwrap();
 }
 
@@ -343,5 +357,52 @@ fn sidecar_subtitles_reject_embedded_packets_and_survive_flush() {
     }
     assert!(rendered);
     dec.flush();
+    assert_eq!(dec.frame_duration(), 0);
     src.seek_video(&mut dec, 0).unwrap();
+}
+
+#[test]
+#[ignore = "generate test media as described in docs/build.md"]
+fn invalid_render_size_preserves_decoded_frame_and_flush_clears_duration() {
+    let mut src = Source::open(&fixture("hdr.mkv")).unwrap();
+    let v_id = src.info().first(Kind::Video).unwrap();
+    src.select(v_id, -1, -1);
+    let mut dec = src.video(v_id, -1, None).unwrap();
+
+    let mut received = false;
+    loop {
+        let pkt = src.read().unwrap();
+        match pkt.as_ref() {
+            Some(p) if p.stream() != v_id => continue,
+            p => dec.send(p).unwrap(),
+        }
+        if dec.receive().unwrap().is_some() {
+            received = true;
+            break;
+        }
+        if pkt.is_none() {
+            break;
+        }
+    }
+    assert!(received, "expected a decoded HDR frame");
+
+    // Invalid explicit dimensions must not discard the valid decoded picture.
+    assert!(dec.render_at(true, 0, Some((0, 180))).is_err());
+    assert!(dec.render_at(false, 0, Some((320, 0))).is_err());
+    assert!(dec.render_at(true, 0, Some((16_385, 180))).is_err());
+
+    // Subsequent resized render of the same decoded picture succeeds cleanly.
+    let frame = dec.render_at(true, 0, Some((320, 180))).unwrap();
+    let Pixels::Rgba(buf) = frame.pixels else {
+        panic!("expected CPU RGBA fallback pixels");
+    };
+    assert_eq!((frame.width, frame.height), (320, 180));
+    assert_eq!(buf.len(), 320 * 180 * 4);
+
+    // Rendering again without receiving another frame must fail.
+    assert!(dec.render(false, 0).is_err());
+
+    // Flushing resets cached frame duration metadata.
+    dec.flush();
+    assert_eq!(dec.frame_duration(), 0);
 }
