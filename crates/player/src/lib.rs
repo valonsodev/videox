@@ -447,9 +447,20 @@ impl Player {
             live: !self.info.seekable,
         };
         if self.jobs.as_ref().unwrap().send(job).is_err() {
-            self.pause();
-            self.push_event(Event::Error(PlaybackError::WorkerStopped));
+            self.fail(PlaybackError::WorkerStopped);
         }
+    }
+    fn fail(&mut self, error: PlaybackError) {
+        self.pause();
+        self.interrupt.set(true);
+        // Only a new generation can supply frames again. Disconnect both
+        // queues so a late frame cannot re-anchor the clock after failure.
+        self.cancel.take();
+        self.next = None;
+        self.rx = crossbeam_channel::never();
+        self.messages = crossbeam_channel::never();
+        self.stats.queued = 0;
+        self.push_event(Event::Error(error));
     }
     /// The location this player was opened from.
     #[must_use]
@@ -521,6 +532,9 @@ impl Player {
     /// Start or resume playback. After the end, restart from the beginning on
     /// seekable sources; non-seekable sources stay ended.
     pub fn play(&mut self) {
+        if self.cancel.is_none() {
+            return;
+        }
         let Some(resume) = self.state.resume(self.info.seekable) else {
             return;
         };
@@ -529,7 +543,7 @@ impl Player {
             Resume::Rewind => self.restart(0, Start::Seek),
             Resume::Resync => self.restart(self.clock.position().max(0), Start::Seek),
         }
-        if self.state.play() {
+        if self.cancel.is_some() && self.state.play() {
             self.clock.rebase(Instant::now());
             self.sound
                 .playing
@@ -563,7 +577,9 @@ impl Player {
         if self.state.running() && !self.state.ended() {
             self.pause();
         }
-        self.state.step();
+        if self.cancel.is_some() {
+            self.state.step();
+        }
     }
     /// Pause if playing and step back by one video frame duration.
     pub fn step_backward(&mut self) -> Result<(), Error> {
@@ -626,6 +642,9 @@ impl Player {
             self.external = None;
         }
         if selection != self.selection {
+            if self.selection.audio.is_none() && selection.audio.is_some() {
+                self.retry_audio = Instant::now();
+            }
             self.selection = selection;
             self.reconfigure(target);
         }
@@ -813,7 +832,7 @@ impl Player {
     // Let video continue on the monotonic clock while a failed audio
     // output is replaced. Opening a default device can block for seconds.
     fn recover_output(&mut self) {
-        if !self.options.audio || self.state.ended() {
+        if self.state.ended() {
             return;
         }
         if self.sink.is_some() && self.sound.failed.load(Ordering::Acquire) {
@@ -866,6 +885,7 @@ impl Player {
     /// Process worker messages and return the frame due at the predicted refresh.
     /// Keep the previous image on `None` and drain [`Self::event`] in either case.
     pub fn prepare_frame(&mut self, timing: PresentationTiming) -> Option<(u64, FrameLease)> {
+        self.cancel.as_ref()?;
         self.recover_output();
         let skipped = self.control.skipped.swap(0, Ordering::AcqRel);
         self.stats.skipped_before_render += skipped;
@@ -879,10 +899,8 @@ impl Player {
                     return None;
                 }
                 Message::Error(s) => {
-                    self.push_event(Event::Error(s));
-                    self.pause();
-                    self.interrupt.set(true);
-                    self.cancel.take();
+                    self.fail(s);
+                    return None;
                 }
                 Message::Variant(id) => {
                     if let Some(id) = VideoTrackId::from_raw(id)
@@ -1047,6 +1065,48 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "run scripts/fixture.sh first"]
+    fn fatal_error_freezes_the_clock_until_restart() {
+        let mut p = Player::builder("../../fixtures/main10.mkv")
+            .audio(false)
+            .open()
+            .unwrap();
+        p.play();
+        let (tx, rx) = bounded(1);
+        p.messages = rx;
+        tx.send(Message::Error(PlaybackError::WorkerStopped))
+            .unwrap();
+        assert!(p.prepare_frame(Default::default()).is_none());
+        assert!(matches!(
+            p.event(),
+            Some(Event::Error(PlaybackError::WorkerStopped))
+        ));
+        let stopped = p.position();
+        p.play();
+        p.step_forward();
+        assert!(!p.playing() && !p.ended() && !p.state.step_pending());
+        assert_eq!(p.position(), stopped);
+        assert!(p.next_deadline(Default::default()).is_none());
+        p.seek(Duration::ZERO).unwrap();
+        p.play();
+        assert!(p.playing());
+    }
+
+    #[test]
+    #[ignore = "run scripts/fixture.sh first"]
+    fn audio_can_be_selected_after_opening_silently() {
+        let mut p = Player::builder("../../fixtures/main10.mkv")
+            .audio(false)
+            .open()
+            .unwrap();
+        assert!(p.selection.audio.is_none());
+        let audio = p.info.audio_tracks().next().unwrap().0;
+        p.select_audio(Some(audio)).unwrap();
+        assert_eq!(p.selection.audio, Some(audio));
+        assert!(p.retry_audio <= Instant::now());
+    }
+
     #[test]
     #[ignore = "requires an active audio output and scripts/fixture.sh"]
     fn recover_audio_device() {
