@@ -44,8 +44,12 @@ typedef struct {
     int id, type, width, height, depth, primaries, transfer, matrix, range;
     int sar_num, sar_den, rotation;
     int64_t start, duration, bitrate;
-    const char *name, *language, *title;
+    const char *name, *language, *title, *variant_bitrate;
 } Info;
+typedef struct {
+    int stream, size, key;
+    int64_t duration, pts, pos;
+} PacketMeta;
 
 static int stream_rotation_turns(const AVStream *st) {
     const AVPacketSideData *sd = av_packet_side_data_get(
@@ -134,7 +138,7 @@ int video_info(Source *s, int i, Info *out) {
                       .name = avcodec_get_name(p->codec_id),
                       .title = tag(st->metadata, "title"),
                       .language = tag(st->metadata, "language"),
-                      .bitrate = strtoll(tag(st->metadata, "variant_bitrate"), NULL, 10),
+                      .variant_bitrate = tag(st->metadata, "variant_bitrate"),
                       .depth = pix ? pix->comp[0].depth : 0,
                       .primaries = p->color_primaries,
                       .transfer = p->color_trc,
@@ -175,27 +179,23 @@ int video_seek(Source *s, int64_t us) {
     int64_t target = av_sat_add64(s->origin, us);
     return avformat_seek_file(s->fmt, -1, INT64_MIN, target, target, AVSEEK_FLAG_BACKWARD);
 }
-int video_read(Source *s, AVPacket **out, int *size, int64_t *duration, int *key, int64_t *pts) {
-    AVPacket *pkt = av_packet_alloc();
-    if (!pkt)
-        return AVERROR(ENOMEM);
+int video_read_packet(Source *s, AVPacket *pkt, PacketMeta *meta) {
     int ret = av_read_frame(s->fmt, pkt);
-    if (ret < 0) {
-        av_packet_free(&pkt);
+    if (ret < 0)
         return ret == AVERROR_EOF ? 0 : ret;
-    }
-    *out = pkt;
-    *size = pkt->size;
     AVRational time = s->fmt->streams[pkt->stream_index]->time_base;
-    *duration = av_rescale_q(pkt->duration, time, AV_TIME_BASE_Q);
-    *pts = pkt->pts == AV_NOPTS_VALUE
-               ? AV_NOPTS_VALUE
-               : av_sat_sub64(av_rescale_q(pkt->pts, time, AV_TIME_BASE_Q), s->origin);
-    *key = !!(pkt->flags & AV_PKT_FLAG_KEY);
-    return pkt->stream_index + 1;
+    *meta = (PacketMeta){
+        .stream = pkt->stream_index,
+        .size = pkt->size,
+        .key = !!(pkt->flags & AV_PKT_FLAG_KEY),
+        .duration = av_rescale_q(pkt->duration, time, AV_TIME_BASE_Q),
+        .pts = pkt->pts == AV_NOPTS_VALUE
+                   ? AV_NOPTS_VALUE
+                   : av_sat_sub64(av_rescale_q(pkt->pts, time, AV_TIME_BASE_Q), s->origin),
+        .pos = pkt->pos,
+    };
+    return 1;
 }
-void video_packet_free(AVPacket *pkt) { av_packet_free(&pkt); }
-int64_t video_packet_position(const AVPacket *pkt) { return pkt->pos; }
 
 typedef struct {
     int width, height, hardware;
@@ -493,8 +493,6 @@ void video_swap_picture(Decoder *d) {
     d->held = d->frame;
     d->frame = tmp;
 }
-
-int video_invalid_data(int code) { return code == AVERROR_INVALIDDATA; }
 
 static int64_t subtitle_pts(int64_t pts, int64_t packet, AVRational time, int64_t origin,
                             int64_t next) {

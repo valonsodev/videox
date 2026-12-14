@@ -1,122 +1,21 @@
 //! Internal ownership boundary for FFmpeg, libass and libplacebo.
+
+mod ffi;
+mod metadata;
+mod packet;
+
+pub use metadata::{DecoderKind, Kind, MediaInfo, SourceColor, Track};
+pub use packet::Packet;
+
 use anyhow::{Context, Result, bail, ensure};
+use ffi::{AVERROR_INVALIDDATA, NativeDecoder, NativeDevice, NativeSlot, NativeSource, Output};
+use packet::AvPacket;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
-    ptr,
+    ptr::{self, NonNull},
     sync::{Arc, Mutex, Weak},
 };
-type Ptr = *mut c_void;
-#[repr(C)]
-#[derive(Default)]
-struct Info {
-    id: i32,
-    kind: i32,
-    width: i32,
-    height: i32,
-    depth: i32,
-    primaries: i32,
-    transfer: i32,
-    matrix: i32,
-    range: i32,
-    sar_num: i32,
-    sar_den: i32,
-    rotation: i32,
-    start: i64,
-    duration: i64,
-    bitrate: i64,
-    name: *const c_char,
-    language: *const c_char,
-    title: *const c_char,
-}
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Output {
-    width: i32,
-    height: i32,
-    hardware: i32,
-    pts: i64,
-    duration: i64,
-    image: u64,
-    sem: u64,
-    value: u64,
-    pass_ns: u64,
-    mask_bytes: u64,
-    upload_bytes: u64,
-    download_bytes: u64,
-    pixels: *const u8,
-    samples: i32,
-    decoder: i32,
-    depth: i32,
-    primaries: i32,
-    transfer: i32,
-    matrix: i32,
-    range: i32,
-}
-unsafe extern "C" {
-    fn av_strerror(code: i32, msg: *mut c_char, len: usize) -> i32;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    fn video_device_new(
-        instance: u64,
-        physical: u64,
-        extensions: *const *const c_char,
-        count: i32,
-        features: *const c_void,
-        out: *mut u64,
-        family: *mut u32,
-    ) -> Ptr;
-    #[cfg(any(windows, target_os = "macos"))]
-    fn video_platform_new(device: Ptr, queue: Ptr) -> Ptr;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    fn video_device_wait_idle(d: Ptr) -> i32;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    fn video_host_queue(d: Ptr) -> u32;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    fn video_internal_sync(d: Ptr) -> i32;
-    fn video_device_free(d: Ptr);
-    fn video_slot_free(d: Ptr, s: Ptr);
-    fn video_alloc() -> Ptr;
-    fn video_abort(s: Ptr, flag: i32);
-    fn video_open(s: Ptr, url: *const c_char, headers: *const c_char) -> i32;
-    fn video_close(s: Ptr);
-    fn video_info(s: Ptr, i: i32, out: *mut Info) -> i32;
-    fn video_enable(s: Ptr, stream: i32);
-    fn video_select(s: Ptr, v: i32, a: i32, sub: i32);
-    fn video_reset_io(s: Ptr);
-    fn video_seek(s: Ptr, us: i64) -> i32;
-    fn video_preroll(s: Ptr, d: Ptr, sub: i32, us: i64);
-    fn video_read(
-        s: Ptr,
-        out: *mut Ptr,
-        size: *mut i32,
-        duration: *mut i64,
-        key: *mut i32,
-        pts: *mut i64,
-    ) -> i32;
-    fn av_packet_clone(p: Ptr) -> Ptr;
-    fn video_packet_free(p: Ptr);
-    fn video_packet_position(p: Ptr) -> i64;
-    fn video_decoder(
-        s: Ptr,
-        stream: i32,
-        sub: i32,
-        device: Ptr,
-        rate: i32,
-        channels: i32,
-        sidecar: Ptr,
-        thumbnail_threads: i32,
-    ) -> Ptr;
-    fn video_swap_picture(d: Ptr);
-    fn video_decoder_flush(d: Ptr, flush_subs: i32);
-    fn video_decoder_free(d: Ptr);
-    fn video_invalid_data(code: i32) -> i32;
-    fn video_send(d: Ptr, p: Ptr) -> i32;
-    fn video_sub(d: Ptr, p: Ptr);
-    fn video_receive(d: Ptr, o: *mut Output) -> i32;
-    fn video_audio(d: Ptr, o: *mut Output) -> i32;
-    fn video_rgba_size(o: *const Output) -> i32;
-    fn video_render_rgba(d: Ptr, o: *mut Output, rgba: *mut u8, delay: i64) -> i32;
-    fn video_render_gpu(d: Ptr, o: *mut Output, slot: *mut Ptr, hdr: i32, delay: i64) -> i32;
-}
+
 /// FFmpeg rejected a damaged packet. Fatal errors have a different type.
 #[derive(Debug)]
 pub struct InvalidData;
@@ -126,14 +25,15 @@ impl std::fmt::Display for InvalidData {
     }
 }
 impl std::error::Error for InvalidData {}
+
 fn check(n: i32) -> Result<i32> {
     if n < 0 {
-        if unsafe { video_invalid_data(n) } != 0 {
+        if n == AVERROR_INVALIDDATA {
             return Err(InvalidData.into());
         }
-        let mut buf = [0; 128];
+        let mut buf = [0 as c_char; 128];
         unsafe {
-            av_strerror(n, buf.as_mut_ptr(), buf.len());
+            ffi::av_strerror(n, buf.as_mut_ptr(), buf.len());
             bail!("{}", CStr::from_ptr(buf.as_ptr()).to_string_lossy())
         }
     }
@@ -141,7 +41,7 @@ fn check(n: i32) -> Result<i32> {
 }
 
 pub struct Device {
-    raw: Ptr,
+    raw: NonNull<NativeDevice>,
     handle: u64,
     family: u32,
     // Keep the host instance alive for native device destruction.
@@ -163,8 +63,8 @@ impl Device {
         owner: impl Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
         let (mut handle, mut family) = (0, 0);
-        let raw = unsafe {
-            video_device_new(
+        let raw = NonNull::new(unsafe {
+            ffi::video_device_new(
                 instance,
                 physical,
                 extensions.as_ptr(),
@@ -173,11 +73,8 @@ impl Device {
                 &mut handle,
                 &mut family,
             )
-        };
-        ensure!(
-            !raw.is_null(),
-            "no compatible Vulkan video device or safely synchronized graphics queue"
-        );
+        })
+        .context("no compatible Vulkan video device or safely synchronized graphics queue")?;
         Ok(Arc::new(Self {
             raw,
             handle,
@@ -190,12 +87,12 @@ impl Device {
     /// direct queue, kept live by owner.
     #[cfg(any(windows, target_os = "macos"))]
     pub unsafe fn platform(
-        device: Ptr,
-        queue: Ptr,
+        device: *mut c_void,
+        queue: *mut c_void,
         owner: impl Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
-        let raw = unsafe { video_platform_new(device, queue) };
-        ensure!(!raw.is_null(), "native video initialization failed");
+        let raw = NonNull::new(unsafe { ffi::video_platform_new(device, queue) })
+            .context("native video initialization failed")?;
         Ok(Arc::new(Self {
             raw,
             handle: device as u64,
@@ -207,18 +104,18 @@ impl Device {
     /// The caller must have exclusive access to the host queue.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub unsafe fn wait_idle(&self) -> i32 {
-        unsafe { video_device_wait_idle(self.raw) }
+        unsafe { ffi::video_device_wait_idle(self.raw.as_ptr()) }
     }
     pub fn handle(&self) -> u64 {
         self.handle
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn host_queue(&self) -> u32 {
-        unsafe { video_host_queue(self.raw) }
+        unsafe { ffi::video_host_queue(self.raw.as_ptr()) }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn internally_synchronized(&self) -> bool {
-        unsafe { video_internal_sync(self.raw) != 0 }
+        unsafe { ffi::video_internal_sync(self.raw.as_ptr()) != 0 }
     }
     pub fn family(&self) -> u32 {
         self.family
@@ -226,12 +123,12 @@ impl Device {
 }
 impl Drop for Device {
     fn drop(&mut self) {
-        unsafe { video_device_free(self.raw) }
+        unsafe { ffi::video_device_free(self.raw.as_ptr()) }
     }
 }
 
 struct Slot {
-    raw: Ptr,
+    raw: *mut NativeSlot,
     device: Arc<Device>,
 }
 // Each slot has a single owner or lives in the locked free list.
@@ -239,7 +136,7 @@ unsafe impl Send for Slot {}
 unsafe impl Sync for Slot {}
 impl Drop for Slot {
     fn drop(&mut self) {
-        unsafe { video_slot_free(self.device.raw, self.raw) }
+        unsafe { ffi::video_slot_free(self.device.raw.as_ptr(), self.raw) }
     }
 }
 type Slots = Mutex<Vec<Slot>>;
@@ -289,25 +186,6 @@ pub enum Pixels {
     Gpu(GpuFrame),
     Rgba(Vec<u8>),
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecoderKind {
-    Software,
-    VulkanVideo,
-    Nvdec,
-    Vaapi,
-    D3d11va,
-    VideoToolbox,
-}
-
-/// Original bit depth and FFmpeg colour identifiers, before conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceColor {
-    pub depth: i32,
-    pub primaries: i32,
-    pub transfer: i32,
-    pub matrix: i32,
-    pub range: i32,
-}
 
 /// Decoded output. PTS and duration use microseconds relative to stream start.
 pub struct Frame {
@@ -324,130 +202,28 @@ pub struct Frame {
     pub upload_bytes: u64,
     pub download_bytes: u64,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Video,
-    Audio,
-    Subtitle,
-    Attachment,
-    Chapter,
-    Other,
-}
-impl Kind {
-    fn from_native(kind: i32) -> Self {
-        match kind {
-            0 => Self::Video,
-            1 => Self::Audio,
-            3 => Self::Subtitle,
-            4 => Self::Attachment,
-            100 => Self::Chapter,
-            _ => Self::Other,
-        }
-    }
-}
-#[derive(Debug, Clone)]
-pub struct Track {
-    pub id: i32,
-    pub kind: Kind,
-    pub width: u32,
-    pub height: u32,
-    pub sar_num: i32,
-    pub sar_den: i32,
-    pub rotation: i32,
-    pub depth: i32,
-    pub primaries: i32,
-    pub transfer: i32,
-    pub matrix: i32,
-    pub range: i32,
-    pub start: i64,
-    pub duration: i64,
-    pub bitrate: i64,
-    pub codec: String,
-    pub language: String,
-    pub title: String,
-}
-impl Track {
-    /// Display aspect ratio accounting for sample aspect ratio (SAR) and rotation metadata.
-    pub fn display_aspect(&self) -> Option<f32> {
-        if self.width == 0 || self.height == 0 {
-            return None;
-        }
-        let sar = if self.sar_num > 0 && self.sar_den > 0 {
-            self.sar_num as f32 / self.sar_den as f32
-        } else {
-            1.0
-        };
-        let aspect = (self.width as f32 * sar) / self.height as f32;
-        Some(if self.rotation % 180 != 0 {
-            1.0 / aspect
-        } else {
-            aspect
-        })
-    }
-}
-#[derive(Debug, Clone)]
-pub struct MediaInfo {
-    pub title: String,
-    pub format: String,
-    pub duration: Option<i64>,
-    pub seekable: bool,
-    pub tracks: Vec<Track>,
-    pub chapters: Vec<Track>,
-}
-impl MediaInfo {
-    pub fn first(&self, kind: Kind) -> Option<i32> {
-        self.tracks.iter().find(|t| t.kind == kind).map(|t| t.id)
-    }
-}
-struct SourceHandle(Ptr);
+
+struct SourceHandle(NonNull<NativeSource>);
 // Only the atomic interrupt flag can be accessed by another thread.
 unsafe impl Send for SourceHandle {}
 unsafe impl Sync for SourceHandle {}
 impl Drop for SourceHandle {
     fn drop(&mut self) {
-        unsafe { video_close(self.0) }
+        unsafe { ffi::video_close(self.0.as_ptr()) }
     }
 }
+
 #[derive(Clone)]
 pub struct Interrupt(Weak<SourceHandle>);
 impl Interrupt {
     pub fn set(&self, flag: bool) {
         if let Some(s) = self.0.upgrade() {
-            unsafe { video_abort(s.0, flag as _) }
+            unsafe { ffi::video_abort(s.0.as_ptr(), flag as _) }
         }
     }
 }
-pub struct Source(Arc<SourceHandle>);
-pub struct Packet {
-    raw: Ptr,
-    pub stream: i32,
-    pub size: usize,
-    pub duration: i64,
-    pub key: bool,
-    /// Stream presentation time relative to the source origin, in microseconds.
-    pub pts: Option<i64>,
-}
-impl Packet {
-    /// Byte offset in the input, when reported by the demuxer.
-    pub fn position(&self) -> Option<u64> {
-        u64::try_from(unsafe { video_packet_position(self.raw) }).ok()
-    }
 
-    /// Retain the compressed packet payload without borrowing the demuxer.
-    pub fn try_clone(&self) -> Option<Self> {
-        // SAFETY: av_packet_clone reads a live packet and creates an independently
-        // releasable header sharing the reference-counted compressed data.
-        let raw = unsafe { av_packet_clone(self.raw) };
-        (!raw.is_null()).then(|| Self { raw, ..*self })
-    }
-}
-// Packets move into a single decoder worker.
-unsafe impl Send for Packet {}
-impl Drop for Packet {
-    fn drop(&mut self) {
-        unsafe { video_packet_free(self.raw) }
-    }
-}
+pub struct Source(Arc<SourceHandle>);
 impl Source {
     pub fn open(url: &str) -> Result<Self> {
         Self::open_with_headers(url, None)
@@ -465,115 +241,56 @@ impl Source {
     ) -> Result<Self> {
         let url = CString::new(url)?;
         let headers = headers.map(CString::new).transpose()?;
-        let ptr = unsafe { video_alloc() };
-        ensure!(!ptr.is_null(), "source allocation failed");
+        let ptr =
+            NonNull::new(unsafe { ffi::video_alloc() }).context("source allocation failed")?;
         let s = Self(Arc::new(SourceHandle(ptr)));
         register(s.interrupt());
-        let headers_ptr = headers.as_ref().map_or(std::ptr::null(), |h| h.as_ptr());
-        check(unsafe { video_open(ptr, url.as_ptr(), headers_ptr) }).context("opening input")?;
+        let headers_ptr = headers.as_ref().map_or(ptr::null(), |h| h.as_ptr());
+        check(unsafe { ffi::video_open(ptr.as_ptr(), url.as_ptr(), headers_ptr) })
+            .context("opening input")?;
         Ok(s)
     }
     pub fn interrupt(&self) -> Interrupt {
         Interrupt(Arc::downgrade(&self.0))
     }
     pub fn info(&self) -> MediaInfo {
-        let string = |s: *const c_char| {
-            if s.is_null() {
-                String::new()
-            } else {
-                unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
-            }
-        };
-        let mut i = Info::default();
-        unsafe { video_info(self.0.0, -1, &mut i) };
-        let mut info = MediaInfo {
-            title: string(i.title),
-            format: string(i.name),
-            duration: (i.duration > 0).then_some(i.duration),
-            seekable: i.id != 0,
-            tracks: vec![],
-            chapters: vec![],
-        };
-        for id in 0.. {
-            if unsafe { video_info(self.0.0, id, &mut i) } == 0 {
-                break;
-            }
-            let kind = Kind::from_native(i.kind);
-            let t = Track {
-                id: i.id,
-                kind,
-                width: i.width as _,
-                height: i.height as _,
-                sar_num: i.sar_num,
-                sar_den: i.sar_den,
-                rotation: i.rotation,
-                depth: i.depth,
-                primaries: i.primaries,
-                transfer: i.transfer,
-                matrix: i.matrix,
-                range: i.range,
-                start: i.start,
-                duration: i.duration,
-                bitrate: i.bitrate,
-                codec: string(i.name),
-                language: string(i.language),
-                title: string(i.title),
-            };
-            if kind == Kind::Chapter {
-                info.chapters.push(t)
-            } else {
-                info.tracks.push(t)
-            }
-        }
-        info
+        metadata::build_media_info(self.0.0)
     }
     /// Enable a second live variant until its first random-access packet.
     pub fn enable(&mut self, stream: i32) {
-        unsafe { video_enable(self.0.0, stream) }
+        unsafe { ffi::video_enable(self.0.0.as_ptr(), stream) }
     }
     pub fn select(&mut self, v: i32, a: i32, s: i32) {
-        unsafe { video_select(self.0.0, v, a, s) }
+        unsafe { ffi::video_select(self.0.0.as_ptr(), v, a, s) }
     }
     pub fn reset_io(&mut self) {
-        unsafe { video_reset_io(self.0.0) }
+        unsafe { ffi::video_reset_io(self.0.0.as_ptr()) }
     }
     pub fn seek(&mut self, us: i64) -> Result<()> {
-        check(unsafe { video_seek(self.0.0, us) })?;
+        check(unsafe { ffi::video_seek(self.0.0.as_ptr(), us) })?;
         Ok(())
     }
     /// Seek with a freshly initialized video decoder. Restore active embedded
     /// cues when the local demuxer supports subtitle preroll.
     pub fn seek_video(&mut self, decoder: &mut Decoder, us: i64) -> Result<()> {
         if decoder.sub >= 0 {
-            unsafe { video_preroll(self.0.0, decoder.raw, decoder.sub, us) }
+            unsafe { ffi::video_preroll(self.0.0.as_ptr(), decoder.raw.as_ptr(), decoder.sub, us) }
         }
         self.seek(us)
     }
+    fn read_into(&mut self, raw: &mut AvPacket) -> Result<Option<ffi::RawPacketMeta>> {
+        let mut meta = ffi::RawPacketMeta::default();
+        let got = check(unsafe {
+            ffi::video_read_packet(self.0.0.as_ptr(), raw.as_mut_ptr(), &mut meta)
+        })?;
+        Ok((got != 0).then_some(meta))
+    }
     pub fn read(&mut self) -> Result<Option<Packet>> {
-        let (mut raw, mut size) = (ptr::null_mut(), 0);
-        let (mut duration, mut key, mut pts) = (0, 0, 0);
-        let stream = unsafe {
-            video_read(
-                self.0.0,
-                &mut raw,
-                &mut size,
-                &mut duration,
-                &mut key,
-                &mut pts,
-            )
-        };
-        if stream == 0 {
+        let mut raw = AvPacket::alloc()?;
+        let Some(meta) = self.read_into(&mut raw)? else {
             return Ok(None);
-        }
-        check(stream)?;
-        Ok(Some(Packet {
-            raw,
-            stream: stream - 1,
-            size: size as usize,
-            duration,
-            key: key != 0,
-            pts: (pts != i64::MIN).then_some(pts),
-        }))
+        };
+        Ok(Some(Packet::from_raw(raw, meta)))
     }
     pub fn video(&self, id: i32, subtitle: i32, device: Option<Arc<Device>>) -> Result<Decoder> {
         self.decoder(id, subtitle, device, None, None, 0)
@@ -608,10 +325,12 @@ impl Source {
             .first(Kind::Subtitle)
             .context("no subtitle stream")?;
         let mut d = self.decoder(id, track, device, None, Some(&subs), 0)?;
-        while let Some(p) = subs.read()? {
-            if p.stream == track {
-                unsafe { video_sub(d.raw, p.raw) }
+        let mut raw = AvPacket::alloc()?;
+        while let Some(meta) = subs.read_into(&mut raw)? {
+            if meta.stream == track {
+                unsafe { ffi::video_sub(d.raw.as_ptr(), raw.as_mut_ptr()) };
             }
+            raw.unref();
         }
         d.sub = -1;
         Ok(d)
@@ -620,13 +339,8 @@ impl Source {
         ensure!(rate > 0 && channels > 0, "invalid output format");
         self.decoder(id, -1, None, Some((rate, channels)), None, 0)
     }
-    // Stream IDs index the demuxer's stream table. Validate just the requested
-    // entry without materializing track strings and chapters for every decoder.
     fn has_track(&self, id: i32, kind: Kind) -> bool {
-        let mut info = Info::default();
-        id >= 0
-            && unsafe { video_info(self.0.0, id, &mut info) } != 0
-            && Kind::from_native(info.kind) == kind
+        metadata::has_track(self.0.0, id, kind)
     }
     fn decoder(
         &self,
@@ -644,19 +358,19 @@ impl Source {
             sub < 0 || sidecar.unwrap_or(self).has_track(sub, Kind::Subtitle),
             "invalid subtitle track"
         );
-        let raw = unsafe {
-            video_decoder(
-                self.0.0,
+        let raw = NonNull::new(unsafe {
+            ffi::video_decoder(
+                self.0.0.as_ptr(),
                 id,
                 sub,
-                device.as_ref().map_or(ptr::null_mut(), |d| d.raw),
+                device.as_ref().map_or(ptr::null_mut(), |d| d.raw.as_ptr()),
                 rate as _,
                 channels as _,
-                sidecar.map_or(ptr::null_mut(), |s| s.0.0),
+                sidecar.map_or(ptr::null_mut(), |s| s.0.0.as_ptr()),
                 thumbnail_threads.into(),
             )
-        };
-        ensure!(!raw.is_null(), "cannot initialize decoder for stream {id}");
+        })
+        .with_context(|| format!("cannot initialize decoder for stream {id}"))?;
         Ok(Decoder {
             raw,
             device,
@@ -669,6 +383,7 @@ impl Source {
         })
     }
 }
+
 /// Single-owner decoder with one retained picture and one lookahead picture.
 pub struct ThumbnailVideo {
     decoder: Decoder,
@@ -692,7 +407,7 @@ impl ThumbnailVideo {
         self.held = Some(self.decoder.out);
         self.decoder.valid = false;
         // SAFETY: only thumbnail_video constructs this type, with both frames allocated.
-        unsafe { video_swap_picture(self.decoder.raw) };
+        unsafe { ffi::video_swap_picture(self.decoder.raw.as_ptr()) };
         Ok(())
     }
     /// Render the held picture without consuming the lookahead or copying input pixels.
@@ -701,9 +416,9 @@ impl ThumbnailVideo {
         let held = self.held.context("no held picture")?;
         let next = std::mem::replace(&mut d.out, held);
         let valid = std::mem::replace(&mut d.valid, true);
-        unsafe { video_swap_picture(d.raw) };
+        unsafe { ffi::video_swap_picture(d.raw.as_ptr()) };
         let result = d.render_at(false, 0, Some(size));
-        unsafe { video_swap_picture(d.raw) };
+        unsafe { ffi::video_swap_picture(d.raw.as_ptr()) };
         d.out = next;
         d.valid = valid;
         result
@@ -711,7 +426,7 @@ impl ThumbnailVideo {
 }
 
 pub struct Decoder {
-    raw: Ptr,
+    raw: NonNull<NativeDecoder>,
     device: Option<Arc<Device>>,
     pool: Arc<Slots>,
     out: Output,
@@ -724,35 +439,37 @@ pub struct Decoder {
 unsafe impl Send for Decoder {}
 impl Drop for Decoder {
     fn drop(&mut self) {
-        unsafe { video_decoder_free(self.raw) }
+        unsafe { ffi::video_decoder_free(self.raw.as_ptr()) }
     }
 }
 impl Decoder {
     pub fn flush(&mut self, flush_subs: bool) {
         self.valid = false;
-        unsafe { video_decoder_flush(self.raw, i32::from(flush_subs)) }
+        unsafe { ffi::video_decoder_flush(self.raw.as_ptr(), i32::from(flush_subs)) }
     }
     pub fn send(&mut self, pkt: Option<&mut Packet>) -> Result<()> {
-        if let Some(p) = &pkt {
+        if let Some(p) = pkt {
             if p.stream == self.sub {
-                unsafe { video_sub(self.raw, p.raw) };
+                unsafe { ffi::video_sub(self.raw.as_ptr(), p.as_mut_ptr()) };
                 return Ok(());
             }
             ensure!(p.stream == self.stream, "wrong decoder");
+            check(unsafe { ffi::video_send(self.raw.as_ptr(), p.as_mut_ptr()) })?;
+        } else {
+            check(unsafe { ffi::video_send(self.raw.as_ptr(), ptr::null_mut()) })?;
         }
-        check(unsafe { video_send(self.raw, pkt.map_or(ptr::null_mut(), |p| p.raw)) })?;
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Option<i64>> {
         self.valid = false;
         self.out = Output::default();
-        self.valid = check(unsafe { video_receive(self.raw, &mut self.out) })? != 0;
+        self.valid = check(unsafe { ffi::video_receive(self.raw.as_ptr(), &mut self.out) })? != 0;
         Ok(self.valid.then_some(self.out.pts))
     }
     pub fn audio(&mut self) -> Result<(i64, Vec<f32>)> {
         ensure!(self.valid && self.audio, "no audio frame");
         self.valid = false;
-        check(unsafe { video_audio(self.raw, &mut self.out) })?;
+        check(unsafe { ffi::video_audio(self.raw.as_ptr(), &mut self.out) })?;
         let data = unsafe {
             std::slice::from_raw_parts(self.out.pixels.cast::<f32>(), self.out.samples as usize)
         };
@@ -774,14 +491,7 @@ impl Decoder {
             o.width = w as i32;
             o.height = h as i32;
         }
-        let decoder = match o.decoder {
-            1 => DecoderKind::VulkanVideo,
-            2 => DecoderKind::Nvdec,
-            3 => DecoderKind::Vaapi,
-            4 => DecoderKind::D3d11va,
-            5 => DecoderKind::VideoToolbox,
-            _ => DecoderKind::Software,
-        };
+        let decoder = DecoderKind::from_native(o.decoder);
         let source_color = SourceColor {
             depth: o.depth,
             primaries: o.primaries,
@@ -808,7 +518,10 @@ impl Decoder {
                 raw: ptr::null_mut(),
                 device: device.clone(),
             });
-            if unsafe { video_render_gpu(self.raw, o, &mut slot.raw, hdr as _, delay) } >= 0 {
+            if unsafe {
+                ffi::video_render_gpu(self.raw.as_ptr(), o, &mut slot.raw, hdr as _, delay)
+            } >= 0
+            {
                 out.pixels = Pixels::Gpu(GpuFrame {
                     slot: Some(slot),
                     pool: Arc::downgrade(&self.pool),
@@ -824,7 +537,7 @@ impl Decoder {
                 return Ok(out);
             }
         }
-        let len = check(unsafe { video_rgba_size(o) })? as usize;
+        let len = check(unsafe { ffi::video_rgba_size(o) })? as usize;
         // Leave padding for SIMD stores at the end of the last row.
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(len + 64)?;
@@ -832,7 +545,12 @@ impl Decoder {
         // The native renderer retains no pointer and only succeeds after
         // sws_scale writes every row. Never expose the trailing padding.
         unsafe {
-            check(video_render_rgba(self.raw, o, rgba.as_mut_ptr(), delay))?;
+            check(ffi::video_render_rgba(
+                self.raw.as_ptr(),
+                o,
+                rgba.as_mut_ptr(),
+                delay,
+            ))?;
             rgba.set_len(len);
         }
         out.download_bytes = o.download_bytes;
@@ -848,4 +566,36 @@ pub fn validate_size(w: u32, h: u32) -> Result<()> {
         "output dimensions must be in 1..=16384"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn averror_invaliddata_matches_ffmpeg_runtime() {
+        let mut buf = [0 as c_char; 128];
+        let rc = unsafe { ffi::av_strerror(AVERROR_INVALIDDATA, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(rc, 0, "FFmpeg should recognize AVERROR_INVALIDDATA");
+        let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+        assert!(
+            msg.to_ascii_lowercase().contains("invalid data"),
+            "unexpected av_strerror output: {msg}"
+        );
+        let err = check(AVERROR_INVALIDDATA).unwrap_err();
+        assert!(err.is::<InvalidData>());
+    }
+
+    #[test]
+    fn packet_layout_and_niche_optimization() {
+        eprintln!(
+            "size_of::<Packet>() = {}, size_of::<Option<Packet>>() = {}",
+            std::mem::size_of::<Packet>(),
+            std::mem::size_of::<Option<Packet>>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<Packet>>(),
+            std::mem::size_of::<Packet>()
+        );
+    }
 }

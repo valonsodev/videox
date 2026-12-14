@@ -89,13 +89,14 @@ int main(void) {
     test_overlay_recovery();
     test_rgba_output();
     Source source = {0};
-    AVPacket *packet = NULL;
-    int size, key;
-    int64_t duration, pts;
+    AVPacket *packet = av_packet_alloc();
+    assert(packet);
+    PacketMeta meta = {0};
     read_result = AVERROR(EPERM);
-    assert(video_read(&source, &packet, &size, &duration, &key, &pts) == AVERROR(EPERM));
+    assert(video_read_packet(&source, packet, &meta) == AVERROR(EPERM));
     read_result = AVERROR_EOF;
-    assert(video_read(&source, &packet, &size, &duration, &key, &pts) == 0);
+    assert(video_read_packet(&source, packet, &meta) == 0);
+    av_packet_free(&packet);
 
     AVRational ts = {1, 90000};
     assert(subtitle_pts(AV_NOPTS_VALUE, AV_NOPTS_VALUE, ts, 500000, 1200000) == 1200000);
