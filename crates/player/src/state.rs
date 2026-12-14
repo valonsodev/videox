@@ -7,7 +7,7 @@
 //! time. Everything here is pure so transitions can be tested without decoders.
 
 use std::time::Instant;
-use wgpu_video_core::delta;
+use videox_core::delta;
 
 /// User intent. A frame step is only pending while paused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

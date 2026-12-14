@@ -115,7 +115,7 @@ track_id!(
 /// [`ThumbnailDecoder::open`](crate::thumbnail::ThumbnailDecoder::open).
 ///
 /// ```no_run
-/// use wgpu_video::{MediaInfoExt, Player};
+/// use videox::{MediaInfoExt, Player};
 ///
 /// let mut player = Player::open("movie.mkv")?;
 /// let english = player
@@ -124,7 +124,7 @@ track_id!(
 ///     .find(|(_, track)| track.language == "eng")
 ///     .map(|(id, _)| id);
 /// player.select_audio(english)?;
-/// # Ok::<(), wgpu_video::Error>(())
+/// # Ok::<(), videox::Error>(())
 /// ```
 pub trait MediaInfoExt {
     /// Tracks of one kind in container order.
@@ -168,7 +168,7 @@ impl MediaInfoExt for MediaInfo {
 /// The streams decoded by a [`Player`](crate::Player). `None` disables a track.
 ///
 /// ```
-/// # use wgpu_video::{Selection, VideoTrackId};
+/// # use videox::{Selection, VideoTrackId};
 /// let selection = Selection::new(VideoTrackId::from_index(0));
 /// assert_eq!(selection.audio, None);
 /// let muted = Selection { subtitle: None, ..selection };

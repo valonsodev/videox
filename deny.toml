@@ -1,4 +1,4 @@
-# cargo-deny configuration for wgpu-video.
+# cargo-deny configuration for videox.
 # Run locally with: cargo deny --locked --all-features check
 
 [graph]
@@ -28,7 +28,7 @@ allow = [
 ]
 
 [bans]
-# wgpu-video-wgpu exposes additive wgpu30 and wgpu31 features, which
+# videox-wgpu exposes additive wgpu30 and wgpu31 features, which
 # intentionally resolve two major versions of wgpu/naga and a few transitive
 # crates when --all-features is checked. Keep duplicates visible as warnings.
 multiple-versions = "warn"

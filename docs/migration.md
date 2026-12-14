@@ -2,21 +2,27 @@
 
 These examples show how to update code that used the earlier API. The snippets use `player: &mut Player` and `output: &Output` where needed. Code using `?` can run inside a function returning `anyhow::Result<()>`.
 
+## Moving from wgpu-video to videox
+
+Change the Git URL to `https://github.com/valonsodev/videox.git`. Replace the `wgpu-video` prefix in Cargo dependencies with `videox` and the `wgpu_video` prefix in Rust imports with `videox`. For example, `wgpu_video_wgpu::wgpu31` becomes `videox_wgpu::wgpu31`.
+
+Rename `WGPU_VIDEO_QUEUE` to `VIDEOX_QUEUE` and `WGPU_VIDEO_DECODER` to `VIDEOX_DECODER` in launch scripts and environment settings. Their values are unchanged.
+
 ## Bridge crate and imports
 
-The workspace replaced `wgpu-video-gpu`, `wgpu-video-wgpu30`, and `wgpu-video-wgpu31` with one bridge crate named `wgpu-video-wgpu`. It has no default features. Enable `wgpu30`, `wgpu31`, or both, then import from the matching version module. `Device`, `FrameLease`, `GpuFrame`, and `Pixels` are re-exported directly from `wgpu-video`.
+The workspace replaced `wgpu-video-gpu`, `wgpu-video-wgpu30`, and `wgpu-video-wgpu31` with one bridge crate named `videox-wgpu`. It has no default features. Enable `wgpu30`, `wgpu31`, or both, then import from the matching version module. `Device`, `FrameLease`, `GpuFrame`, and `Pixels` are re-exported directly from `videox`.
 
 ```toml
 [dependencies]
 anyhow = "1"
-wgpu-video = { git = "https://github.com/valonsodev/wgpu-video.git" }
-wgpu-video-wgpu = { git = "https://github.com/valonsodev/wgpu-video.git", features = ["wgpu31"] }
+videox = { git = "https://github.com/valonsodev/videox.git" }
+videox-wgpu = { git = "https://github.com/valonsodev/videox.git", features = ["wgpu31"] }
 # Only needed for the low-level decoder examples
-wgpu-video-native = { git = "https://github.com/valonsodev/wgpu-video.git" }
+videox-native = { git = "https://github.com/valonsodev/videox.git" }
 ```
 
 ```rust
-use wgpu_video_wgpu::wgpu31::{Blitter, Output, wgpu};
+use videox_wgpu::wgpu31::{Blitter, Output, wgpu};
 ```
 
 For `wgpu` 30, change `wgpu31` to `wgpu30` in both the manifest and the import path. When a workspace uses both versions, enable both features and import each version from its own module.
@@ -27,7 +33,7 @@ For `wgpu` 30, change `wgpu31` to `wgpu30` in both the manifest and the import p
 
 ```rust
 use std::path::Path;
-use wgpu_video::{Headers, Player};
+use videox::{Headers, Player};
 
 let local = Player::open(Path::new("clip:01.mkv"))?;
 
@@ -48,7 +54,7 @@ External subtitles moved from `Player::external_subtitles(Option<String>)` to th
 Raw `i32` stream indices and `-1` sentinels in `Selection`, `Quality`, `Event::QualityChanged`, and `Player::variants` were replaced by `VideoTrackId`, `AudioTrackId`, and `SubtitleTrackId`. Import `MediaInfoExt` to list tracks by kind. `Selection` holds a required `video` ID and `Option` fields for `audio` and `subtitle`, where `None` disables the track. `Quality::Track(i32)` became `Quality::Fixed(VideoTrackId)`, and `variants()` now returns `Vec<Variant>` with typed `track` and `u64` `bitrate` fields.
 
 ```rust
-use wgpu_video::{MediaInfoExt, Quality};
+use videox::{MediaInfoExt, Quality};
 
 let second_audio = player.info().audio_tracks().nth(1).map(|(id, _)| id);
 player.select_audio(second_audio)?;
@@ -63,14 +69,14 @@ Use `Player::select_video` to switch video tracks directly, or edit the `Selecti
 
 ## Typed errors and non-exhaustive enums
 
-`Player` and `wgpu_video::thumbnail` methods now return `Result<_, wgpu_video::Error>` where earlier code returned `anyhow::Error`. FFmpeg, GPU, and I/O failures sit inside `MediaError`, which keeps the cause chain and exposes `is_invalid_data()`.
+`Player` and `videox::thumbnail` methods now return `Result<_, videox::Error>` where earlier code returned `anyhow::Error`. FFmpeg, GPU, and I/O failures sit inside `MediaError`, which keeps the cause chain and exposes `is_invalid_data()`.
 
 `Path` was renamed to `DecodePath`, `Event::Path` became `Event::DecodePath`, and `Event::Error(String)` became `Event::Error(PlaybackError)`. `PlaybackError` distinguishes `Setup`, `Input`, `Video`, and `WorkerStopped` failures while preserving the underlying `MediaError`.
 
 `Error`, `PlaybackError`, `Event`, `PlaybackStats`, `DecodePath`, `Quality`, `Variant`, `Precision`, `Size`, `ThumbnailRequest`, `ThumbnailStats`, `ThumbnailKey`, and `ThumbnailResult` are now `#[non_exhaustive]`. Add a wildcard arm when matching them and use builders or constructors to create requests.
 
 ```rust
-use wgpu_video::{Event, PlaybackError};
+use videox::{Event, PlaybackError};
 
 while let Some(event) = player.event() {
     match event {
@@ -95,7 +101,7 @@ while let Some(event) = player.event() {
 
 ```rust
 use std::time::Duration;
-use wgpu_video::{SubtitleDelay, Timestamp};
+use videox::{SubtitleDelay, Timestamp};
 
 player.seek(Duration::from_secs(10))?;
 player.seek(Timestamp::from_millis(12_500))?;
@@ -113,7 +119,7 @@ Pending playback restarts from rapid seeks or reconfigurations are now coalesced
 
 ```rust
 use std::{num::NonZeroU16, time::Duration};
-use wgpu_video::thumbnail::{ThumbnailDecoder, ThumbnailRequest};
+use videox::thumbnail::{ThumbnailDecoder, ThumbnailRequest};
 
 let mut decoder = ThumbnailDecoder::builder("movie.mkv")
     .threads(NonZeroU16::MIN)
@@ -124,7 +130,7 @@ let frame = decoder.extract(ThumbnailRequest::at(Duration::from_secs(5)).accurat
 
 ## Native decoder split, `Packet::stream()`, and immutable `send`
 
-Applications using `wgpu-video-native` directly have four API changes.
+Applications using `videox-native` directly have four API changes.
 
 1. The generic `Decoder` type was split into `VideoDecoder`, `AudioDecoder`, and `ThumbnailVideo`. `Source::video` and `Source::with_subtitles` return `VideoDecoder`. `Source::audio` returns `AudioDecoder`. `Source::thumbnail_video` returns `ThumbnailVideo`. `Source::seek_video` takes `&mut VideoDecoder` and rejects decoders opened from another `Source`.
 2. `Packet.stream` is now private. Read it through `packet.stream()`. Every packet carries its source origin, and decoders reject packets from another source or stream.
@@ -132,7 +138,7 @@ Applications using `wgpu-video-native` directly have four API changes.
 4. `AudioDecoder::receive()` returns `Result<Option<(i64, Vec<f32>)>>` directly, removing the separate `audio()` method. `VideoDecoder::flush()` and `AudioDecoder::flush()` take no boolean parameter. `VideoDecoder::flush()` discards embedded subtitle cues and retains cues loaded from a sidecar file.
 
 ```rust
-use wgpu_video_native::{Kind, Source};
+use videox_native::{Kind, Source};
 
 let mut source = Source::open("movie.mkv")?;
 let info = source.info();

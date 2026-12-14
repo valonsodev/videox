@@ -43,7 +43,7 @@ jobs:
       - name: Run Clippy
         run: |
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-          cargo clippy --locked -p wgpu-video-wgpu --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p videox-wgpu --no-default-features --all-targets -- -D warnings
 
       - name: Check feature matrix and player independence
         run: cargo xtask features
@@ -145,9 +145,9 @@ jobs:
         run: |
           export PATH="/ucrt64/bin:$(cygpath -u "$(rustc --print target-libdir)"):$PATH"
           cargo test --locked --workspace --all-features
-          cargo test --locked -p wgpu-video-wgpu --no-default-features --lib
-          cargo test --locked -p wgpu-video-wgpu --no-default-features --features wgpu30 --lib
-          cargo test --locked -p wgpu-video-wgpu --no-default-features --features wgpu31 --lib
+          cargo test --locked -p videox-wgpu --no-default-features --lib
+          cargo test --locked -p videox-wgpu --no-default-features --features wgpu30 --lib
+          cargo test --locked -p videox-wgpu --no-default-features --features wgpu31 --lib
 
       - name: Diagnose Windows DLL resolution on failure
         if: failure()

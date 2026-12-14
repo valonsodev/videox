@@ -27,7 +27,7 @@ unsafe fn import<A: wgpu::hal::Api>(
 unsafe fn dx_texture(
     resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     desc: &wgpu::TextureDescriptor<'_>,
-    frame: wgpu_video::GpuFrame,
+    frame: videox::GpuFrame,
 ) -> wgpu::hal::dx12::Texture {
     // SAFETY: Caller guarantees `resource` is a valid D3D12 texture matching `desc`.
     // Moving `frame` into the HAL drop callback keeps the slot out of the decoder's

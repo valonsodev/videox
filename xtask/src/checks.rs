@@ -7,17 +7,12 @@ use std::process::Stdio;
 const HOST_CRATES: &[&str] = &["egui", "wgpu", "winit", "zgui", "iced", "gpui", "bevy"];
 
 /// Check feature combinations, including the additive `wgpu30` and `wgpu31`
-/// features on wgpu-video-wgpu, and that wgpu-video depends on no host UI or
-/// wgpu crate. Runs the wgpu-video-wgpu unit tests unless `check_only`.
+/// features on videox-wgpu, and that videox depends on no host UI or
+/// wgpu crate. Runs the videox-wgpu unit tests unless `check_only`.
 pub fn features(check_only: bool) -> Result<()> {
-    eprintln!("==> Checking wgpu-video independence (no UI or wgpu crates)");
+    eprintln!("==> Checking videox independence (no UI or wgpu crates)");
     let tree = read(cargo(&[
-        "tree",
-        "--locked",
-        "-p",
-        "wgpu-video",
-        "--prefix",
-        "none",
+        "tree", "--locked", "-p", "videox", "--prefix", "none",
     ]))?;
     let leaked: Vec<&str> = tree
         .lines()
@@ -28,13 +23,13 @@ pub fn features(check_only: bool) -> Result<()> {
         .collect();
     if !leaked.is_empty() {
         bail!(
-            "wgpu-video unexpectedly depends on a host UI or wgpu crate:\n{}",
+            "videox unexpectedly depends on a host UI or wgpu crate:\n{}",
             leaked.join("\n")
         );
     }
 
     eprintln!("==> Checking core, native and player crates");
-    for pkg in ["wgpu-video-core", "wgpu-video-native", "wgpu-video"] {
+    for pkg in ["videox-core", "videox-native", "videox"] {
         run(cargo(&[
             "check",
             "--locked",
@@ -46,8 +41,8 @@ pub fn features(check_only: bool) -> Result<()> {
         run(cargo(&["check", "--locked", "-p", pkg, "--all-targets"]))?;
     }
 
-    eprintln!("==> Checking the wgpu-video-wgpu additive feature matrix");
-    let wgpu = ["--locked", "-p", "wgpu-video-wgpu"];
+    eprintln!("==> Checking the videox-wgpu additive feature matrix");
+    let wgpu = ["--locked", "-p", "videox-wgpu"];
     let check = |extra: &[&str]| run(cargo(&[&["check"], &wgpu[..], extra].concat()));
     check(&["--no-default-features", "--all-targets"])?;
     check(&[
@@ -71,7 +66,7 @@ pub fn features(check_only: bool) -> Result<()> {
     check(&["--all-features", "--all-targets"])?;
 
     if !check_only {
-        eprintln!("==> Running wgpu-video-wgpu unit tests across feature combinations");
+        eprintln!("==> Running videox-wgpu unit tests across feature combinations");
         let test = |extra: &[&str]| run(cargo(&[&["test"], &wgpu[..], extra, &["--lib"]].concat()));
         test(&["--no-default-features"])?;
         test(&["--no-default-features", "--features", "wgpu30"])?;
@@ -84,10 +79,10 @@ pub fn features(check_only: bool) -> Result<()> {
 
 /// Crate names and manifests that a release tag must contain.
 const CRATES: &[(&str, &str)] = &[
-    ("wgpu-video-core", "crates/core/Cargo.toml"),
-    ("wgpu-video-native", "crates/native/Cargo.toml"),
-    ("wgpu-video", "crates/player/Cargo.toml"),
-    ("wgpu-video-wgpu", "crates/wgpu/Cargo.toml"),
+    ("videox-core", "crates/core/Cargo.toml"),
+    ("videox-native", "crates/native/Cargo.toml"),
+    ("videox", "crates/player/Cargo.toml"),
+    ("videox-wgpu", "crates/wgpu/Cargo.toml"),
 ];
 
 /// Run cargo-semver-checks against crates.io or the newest `v*.*.*` tag. Before
@@ -123,8 +118,8 @@ pub fn semver(strict: bool) -> Result<()> {
             skipped += 1;
             continue;
         };
-        // wgpu-video-wgpu has no default features: check each additive feature and their union.
-        let feature_sets: &[&[&str]] = if pkg == "wgpu-video-wgpu" {
+        // videox-wgpu has no default features: check each additive feature and their union.
+        let feature_sets: &[&[&str]] = if pkg == "videox-wgpu" {
             &[
                 &["--only-explicit-features", "--features", "wgpu30"],
                 &["--only-explicit-features", "--features", "wgpu31"],

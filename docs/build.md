@@ -25,7 +25,7 @@ cargo xtask network
 # Linux with AddressSanitizer and UndefinedBehaviorSanitizer
 cargo xtask native-test
 # With an active audio output, simulate device loss and check recovery
-VIDEO_TEST_AUDIO=1 cargo test -p wgpu-video recover_audio_device -- --ignored
+VIDEO_TEST_AUDIO=1 cargo test -p videox recover_audio_device -- --ignored
 ```
 
 To check packaged archives locally without reusing an older archive of the same version from Cargo's temporary registry, pass a fresh temporary target directory.
@@ -38,18 +38,18 @@ cargo package --locked --workspace --exclude xtask --all-features --target-dir "
 
 On Linux Vulkan, two environment variables override the default device and decoder policies.
 
-`WGPU_VIDEO_QUEUE=shared` forces the host and media renderer onto queue index 0 with `VK_KHR_internally_synchronized_queues`. Leaving it unset uses `Auto`, which prefers two queues on a graphics and compute family and falls back to a shared queue only when the family exposes a single queue.
+`VIDEOX_QUEUE=shared` forces the host and media renderer onto queue index 0 with `VK_KHR_internally_synchronized_queues`. Leaving it unset uses `Auto`, which prefers two queues on a graphics and compute family and falls back to a shared queue only when the family exposes a single queue.
 
-`WGPU_VIDEO_DECODER=software` forces software decoding on Linux Vulkan. Leaving it unset selects NVDEC on NVIDIA, or Vulkan Video on other adapters when both device extensions and a video decode queue support the stream codec (H.264, HEVC, AV1, or VP9), falling back to VA-API. Setting any other value bypasses Vulkan Video and uses NVDEC on NVIDIA or VA-API on other adapters.
+`VIDEOX_DECODER=software` forces software decoding on Linux Vulkan. Leaving it unset selects NVDEC on NVIDIA, or Vulkan Video on other adapters when both device extensions and a video decode queue support the stream codec (H.264, HEVC, AV1, or VP9), falling back to VA-API. Setting any other value bypasses Vulkan Video and uses NVDEC on NVIDIA or VA-API on other adapters.
 
 ## GPU probes
 
-The `probe30` and `probe31` examples in `wgpu-video-wgpu` require hardware decoding with zero host pixel transfers (`download_bytes == 0` and `upload_bytes == 0`). They import rendered textures, retain an earlier texture across later decode work, and read a small compute aggregate to confirm non-empty output. Set `VIDEO_HDR=1` to probe BT.2100 PQ HDR output, `VIDEO_THUMBNAILS=1` to probe GPU thumbnail imports, or `VIDEO_STRESS=1` on Linux to test concurrent players across `vkDeviceWaitIdle`.
+The `probe30` and `probe31` examples in `videox-wgpu` require hardware decoding with zero host pixel transfers (`download_bytes == 0` and `upload_bytes == 0`). They import rendered textures, retain an earlier texture across later decode work, and read a small compute aggregate to confirm non-empty output. Set `VIDEO_HDR=1` to probe BT.2100 PQ HDR output, `VIDEO_THUMBNAILS=1` to probe GPU thumbnail imports, or `VIDEO_STRESS=1` on Linux to test concurrent players across `vkDeviceWaitIdle`.
 
 ```sh
-cargo run -p wgpu-video-wgpu --features wgpu30 --example probe30 -- fixtures/main10.mkv
-cargo run -p wgpu-video-wgpu --features wgpu31 --example probe31 -- fixtures/main10.mkv
-VIDEO_HDR=1 cargo run -p wgpu-video-wgpu --features wgpu31 --example probe31 -- fixtures/hdr.mkv
+cargo run -p videox-wgpu --features wgpu30 --example probe30 -- fixtures/main10.mkv
+cargo run -p videox-wgpu --features wgpu31 --example probe31 -- fixtures/main10.mkv
+VIDEO_HDR=1 cargo run -p videox-wgpu --features wgpu31 --example probe31 -- fixtures/hdr.mkv
 ```
 
 The xtask runs both probes across every mode and checks the results. Run `cargo xtask fixtures` first, and keep the default 4K `main10.mkv` for a realistic load. Logs go to `target/xtask/`.

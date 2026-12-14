@@ -1,4 +1,4 @@
-//! Development tasks for wgpu-video. Run `cargo xtask help` for the list.
+//! Development tasks for videox. Run `cargo xtask help` for the list.
 
 mod checks;
 mod fixtures;
@@ -25,7 +25,7 @@ Fixtures:
 
 Checks:
   features [--check-only]
-                         Check crate feature combinations and that wgpu-video
+                         Check crate feature combinations and that videox
                          stays free of UI and wgpu dependencies.
   semver [--strict-baseline]
                          Run cargo-semver-checks against a published release

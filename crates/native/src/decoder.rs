@@ -12,29 +12,29 @@
 //! The shared implementation and the removed generic decoder are not public.
 //!
 //! ```compile_fail,E0432
-//! use wgpu_video_native::Decoder;
+//! use videox_native::Decoder;
 //! ```
 //!
 //! ```compile_fail,E0603
-//! let _ = std::mem::size_of::<wgpu_video_native::decoder::Codec>();
+//! let _ = std::mem::size_of::<videox_native::decoder::Codec>();
 //! ```
 //!
 //! Audio decoders cannot render, seek with a video decoder, or accept subtitles.
 //!
 //! ```compile_fail,E0599
-//! fn render(audio: &mut wgpu_video_native::AudioDecoder) {
+//! fn render(audio: &mut videox_native::AudioDecoder) {
 //!     let _ = audio.render(false, 0);
 //! }
 //! ```
 //!
 //! ```compile_fail,E0308
-//! fn seek(source: &mut wgpu_video_native::Source, audio: &mut wgpu_video_native::AudioDecoder) {
+//! fn seek(source: &mut videox_native::Source, audio: &mut videox_native::AudioDecoder) {
 //!     let _ = source.seek_video(audio, 0);
 //! }
 //! ```
 //!
 //! ```compile_fail,E0599
-//! fn subtitle(audio: &mut wgpu_video_native::AudioDecoder, packet: &wgpu_video_native::Packet) {
+//! fn subtitle(audio: &mut videox_native::AudioDecoder, packet: &videox_native::Packet) {
 //!     let _ = audio.send_subtitle(packet);
 //! }
 //! ```
@@ -42,19 +42,19 @@
 //! Video and thumbnail decoders never yield audio samples.
 //!
 //! ```compile_fail,E0308
-//! fn samples(video: &mut wgpu_video_native::VideoDecoder) {
+//! fn samples(video: &mut videox_native::VideoDecoder) {
 //!     let _: Option<(i64, Vec<f32>)> = video.receive().unwrap();
 //! }
 //! ```
 //!
 //! ```compile_fail,E0599
-//! fn samples(video: &mut wgpu_video_native::VideoDecoder) {
+//! fn samples(video: &mut videox_native::VideoDecoder) {
 //!     let _ = video.audio();
 //! }
 //! ```
 //!
 //! ```compile_fail,E0308
-//! fn seek(source: &mut wgpu_video_native::Source, thumb: &mut wgpu_video_native::ThumbnailVideo) {
+//! fn seek(source: &mut videox_native::Source, thumb: &mut videox_native::ThumbnailVideo) {
 //!     let _ = source.seek_video(thumb, 0);
 //! }
 //! ```
@@ -62,14 +62,14 @@
 //! Constructors return the typed decoder for their media kind.
 //!
 //! ```compile_fail,E0308
-//! fn open(source: &wgpu_video_native::Source) {
-//!     let _: wgpu_video_native::VideoDecoder = source.audio(1, 48_000, 2).unwrap();
+//! fn open(source: &videox_native::Source) {
+//!     let _: videox_native::VideoDecoder = source.audio(1, 48_000, 2).unwrap();
 //! }
 //! ```
 //!
 //! ```compile_fail,E0308
-//! fn open(source: &wgpu_video_native::Source) {
-//!     let _: wgpu_video_native::AudioDecoder = source.video(0, -1, None).unwrap();
+//! fn open(source: &videox_native::Source) {
+//!     let _: videox_native::AudioDecoder = source.video(0, -1, None).unwrap();
 //! }
 //! ```
 
@@ -498,7 +498,7 @@ enum Subtitles {
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
-/// assert_sync::<wgpu_video_native::VideoDecoder>();
+/// assert_sync::<videox_native::VideoDecoder>();
 /// ```
 pub struct VideoDecoder {
     codec: Codec,
@@ -559,7 +559,7 @@ impl VideoDecoder {
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
-/// assert_sync::<wgpu_video_native::AudioDecoder>();
+/// assert_sync::<videox_native::AudioDecoder>();
 /// ```
 pub struct AudioDecoder {
     codec: Codec,
@@ -588,7 +588,7 @@ impl AudioDecoder {
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
-/// assert_sync::<wgpu_video_native::ThumbnailVideo>();
+/// assert_sync::<videox_native::ThumbnailVideo>();
 /// ```
 pub struct ThumbnailVideo {
     decoder: Codec,

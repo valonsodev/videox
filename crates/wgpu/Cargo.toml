@@ -1,19 +1,19 @@
 [package]
-name = "wgpu-video-wgpu"
+name = "videox-wgpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Texture import and presentation for wgpu-video with wgpu"
+description = "Texture import and presentation for videox with wgpu"
 
 [features]
 default = []
-wgpu30 = ["dep:wgpu30", "dep:anyhow", "dep:wgpu-video", "dep:ash", "dep:windows", "dep:objc2", "dep:objc2-metal", "dep:pollster"]
-wgpu31 = ["dep:wgpu31", "dep:anyhow", "dep:wgpu-video", "dep:ash", "dep:windows", "dep:objc2", "dep:objc2-metal", "dep:pollster"]
+wgpu30 = ["dep:wgpu30", "dep:anyhow", "dep:videox", "dep:ash", "dep:windows", "dep:objc2", "dep:objc2-metal", "dep:pollster"]
+wgpu31 = ["dep:wgpu31", "dep:anyhow", "dep:videox", "dep:ash", "dep:windows", "dep:objc2", "dep:objc2-metal", "dep:pollster"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
-wgpu-video = { workspace = true, optional = true }
+videox = { workspace = true, optional = true }
 wgpu30 = { package = "wgpu", version = "30", optional = true, default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"] }
 wgpu31 = { package = "wgpu", version = "31", optional = true, default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"] }
 

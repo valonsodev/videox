@@ -1,10 +1,10 @@
 [package]
-name = "wgpu-video-native"
+name = "videox-native"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "FFmpeg decoding, subtitle rendering and native GPU interop for wgpu-video"
+description = "FFmpeg decoding, subtitle rendering and native GPU interop for videox"
 
 [dependencies]
 anyhow.workspace = true

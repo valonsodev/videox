@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
-use wgpu_video::{FrameLease, thumbnail::*};
+use videox::{FrameLease, thumbnail::*};
 
 // This CPU host owns the images. A GPU host could cache imported textures.
 fn cached(

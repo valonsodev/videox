@@ -1,5 +1,5 @@
 use super::*;
-use wgpu_video_native::{AudioDecoder, Packet, VideoDecoder};
+use videox_native::{AudioDecoder, Packet, VideoDecoder};
 
 // A permit travels with the compressed packet and returns its budget
 // even when a seek discards an entire channel.
@@ -66,7 +66,7 @@ pub(super) struct Control {
 // FFmpeg can reject a single damaged access unit and decode the next
 // packet normally. Bound the retry loop even when draining at EOF.
 pub(super) fn is_invalid_data(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<wgpu_video_native::InvalidData>())
+    e.chain().any(|c| c.is::<videox_native::InvalidData>())
 }
 
 #[derive(Default)]
@@ -828,13 +828,11 @@ mod tests {
         let mut state = Recovery::default();
         for n in 0..15 {
             assert_eq!(
-                state.reject(wgpu_video_native::InvalidData.into()).unwrap(),
+                state.reject(videox_native::InvalidData.into()).unwrap(),
                 n == 0
             );
         }
-        let terminal = state
-            .reject(wgpu_video_native::InvalidData.into())
-            .unwrap_err();
+        let terminal = state.reject(videox_native::InvalidData.into()).unwrap_err();
         assert!(
             is_invalid_data(&terminal),
             "context-wrapped terminal InvalidData must stay classified as invalid data"

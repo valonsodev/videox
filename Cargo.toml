@@ -7,12 +7,12 @@ default-members = ["crates/player"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/valonsodev/wgpu-video"
+repository = "https://github.com/valonsodev/videox"
 
 [workspace.dependencies]
-wgpu-video-core = { version = "0.1.0", path = "crates/core" }
-wgpu-video-native = { version = "0.1.0", path = "crates/native" }
-wgpu-video = { version = "0.1.0", path = "crates/player" }
+videox-core = { version = "0.1.0", path = "crates/core" }
+videox-native = { version = "0.1.0", path = "crates/native" }
+videox = { version = "0.1.0", path = "crates/player" }
 anyhow = "1"
 ash = "0.38"
 

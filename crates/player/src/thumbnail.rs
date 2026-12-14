@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{fmt, num::NonZeroU16, sync::Arc};
-use wgpu_video_native::{Packet, ThumbnailVideo};
+use videox_native::{Packet, ThumbnailVideo};
 
 /// How closely a thumbnail must match the requested position.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,7 +83,7 @@ impl Size {
 ///
 /// ```
 /// use std::time::Duration;
-/// use wgpu_video::thumbnail::{Precision, Size, ThumbnailRequest};
+/// use videox::thumbnail::{Precision, Size, ThumbnailRequest};
 ///
 /// let request = ThumbnailRequest::at(Duration::from_secs(90))
 ///     .size(Size::Fit(320, 180))
@@ -157,14 +157,14 @@ impl fmt::Debug for InputConfig {
 ///
 /// ```no_run
 /// use std::{num::NonZeroU16, path::Path};
-/// use wgpu_video::thumbnail::{ThumbnailDecoder, ThumbnailRequest};
+/// use videox::thumbnail::{ThumbnailDecoder, ThumbnailRequest};
 ///
 /// let mut previews = ThumbnailDecoder::builder(Path::new("movie.mkv"))
 ///     .threads(NonZeroU16::MIN)
 ///     .preview_track(ThumbnailDecoder::builder(Path::new("movie-preview.mkv")))
 ///     .build();
 /// let frame = previews.extract(ThumbnailRequest::at(std::time::Duration::from_secs(5)))?;
-/// # Ok::<(), wgpu_video::Error>(())
+/// # Ok::<(), videox::Error>(())
 /// ```
 #[derive(Clone, Debug)]
 #[must_use = "call `build` to create the decoder"]

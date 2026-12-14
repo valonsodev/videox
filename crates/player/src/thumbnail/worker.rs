@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use wgpu_video_native::Interrupt;
+use videox_native::Interrupt;
 
 /// Called on the worker thread after publication. Enqueue a redraw and return.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;

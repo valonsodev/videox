@@ -1,5 +1,5 @@
 use std::time::{Duration, Instant};
-use wgpu_video::*;
+use videox::*;
 
 fn frame(p: &mut Player) -> FrameLease {
     let end = Instant::now() + Duration::from_secs(8);

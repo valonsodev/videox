@@ -71,4 +71,4 @@ jobs:
           TAG: ${{ steps.plan.outputs.tag }}
         run: |
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --draft --title "wgpu-video $TAG" --generate-notes
+            --draft --title "videox $TAG" --generate-notes

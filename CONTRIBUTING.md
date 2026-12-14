@@ -1,4 +1,4 @@
-# Contributing to wgpu-video
+# Contributing to videox
 
 ## Prerequisites
 
@@ -11,7 +11,7 @@ Run these commands from the repository root. Pass a clean temporary target direc
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo clippy --locked -p wgpu-video-wgpu --no-default-features --all-targets -- -D warnings
+cargo clippy --locked -p videox-wgpu --no-default-features --all-targets -- -D warnings
 cargo xtask features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 cargo package --locked --workspace --exclude xtask --all-features --target-dir "$(mktemp -d)"

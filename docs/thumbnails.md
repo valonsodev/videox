@@ -1,10 +1,10 @@
 # Seek-bar thumbnails
 
-Use `wgpu_video::thumbnail` to preview a seekable file, HTTP resource, or HLS VOD stream without moving the playhead. Opening a `Player` starts no thumbnail work. `player.thumbnail_decoder()` and `player.thumbnails()` copy the current location, video track ID, native device, and HTTP headers. The decoder prefers hardware decoding on that device and falls back to software decoding or CPU RGBA8 when needed. Create a fresh thumbnail decoder after switching tracks or replacing the graphics device.
+Use `videox::thumbnail` to preview a seekable file, HTTP resource, or HLS VOD stream without moving the playhead. Opening a `Player` starts no thumbnail work. `player.thumbnail_decoder()` and `player.thumbnails()` copy the current location, video track ID, native device, and HTTP headers. The decoder prefers hardware decoding on that device and falls back to software decoding or CPU RGBA8 when needed. Create a fresh thumbnail decoder after switching tracks or replacing the graphics device.
 
 ```rust
 use std::time::Duration;
-use wgpu_video::thumbnail::{Size, ThumbnailRequest};
+use videox::thumbnail::{Size, ThumbnailRequest};
 
 // Run once on a loader thread. The first render initializes GPU pipelines.
 let mut decoder = player.thumbnail_decoder();
@@ -38,11 +38,11 @@ For fast scrubbing on high-bitrate media, pass a smaller seekable video with a m
 
 ```sh
 cargo xtask thumbnail-track movie.mkv movie-previews.mkv
-cargo run -p wgpu-video --example thumbnails -- movie.mkv movie-previews.mkv
+cargo run -p videox --example thumbnails -- movie.mkv movie-previews.mkv
 ```
 
 ```rust
-use wgpu_video::thumbnail::ThumbnailDecoder;
+use videox::thumbnail::ThumbnailDecoder;
 
 let decoder = player
     .thumbnails()

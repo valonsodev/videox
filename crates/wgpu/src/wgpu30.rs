@@ -27,7 +27,7 @@ unsafe fn import<A: wgpu::hal::Api>(
 unsafe fn dx_texture(
     resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     desc: &wgpu::TextureDescriptor<'_>,
-    mut frame: wgpu_video::GpuFrame,
+    mut frame: videox::GpuFrame,
 ) -> wgpu::hal::dx12::Texture {
     // This HAL version cannot notify us when the last GPU read retires.
     // Disabling reuse ensures the decoder never overwrites `resource` while DX12 reads it.

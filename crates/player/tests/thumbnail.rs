@@ -2,7 +2,7 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
-use wgpu_video::{
+use videox::{
     Error, FrameLease, Headers, Kind, MediaInfoExt, Pixels, Player, Source, Timestamp,
     VideoTrackId, thumbnail::*,
 };

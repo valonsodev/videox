@@ -4,7 +4,7 @@
 // Keep only weak references here, so idle devices can always be destroyed.
 use ash::vk::{self, Handle};
 use std::sync::{Arc, Mutex, Weak};
-use wgpu_video::Device as Native;
+use videox::Device as Native;
 
 struct RegisteredDevice {
     handle: u64,

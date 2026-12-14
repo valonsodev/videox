@@ -182,7 +182,7 @@ pub(crate) unsafe fn parse_extensions(extensions: &[*const c_char]) -> Result<Vu
     Ok(caps)
 }
 
-/// Queue-sharing policy parsed from `WGPU_VIDEO_QUEUE`.
+/// Queue-sharing policy parsed from `VIDEOX_QUEUE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueueMode {
     /// Prefer two queues on the graphics+compute family; fall back to a shared
@@ -201,7 +201,7 @@ impl QueueMode {
     }
 
     pub(crate) fn from_env() -> Self {
-        Self::from_env_str(std::env::var("WGPU_VIDEO_QUEUE").ok().as_deref())
+        Self::from_env_str(std::env::var("VIDEOX_QUEUE").ok().as_deref())
     }
 }
 
@@ -426,12 +426,12 @@ impl VulkanDecodeBackend {
 /// Selects the Linux hardware decoder backend for a video stream.
 ///
 /// Preserves the existing policy from `interop.h`:
-/// - Non-NVIDIA adapters with no `WGPU_VIDEO_DECODER` override use Vulkan Video
+/// - Non-NVIDIA adapters with no `VIDEOX_DECODER` override use Vulkan Video
 ///   when both the enabled extensions and a decode queue support the codec.
 /// - NVIDIA (`0x10de`) prefers NVDEC + explicit CUDA-to-Vulkan device transfer
 ///   because FFmpeg allocates separate DPB images even on coincident-output profiles.
-/// - `WGPU_VIDEO_DECODER=software` forces software decoding.
-/// - Any other `WGPU_VIDEO_DECODER` override bypasses Vulkan Video and uses the
+/// - `VIDEOX_DECODER=software` forces software decoding.
+/// - Any other `VIDEOX_DECODER` override bypasses Vulkan Video and uses the
 ///   vendor-matched native backend (NVDEC on NVIDIA, VAAPI elsewhere).
 pub(crate) fn select_decoder_backend(
     vendor_id: u32,
@@ -453,7 +453,7 @@ pub(crate) fn select_decoder_backend_from_env(
     caps: VulkanVideoDecodeCaps,
     codec_name: &str,
 ) -> VulkanDecodeBackend {
-    let override_val = std::env::var("WGPU_VIDEO_DECODER").ok();
+    let override_val = std::env::var("VIDEOX_DECODER").ok();
     select_decoder_backend(vendor_id, caps, codec_name, override_val.as_deref())
 }
 

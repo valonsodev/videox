@@ -1,5 +1,5 @@
 //! GPU playback, HDR, thumbnail, and stress probe for `wgpu` 31.
-use wgpu_video_wgpu::wgpu31 as bridge;
+use videox_wgpu::wgpu31 as bridge;
 
 #[cfg(target_os = "linux")]
 macro_rules! target_descriptor {

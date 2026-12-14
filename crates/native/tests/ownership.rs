@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use wgpu_video_native::{Kind, Pixels, Source};
+use videox_native::{Kind, Pixels, Source};
 
 fn fixture(name: &str) -> String {
     PathBuf::from("../../fixtures")

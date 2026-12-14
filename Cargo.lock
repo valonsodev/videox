@@ -1189,6 +1189,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
+name = "videox"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cpal",
+ "crossbeam-channel",
+ "thiserror 2.0.21",
+ "videox-core",
+ "videox-native",
+]
+
+[[package]]
+name = "videox-core"
+version = "0.1.0"
+
+[[package]]
+name = "videox-native"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "pkg-config",
+]
+
+[[package]]
+name = "videox-wgpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "log",
+ "objc2",
+ "objc2-metal",
+ "pollster",
+ "videox",
+ "wgpu 30.0.2",
+ "wgpu 31.0.1",
+ "windows",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1589,47 +1630,6 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
-]
-
-[[package]]
-name = "wgpu-video"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cpal",
- "crossbeam-channel",
- "thiserror 2.0.21",
- "wgpu-video-core",
- "wgpu-video-native",
-]
-
-[[package]]
-name = "wgpu-video-core"
-version = "0.1.0"
-
-[[package]]
-name = "wgpu-video-native"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cc",
- "pkg-config",
-]
-
-[[package]]
-name = "wgpu-video-wgpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ash",
- "log",
- "objc2",
- "objc2-metal",
- "pollster",
- "wgpu 30.0.2",
- "wgpu 31.0.1",
- "wgpu-video",
- "windows",
 ]
 
 [[package]]

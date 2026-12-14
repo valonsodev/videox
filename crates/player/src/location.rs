@@ -21,7 +21,7 @@ enum Inner {
 ///
 /// ```no_run
 /// use std::path::Path;
-/// use wgpu_video::{Location, Player};
+/// use videox::{Location, Player};
 ///
 /// let local = Player::open(Path::new("movies/clip.mkv"))?;
 /// let remote = Player::open("https://example.com/stream.m3u8")?;
@@ -29,7 +29,7 @@ enum Inner {
 ///     format!("{:?}", Location::url("https://user:secret@example.com/a.mp4?token=1")),
 ///     r#"Url("https://***@example.com/a.mp4?***")"#,
 /// );
-/// # Ok::<(), wgpu_video::Error>(())
+/// # Ok::<(), videox::Error>(())
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Location(Inner);
@@ -146,12 +146,12 @@ impl From<&Location> for Location {
 /// and segments. `Debug` lists header names but never values.
 ///
 /// ```
-/// use wgpu_video::Headers;
+/// use videox::Headers;
 ///
 /// let headers = Headers::new().with("Authorization", "Bearer secret")?;
 /// assert_eq!(format!("{headers:?}"), r#"Headers {"Authorization": "<redacted>"}"#);
 /// assert!(Headers::new().with("Bad\r\nName", "x").is_err());
-/// # Ok::<(), wgpu_video::Error>(())
+/// # Ok::<(), videox::Error>(())
 /// ```
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Headers(Vec<(String, String)>);

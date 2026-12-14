@@ -5,7 +5,7 @@ use super::{import, wgpu};
 use crate::vulkan;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
-use wgpu_video::{Device as Native, FrameLease, Pixels};
+use videox::{Device as Native, FrameLease, Pixels};
 
 fn frame_texture_format(hdr: bool) -> wgpu::TextureFormat {
     if hdr {
@@ -240,7 +240,7 @@ impl Output {
     #[cfg(not(any(windows, target_os = "macos")))]
     fn import_gpu(
         &self,
-        f: wgpu_video::GpuFrame,
+        f: videox::GpuFrame,
         desc: &wgpu::TextureDescriptor<'_>,
     ) -> Result<wgpu::Texture> {
         use ash::vk::{self, Handle};
@@ -357,7 +357,7 @@ impl Output {
 
     fn import_gpu(
         &self,
-        frame: wgpu_video::GpuFrame,
+        frame: videox::GpuFrame,
         desc: &wgpu::TextureDescriptor<'_>,
     ) -> Result<wgpu::Texture> {
         #[cfg(windows)]

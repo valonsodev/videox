@@ -22,7 +22,7 @@ fn write_signed(f: &mut fmt::Formatter<'_>, us: i64) -> fmt::Result {
 ///
 /// ```
 /// use std::time::Duration;
-/// use wgpu_video::Timestamp;
+/// use videox::Timestamp;
 ///
 /// let t = Timestamp::from(Duration::from_millis(1500));
 /// assert_eq!(t.as_micros(), 1_500_000);
@@ -135,7 +135,7 @@ impl fmt::Display for Timestamp {
 ///
 /// ```
 /// use std::time::Duration;
-/// use wgpu_video::SubtitleDelay;
+/// use videox::SubtitleDelay;
 ///
 /// assert_eq!(SubtitleDelay::earlier(Duration::from_millis(250)).as_micros(), -250_000);
 /// assert_eq!(SubtitleDelay::from_micros(i64::MIN), SubtitleDelay::MIN);

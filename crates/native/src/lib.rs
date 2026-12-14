@@ -3,7 +3,7 @@
 //! Raw FFI declarations remain crate-private.
 //!
 //! ```compile_fail,E0603
-//! let _ = wgpu_video_native::ffi::av_packet_alloc;
+//! let _ = videox_native::ffi::av_packet_alloc;
 //! ```
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -332,7 +332,7 @@ impl Drop for UnopenedSource {
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
-/// assert_sync::<wgpu_video_native::Source>();
+/// assert_sync::<videox_native::Source>();
 /// ```
 pub struct Source {
     raw: NonNull<NativeSource>,

@@ -51,14 +51,14 @@ const CASES: &[Case] = &[
     Case {
         name: "shared-queue",
         file: "fixtures/main10.mkv",
-        env: &[("WGPU_VIDEO_QUEUE", "shared")],
+        env: &[("VIDEOX_QUEUE", "shared")],
         expect: PLAYBACK,
     },
     #[cfg(target_os = "linux")]
     Case {
         name: "shared-queue-stress",
         file: "fixtures/main10.mkv",
-        env: &[("WGPU_VIDEO_QUEUE", "shared"), ("VIDEO_STRESS", "1")],
+        env: &[("VIDEOX_QUEUE", "shared"), ("VIDEO_STRESS", "1")],
         expect: STRESS,
     },
 ];
@@ -84,7 +84,7 @@ fn build(release: bool) -> Result<Vec<(&'static str, PathBuf)>> {
                 "build",
                 "--locked",
                 "-p",
-                "wgpu-video-wgpu",
+                "videox-wgpu",
                 "--features",
                 &feature,
                 "--example",

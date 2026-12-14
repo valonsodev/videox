@@ -1,24 +1,24 @@
-# wgpu-video
+# videox
 
 Play video inside a Rust application that owns its window and render loop. On redraw, call `Player::prepare_frame` to get the frame due at the next refresh. Draw it as a `wgpu` texture alongside your UI or work with owned RGBA bytes directly.
 
 The player uses FFmpeg for demuxing and decoding, CPAL for audio output, and `libass` for styled subtitles. It handles local files, HTTP streams, and HLS. A separate [thumbnail decoder](docs/thumbnails.md) generates seek-bar previews without moving the playhead.
 
-This library is experimental. Linux, Windows (MSYS2 UCRT64), and macOS builds, unit tests, and example compilation pass CI, while GPU playback on the current revision still needs runtime hardware testing.
+This library is experimental. Linux, Windows (MSYS2 UCRT64), and macOS builds, unit tests, and example compilation pass CI, and GPU playback has been verified on Linux with NVIDIA hardware. See [platform support](#platform-support-and-testing-status) for details.
 
 ## Add it to your app
 
-Install the [native dependencies](docs/build.md) first. Enable the feature in `wgpu-video-wgpu` that matches your renderer, `wgpu30` or `wgpu31`. For CPU RGBA output without `wgpu`, depend only on `wgpu-video`.
+Install the [native dependencies](docs/build.md) first. Enable the feature in `videox-wgpu` that matches your renderer, `wgpu30` or `wgpu31`. For CPU RGBA output without `wgpu`, depend only on `videox`.
 
 ```toml
 [dependencies]
 anyhow = "1"
-wgpu-video = { git = "https://github.com/valonsodev/wgpu-video.git" }
-wgpu-video-wgpu = { git = "https://github.com/valonsodev/wgpu-video.git", features = ["wgpu31"] }
+videox = { git = "https://github.com/valonsodev/videox.git" }
+videox-wgpu = { git = "https://github.com/valonsodev/videox.git", features = ["wgpu31"] }
 ```
 
 ```rust
-use wgpu_video::Player;
+use videox::Player;
 
 fn start(path: &str) -> anyhow::Result<Player> {
     let mut player = Player::open(path)?;
@@ -37,7 +37,7 @@ From the repository root, generate the synthetic test media and run the [thumbna
 
 ```sh
 cargo xtask fixtures --size 640x360
-cargo run --locked -p wgpu-video --example thumbnails -- fixtures/thumbnail.mp4
+cargo run --locked -p videox --example thumbnails -- fixtures/thumbnail.mp4
 ```
 
 See the [playback guide](docs/playback.md) for controls, orientation, HDR, error recovery, and streaming. See the [build guide](docs/build.md) for dependencies, environment overrides, tests, and GPU probes.
@@ -50,7 +50,7 @@ See the [playback guide](docs/playback.md) for controls, orientation, HDR, error
 | Windows | D3D11VA decode, `libplacebo` D3D11 render, shared DX12 texture and fence on the host adapter. `wgpu` 31 pools retired textures. `wgpu` 30 allocates a fresh texture per frame. | MSYS2 UCRT64 native builds, unit tests, DLL load checks, and example builds pass CI. DX12 runtime playback needs hardware validation. |
 | macOS | VideoToolbox IOSurface, Core Image, and Metal on the host device. | Native macOS builds, unit tests, and example builds pass CI. Metal runtime playback needs hardware validation. |
 
-Zero host pixel copies (`DecodePath::Hardware`) occur only when the negotiated device, driver, codec, and surface interop support direct GPU transfer. Setting `WGPU_VIDEO_QUEUE=shared` forces Linux Vulkan single-queue mode, and `WGPU_VIDEO_DECODER=software` forces software decoding. When required synchronization is missing, `Output::negotiate` returns an error so the host can fall back to `request_device` and `Output::attach` for CPU RGBA uploads.
+Zero host pixel copies (`DecodePath::Hardware`) occur only when the negotiated device, driver, codec, and surface interop support direct GPU transfer. Setting `VIDEOX_QUEUE=shared` forces Linux Vulkan single-queue mode, and `VIDEOX_DECODER=software` forces software decoding. When required synchronization is missing, `Output::negotiate` returns an error so the host can fall back to `request_device` and `Output::attach` for CPU RGBA uploads.
 
 Normal playback delivers coded orientation so the host applies `Track::rotation` and `Track::display_aspect()`. Seek-bar thumbnails bake stream rotation into the rendered pixels on every backend.
 
@@ -58,12 +58,12 @@ Normal playback delivers coded orientation so the host applies `Track::rotation`
 
 | Crate | Scope |
 | --- | --- |
-| [`wgpu-video`](crates/player/README.md) | Player, demux and decode workers, CPAL audio, seeking, track switches, and thumbnails. No UI or `wgpu` dependency. |
-| [`wgpu-video-core`](crates/core/README.md) | Presentation timing predictor and adaptive bitrate policy with zero external dependencies. |
-| [`wgpu-video-native`](crates/native/README.md) | FFmpeg, `libass`, `libplacebo`, and platform GPU interop behind an ownership boundary. |
-| [`wgpu-video-wgpu`](crates/wgpu/README.md) | Optional `wgpu` device negotiation, texture import, and blitter with additive `wgpu30` and `wgpu31` features. |
+| [`videox`](crates/player/README.md) | Player, demux and decode workers, CPAL audio, seeking, track switches, and thumbnails. No UI or `wgpu` dependency. |
+| [`videox-core`](crates/core/README.md) | Presentation timing predictor and adaptive bitrate policy with zero external dependencies. |
+| [`videox-native`](crates/native/README.md) | FFmpeg, `libass`, `libplacebo`, and platform GPU interop behind an ownership boundary. |
+| [`videox-wgpu`](crates/wgpu/README.md) | Optional `wgpu` device negotiation, texture import, and blitter with additive `wgpu30` and `wgpu31` features. |
 
-`wgpu-video-wgpu` has no default features. Applications using both `wgpu` 30 and `wgpu` 31 can enable both features and import each version from its own module.
+`videox-wgpu` has no default features. Applications using both `wgpu` 30 and `wgpu` 31 can enable both features and import each version from its own module.
 
 ## License
 

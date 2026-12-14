@@ -83,8 +83,7 @@ impl Error {
     }
 
     pub(crate) fn size(width: u32, height: u32) -> Result<(), Self> {
-        wgpu_video_native::validate_size(width, height)
-            .map_err(|_| Self::InvalidSize { width, height })
+        videox_native::validate_size(width, height).map_err(|_| Self::InvalidSize { width, height })
     }
 
     /// Whether this error is a cancelled thumbnail request.
@@ -102,9 +101,7 @@ impl MediaError {
     /// Whether FFmpeg rejected damaged media data.
     #[must_use]
     pub fn is_invalid_data(&self) -> bool {
-        self.0
-            .chain()
-            .any(|e| e.is::<wgpu_video_native::InvalidData>())
+        self.0.chain().any(|e| e.is::<videox_native::InvalidData>())
     }
 }
 
@@ -156,7 +153,7 @@ mod tests {
 
     #[test]
     fn playback_error_preserves_context_and_cause() {
-        let cause = anyhow::Error::new(wgpu_video_native::InvalidData).context("frame 7");
+        let cause = anyhow::Error::new(videox_native::InvalidData).context("frame 7");
         let failure = PlaybackError::Video(MediaError(cause));
         assert_eq!(failure.to_string(), "video: frame 7: invalid media data");
         let PlaybackError::Video(error) = failure else {

@@ -7,7 +7,7 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use wgpu_video::{Event, Player};
+//! use videox::{Event, Player};
 //!
 //! let mut player = Player::builder(Path::new("movie.mkv")).audio(false).open()?;
 //! player.play();
@@ -26,14 +26,14 @@
 //! Track IDs are typed by kind, so an audio ID cannot select video.
 //!
 //! ```compile_fail
-//! # fn f(player: &mut wgpu_video::Player) {
-//! let audio = wgpu_video::AudioTrackId::from_index(1);
+//! # fn f(player: &mut videox::Player) {
+//! let audio = videox::AudioTrackId::from_index(1);
 //! player.select_video(audio);
 //! # }
 //! ```
 //!
 //! ```compile_fail
-//! use wgpu_video::{Selection, SubtitleTrackId, VideoTrackId};
+//! use videox::{Selection, SubtitleTrackId, VideoTrackId};
 //! let _ = Selection {
 //!     video: VideoTrackId::from_index(0),
 //!     audio: Some(SubtitleTrackId::from_index(1)),
@@ -44,17 +44,17 @@
 //! Statistics and events can grow, so they cannot be built or matched exhaustively.
 //!
 //! ```compile_fail
-//! let _ = wgpu_video::PlaybackStats { frames: 0, ..Default::default() };
+//! let _ = videox::PlaybackStats { frames: 0, ..Default::default() };
 //! ```
 //!
 //! ```compile_fail
-//! fn describe(event: wgpu_video::Event) -> &'static str {
+//! fn describe(event: videox::Event) -> &'static str {
 //!     match event {
-//!         wgpu_video::Event::Warning(_) => "warning",
-//!         wgpu_video::Event::Error(_) => "error",
-//!         wgpu_video::Event::Ended => "ended",
-//!         wgpu_video::Event::DecodePath(_) => "path",
-//!         wgpu_video::Event::QualityChanged(_) => "quality",
+//!         videox::Event::Warning(_) => "warning",
+//!         videox::Event::Error(_) => "error",
+//!         videox::Event::Ended => "ended",
+//!         videox::Event::DecodePath(_) => "path",
+//!         videox::Event::QualityChanged(_) => "quality",
 //!     }
 //! }
 //! ```
@@ -62,8 +62,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub use wgpu_video_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
-pub use wgpu_video_native::{Device, Frame as FrameLease, GpuFrame, Pixels};
+pub use videox_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
+pub use videox_native::{Device, Frame as FrameLease, GpuFrame, Pixels};
 
 mod audio;
 mod error;
@@ -92,8 +92,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use wgpu_video_core::{Adaptive, Predictor, delta};
-pub use wgpu_video_core::{Feedback, PresentationTiming};
+use videox_core::{Adaptive, Predictor, delta};
+pub use videox_core::{Feedback, PresentationTiming};
 use worker::{Job, JobSender, Message, Start};
 
 /// Native stream indices for the worker. `-1` disables audio or subtitles.
@@ -206,7 +206,7 @@ struct Config {
 /// Configures and opens a [`Player`]. Create with [`Player::builder`].
 ///
 /// ```no_run
-/// use wgpu_video::{Headers, Player};
+/// use videox::{Headers, Player};
 ///
 /// let headers = Headers::new().with("Authorization", "Bearer token")?;
 /// let player = Player::builder("https://example.com/master.m3u8")
@@ -214,7 +214,7 @@ struct Config {
 ///     .audio(false)
 ///     .wake(|| { /* request a redraw */ })
 ///     .open()?;
-/// # Ok::<(), wgpu_video::Error>(())
+/// # Ok::<(), videox::Error>(())
 /// ```
 #[must_use = "call `open` to create the player"]
 pub struct PlayerBuilder {
@@ -277,7 +277,7 @@ impl fmt::Debug for PlayerBuilder {
 pub struct Player {
     location: Location,
     info: MediaInfo,
-    interrupt: wgpu_video_native::Interrupt,
+    interrupt: videox_native::Interrupt,
     selection: Selection,
     options: Config,
     quality: Quality,
@@ -983,7 +983,7 @@ impl Player {
                 if starting || !running {
                     return due.is_none() && f.pts <= target;
                 }
-                wgpu_video_core::frame_due(f.pts, target, f.duration, scaled_refresh, due.is_some())
+                videox_core::frame_due(f.pts, target, f.duration, scaled_refresh, due.is_some())
             }) {
                 if due.is_some() {
                     self.stats.dropped += 1

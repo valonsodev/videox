@@ -1,7 +1,7 @@
 use super::bridge;
 use anyhow::{Context, Result, ensure};
 use bridge::wgpu as w;
-use wgpu_video::{Kind, Pixels, Source};
+use videox::{Kind, Pixels, Source};
 
 struct Log;
 impl log::Log for Log {
@@ -27,7 +27,7 @@ pub fn run() -> Result<()> {
     eprintln!("adapter: {:?}", adapter.get_info().name);
     let output = bridge::Output::negotiate(&adapter, &Default::default())?;
     #[cfg(target_os = "linux")]
-    if std::env::var("WGPU_VIDEO_QUEUE").as_deref() == Ok("shared") {
+    if std::env::var("VIDEOX_QUEUE").as_deref() == Ok("shared") {
         let native = output.native().context("missing native device")?;
         ensure!(
             native.host_queue() == 0 && native.internally_synchronized(),
@@ -40,8 +40,8 @@ pub fn run() -> Result<()> {
     }
     if std::env::var_os("VIDEO_THUMBNAILS").is_some() {
         use std::time::Duration;
-        use wgpu_video::thumbnail::{Precision, ThumbnailRequest};
-        let player = wgpu_video::Player::builder(&url)
+        use videox::thumbnail::{Precision, ThumbnailRequest};
+        let player = videox::Player::builder(&url)
             .audio(false)
             .device(output.native())
             .open()?;
@@ -218,7 +218,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 #[cfg(target_os = "linux")]
 fn stress(output: &bridge::Output, url: &str) -> Result<()> {
     use std::time::{Duration, Instant};
-    use wgpu_video::{Event, Player};
+    use videox::{Event, Player};
     let (device, queue) = (output.device(), output.queue());
     let open = || {
         Player::builder(url)

@@ -70,7 +70,7 @@ pub(crate) struct Origin {
 /// The stream index belongs to the demuxer. A caller cannot relabel a packet.
 ///
 /// ```compile_fail,E0615
-/// fn relabel(packet: &mut wgpu_video_native::Packet) {
+/// fn relabel(packet: &mut videox_native::Packet) {
 ///     packet.stream = 2;
 /// }
 /// ```
@@ -79,7 +79,7 @@ pub(crate) struct Origin {
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
-/// assert_sync::<wgpu_video_native::Packet>();
+/// assert_sync::<videox_native::Packet>();
 /// ```
 pub struct Packet {
     raw: AvPacket,

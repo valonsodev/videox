@@ -13,7 +13,7 @@ The playback clock follows CPAL's predicted audio playback timestamp and falls b
 Import `MediaInfoExt` to list tracks by kind. Each iterator yields `(TypedId, &Track)` in container order.
 
 ```rust
-use wgpu_video::MediaInfoExt;
+use videox::MediaInfoExt;
 
 let second = player.info().audio_tracks().nth(1).map(|(id, _)| id);
 if let Some(id) = second {
