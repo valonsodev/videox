@@ -6,11 +6,17 @@ FFmpeg controls which codecs, hardware decoders, and network protocols are avail
 
 ## Platform dependencies
 
-On Linux, install ALSA development files, Vulkan headers and loader, and `libplacebo` with Vulkan support. Development used FFmpeg 9.1, `libass` 0.17.5, `libplacebo` 7.387, and Vulkan 1.4.363. Older distributions can lack the queue flag fields expected by FFmpeg or `libplacebo`. Build-time Vulkan headers need `VK_KHR_internally_synchronized_queues`. At runtime, a driver without that extension still works when it exposes two queues on a graphics and compute family and FFmpeg provides queue lock callbacks.
+| Platform | Install |
+| --- | --- |
+| Linux | ALSA development files, Vulkan headers and loader, and `libplacebo` with Vulkan support |
+| Windows | MSYS2 UCRT64 or the Windows SDK, and `libplacebo` with D3D11 support |
+| macOS | Xcode for Metal and Core Image, plus `pkgconf`, `ffmpeg`, and `libass` |
 
-On Windows, use the MSYS2 UCRT64 toolchain (or the Windows SDK) and a D3D11 build of `libplacebo`. On macOS, install Xcode for Metal and Core Image along with `pkgconf`, `ffmpeg`, and `libass`. See the [CI workflow](../.github/workflows/ci.yml) for the exact package lists on Arch Linux, macOS, and MSYS2 UCRT64.
+The [package lists](../.github/workflows/ci.yml) cover Arch Linux, MSYS2 UCRT64, and macOS.
 
-When building documentation on docs.rs or without native SDKs, setting `DOCS_RS=1` skips compiling the C shim and probing `pkg-config` so rustdoc checks the Rust API declarations directly.
+On Linux, the Vulkan headers must define `VK_KHR_internally_synchronized_queues`. A driver without that extension can use two queues in the same graphics and compute family if FFmpeg provides queue lock callbacks. If the compiler reports missing queue flag fields, check your FFmpeg and `libplacebo` headers.
+
+To build API documentation without the native SDKs, set `DOCS_RS=1`. This skips the C build and `pkg-config` checks.
 
 ## Local checks
 
@@ -28,7 +34,7 @@ cargo xtask native-test
 VIDEO_TEST_AUDIO=1 cargo test -p videox recover_audio_device -- --ignored
 ```
 
-To check packaged archives locally without reusing an older archive of the same version from Cargo's temporary registry, pass a fresh temporary target directory.
+Use a fresh target directory to keep Cargo from reusing a package archive with the same version.
 
 ```sh
 cargo package --locked --workspace --exclude xtask --all-features --target-dir "$(mktemp -d)"
@@ -36,11 +42,16 @@ cargo package --locked --workspace --exclude xtask --all-features --target-dir "
 
 ## Runtime environment options
 
-On Linux Vulkan, two environment variables override the default device and decoder policies.
+On Linux, set these variables before creating the Vulkan device.
 
-`VIDEOX_QUEUE=shared` forces the host and media renderer onto queue index 0 with `VK_KHR_internally_synchronized_queues`. Leaving it unset uses `Auto`, which prefers two queues on a graphics and compute family and falls back to a shared queue only when the family exposes a single queue.
+| Variable | Effect |
+| --- | --- |
+| `VIDEOX_QUEUE=shared` | Use queue 0 for both rendering and playback. Requires `VK_KHR_internally_synchronized_queues`. |
+| `VIDEOX_DECODER=software` | Disable hardware decoding. |
 
-`VIDEOX_DECODER=software` forces software decoding on Linux Vulkan. Leaving it unset selects NVDEC on NVIDIA, or Vulkan Video on other adapters when both device extensions and a video decode queue support the stream codec (H.264, HEVC, AV1, or VP9), falling back to VA-API. Setting any other value bypasses Vulkan Video and uses NVDEC on NVIDIA or VA-API on other adapters.
+By default, the player prefers two queues and shares one when the queue family exposes only one.
+
+NVIDIA adapters use NVDEC. Other adapters use Vulkan Video for H.264, HEVC, AV1, or VP9 when both the device extensions and a decode queue support the codec. Otherwise they use VA-API. Any value of `VIDEOX_DECODER` other than `software` bypasses Vulkan Video and selects NVDEC or VA-API.
 
 ## GPU probes
 
@@ -52,7 +63,7 @@ cargo run -p videox-wgpu --features wgpu31 --example probe31 -- fixtures/main10.
 VIDEO_HDR=1 cargo run -p videox-wgpu --features wgpu31 --example probe31 -- fixtures/hdr.mkv
 ```
 
-The xtask runs both probes across every mode and checks the results. Run `cargo xtask fixtures` first, and keep the default 4K `main10.mkv` for a realistic load. Logs go to `target/xtask/`.
+Run `cargo xtask fixtures` first. Omit `--size` to test 4K playback. The following commands run both probes and save logs in `target/xtask/`.
 
 ```sh
 # Release builds of probe30 and probe31: playback, HDR, thumbnails, and on
@@ -67,5 +78,3 @@ cargo xtask cuda-trace
 ```
 
 `validate` needs the Khronos validation layer, and `--trace` also needs the LunarG API dump layer from `vulkan-extra-layers`. Point `VK_ADD_LAYER_PATH` at their manifests when they are not installed system-wide. `cuda-trace` needs CUPTI from the CUDA toolkit under `CUDA_PATH` (default `/opt/cuda`).
-
-CI runs builds, unit tests, and example compilation on Linux, Windows (MSYS2 UCRT64), and macOS without GPU hardware. Run these probes on target hardware when validating drivers or GPU changes.

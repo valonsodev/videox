@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-Install stable Rust with edition 2024 support, a C11 compiler, `pkg-config`, and the native libraries for your platform (FFmpeg, `libass`, and `libplacebo` on Linux and Windows). See [docs/build.md](docs/build.md) for system package names and tested versions.
+Install stable Rust with edition 2024 support, a C11 compiler, `pkg-config`, and the native libraries for your platform (FFmpeg, `libass`, and `libplacebo` on Linux and Windows). See [docs/build.md](docs/build.md) for platform requirements.
 
 ## Local checks before opening a PR
 

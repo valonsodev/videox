@@ -1,6 +1,6 @@
 # Migration guide
 
-These examples show how to update code that used the earlier API. The snippets use `player: &mut Player` and `output: &Output` where needed. Code using `?` can run inside a function returning `anyhow::Result<()>`.
+The examples assume `player: &mut Player` and `output: &Output` where needed. Use `anyhow::Result<()>` as the return type for functions that use `?` in these examples.
 
 ## Moving from wgpu-video to videox
 
@@ -10,7 +10,7 @@ Rename `WGPU_VIDEO_QUEUE` to `VIDEOX_QUEUE` and `WGPU_VIDEO_DECODER` to `VIDEOX_
 
 ## Bridge crate and imports
 
-The workspace replaced `wgpu-video-gpu`, `wgpu-video-wgpu30`, and `wgpu-video-wgpu31` with one bridge crate named `videox-wgpu`. It has no default features. Enable `wgpu30`, `wgpu31`, or both, then import from the matching version module. `Device`, `FrameLease`, `GpuFrame`, and `Pixels` are re-exported directly from `videox`.
+Replace `wgpu-video-gpu`, `wgpu-video-wgpu30`, or `wgpu-video-wgpu31` with `videox-wgpu`. It has no default features. Import `Device`, `FrameLease`, `GpuFrame`, and `Pixels` directly from `videox`.
 
 ```toml
 [dependencies]
@@ -29,7 +29,9 @@ For `wgpu` 30, change `wgpu31` to `wgpu30` in both the manifest and the import p
 
 ## Player configuration and locations
 
-`Player::with_options` and `Options` were replaced by `Player::builder`. Both `Player::open` and `Player::builder` accept any `impl Into<Location>`, including `&str`, `String`, `&Path`, and `PathBuf`. Passing a `Path` or `PathBuf` wraps the path with FFmpeg's `file:` protocol so local filenames containing colons open safely. Raw CRLF header strings were replaced by the validated `Headers` type. `Debug` on `Location` and `Headers` hides credentials, query strings, fragments, and header values.
+Replace `Player::with_options` and `Options` with `Player::builder`. Both `Player::open` and `Player::builder` accept `impl Into<Location>`, including `&str`, `String`, `&Path`, and `PathBuf`. For local filenames containing colons, pass a `Path` or `PathBuf` so FFmpeg uses the `file:` protocol.
+
+Use `Headers` instead of raw CRLF header strings. `Debug` on `Location` and `Headers` hides credentials, query strings, fragments, and header values.
 
 ```rust
 use std::path::Path;
@@ -109,7 +111,7 @@ let position_us = player.position().as_micros();
 player.set_subtitle_delay(SubtitleDelay::earlier(Duration::from_millis(250)));
 ```
 
-Pending playback restarts from rapid seeks or reconfigurations are now coalesced into a single bounded slot, replacing superseded work before it runs. Calling `play()` or restarting playback cancels any pending `step_forward()`.
+During rapid seeks or configuration changes, only the latest pending restart runs. Calling `play()` or restarting playback cancels a pending `step_forward()`.
 
 ## Thumbnail builder and cancellation
 
@@ -129,8 +131,6 @@ let frame = decoder.extract(ThumbnailRequest::at(Duration::from_secs(5)).accurat
 ```
 
 ## Native decoder split, `Packet::stream()`, and immutable `send`
-
-Applications using `videox-native` directly have four API changes.
 
 1. The generic `Decoder` type was split into `VideoDecoder`, `AudioDecoder`, and `ThumbnailVideo`. `Source::video` and `Source::with_subtitles` return `VideoDecoder`. `Source::audio` returns `AudioDecoder`. `Source::thumbnail_video` returns `ThumbnailVideo`. `Source::seek_video` takes `&mut VideoDecoder` and rejects decoders opened from another `Source`.
 2. `Packet.stream` is now private. Read it through `packet.stream()`. Every packet carries its source origin, and decoders reject packets from another source or stream.
@@ -177,4 +177,4 @@ if let Some(ref mut audio_dec) = audio {
 }
 ```
 
-`Source::interrupt()` now returns an `Interrupt` backed by a `Weak<AtomicBool>` decoupled from `AVFormatContext` ownership. `Source` is `Send` and `!Sync`, so a worker can cancel a blocked FFmpeg read without sharing the demuxer.
+Call `Source::interrupt()` to get an `Interrupt` you can send to another thread. Use it to cancel a blocked FFmpeg read. Keep the `Source` on the demux thread. It implements `Send` but not `Sync`.

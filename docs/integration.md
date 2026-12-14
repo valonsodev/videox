@@ -13,7 +13,9 @@ anyhow = "1"
 
 For `wgpu` 30, change `wgpu31` to `wgpu30` in both `Cargo.toml` and the `use` statement. Both features are additive and can be enabled together when a workspace contains both `wgpu` versions.
 
-Call `Output::negotiate` before your UI framework creates its renderer, then pass `output.device()` and `output.queue()` into the framework. A host that already owns a `wgpu::Device` and `wgpu::Queue` can always call `Output::attach` for CPU RGBA uploads. On Windows DX12 and macOS Metal, an existing host can also call `Output::try_attach` to attach native GPU decoding to its own device.
+Call `Output::negotiate` before your UI framework creates its renderer. Pass `output.device()` and `output.queue()` to the framework.
+
+If you already have a `wgpu::Device` and `wgpu::Queue`, use `Output::attach` to upload CPU frames. On Windows (DX12) and macOS (Metal), you can also use `Output::try_attach` for hardware decoding on your existing device.
 
 ```rust
 use videox::Player;
@@ -42,30 +44,34 @@ async fn open(
 }
 ```
 
-Opening and probing a source runs synchronously. Move `Player::builder(...).open()` to a loader thread when opening network streams. The `wake` callback runs on worker threads and should enqueue a redraw and return without blocking.
+`Player::builder(...).open()` blocks while FFmpeg probes the source. Open network streams on a loader thread. The `wake` callback runs on worker threads, so queue a redraw and return immediately.
 
 ## Drive the event loop
 
-1. On resize, call `player.set_output_size(Some((width, height)))?` with the physical video content box in `1..=16384`, excluding letterboxing. Pass `None` to return to source resolution. The renderer scales the coded frame and rasterizes ASS subtitles at that size. Already queued frames keep their earlier dimensions.
-2. On redraw, call `player.prepare_frame(timing)`. Pass a `PresentationTiming` with your host refresh interval and predicted presentation `Instant` when available. All host instants use Rust's monotonic `Instant`.
-3. When `prepare_frame` returns `Some((id, lease))`, call `output.texture(lease)?` and sample its view, or draw it with `bridge::Blitter`. Keep displaying your last texture when `prepare_frame` returns `None`. Release old textures and bind groups once replaced so GPU slots can return to the decoder's pool.
-4. Pair `id` with the surface commit that first displays the frame, then call `player.report_presented(Feedback { id, presented })` with actual presentation time in the same monotonic clock domain. Omit `report_presented` when your platform has no presentation feedback so the predictor uses host estimates.
-5. Schedule your next redraw at `player.next_deadline(timing)` and drain `player.event()` on every update. Handle `Event::Error`, `Event::Warning`, `Event::DecodePath`, `Event::QualityChanged`, and `Event::Ended`. Keep driving GPU retirement through regular submissions or `device.poll(...)` so finished textures return to the pool.
+1. On resize, pass the video area in physical pixels to `player.set_output_size(Some((width, height)))?`. Exclude letterboxing. Each dimension must be in `1..=16384`. Pass `None` for source resolution. The change applies to new frames and ASS subtitles. Queued frames keep their old size.
+2. On redraw, call `player.prepare_frame(timing)`. Include the refresh interval and predicted presentation `Instant` in `PresentationTiming` when available.
+3. For `Some((id, lease))`, call `output.texture(lease)?`. Sample the texture view or draw it with `bridge::Blitter`. For `None`, keep displaying the last texture.
+4. If the platform reports presentation times, pair `id` with the first surface commit that displays the frame. Call `player.report_presented(Feedback { id, presented })` with the actual time on the same monotonic clock as the prediction. Otherwise, skip this step.
+5. Schedule the next redraw at `player.next_deadline(timing)`. Drain `player.event()` on every update to handle errors, warnings, changes in quality or decode path, and the end of playback.
 
 ## Orientation and aspect ratio
 
-Normal playback delivers frames in coded orientation. Read `Track::rotation` (0, 90, 180, or 270 degrees) and `Track::display_aspect()` from `player.info()` for the active video track, then apply rotation and aspect ratio in your host layout or shader. `bridge::Blitter` copies the frame straight into a render target with linear sampling and does not rotate.
+For playback, read `Track::rotation` (0, 90, 180, or 270 degrees) and `Track::display_aspect()` from the active video track in `player.info()`. Apply both in your layout or shader. `bridge::Blitter` uses linear sampling and leaves the frame in its original orientation.
 
-Seek previews from `videox::thumbnail` behave differently. They bake stream rotation into the output image across every backend so preview widgets can display them upright without extra transforms.
+Thumbnails already include rotation. Draw them as returned.
 
 ## GPU ownership, slot reuse, and fallbacks
 
-`Output::negotiate` on Linux Vulkan selects a Vulkan 1.3+ graphics and compute family, prefers two queues, and falls back to a shared queue when `VK_KHR_internally_synchronized_queues` is available. When required synchronization is unavailable, negotiation returns an error and the host falls back to `request_device` and `Output::attach`.
+On Linux, `Output::negotiate` needs Vulkan 1.3 or later. It prefers two queues in the same graphics and compute family. A single queue requires `VK_KHR_internally_synchronized_queues`. If negotiation fails, use `request_device` and `Output::attach` as shown above.
 
-Hardware decoding avoids host pixel copies (`DecodePath::Hardware`) only when the negotiated device, driver, codec, and surface interop support direct GPU transfer. If hardware decoding or GPU rendering fails for a stream or frame, the player falls back to GPU upload (`DecodePath::SoftwareGpu`), hardware download (`DecodePath::HardwareDownload`), or CPU RGBA (`DecodePath::Software`), updating `Event::DecodePath`. A warning can accompany a fallback.
+A stream can switch between hardware and software decoding during playback. Watch `Event::DecodePath` to see [where frames are decoded and converted](playback.md#diagnostics-and-fallbacks).
 
-Each GPU video decoder keeps a bounded LIFO pool of up to 8 retired slots keyed by `(width, height, SDR or HDR)`. Dropping a `wgpu::Texture` or `FrameLease` returns compatible slots once GPU reads finish, and incompatible slots after a resize or SDR/HDR change are freed outside the pool lock. On Windows with `wgpu30`, `wgpu-hal` has no texture retirement callback, so the bridge disables reuse on each imported frame and allocates a fresh shared texture per frame.
+Drop old textures, bind groups, and frame leases when you replace them. Submit work regularly or call `device.poll(...)` so the decoder can reuse textures after GPU reads finish. Each decoder keeps up to eight slots for matching dimensions and SDR or HDR format. On Windows, `wgpu30` lacks a texture retirement callback, so each frame gets a fresh shared texture.
 
 ## Native rendering without wgpu
 
-`Player::open` works without `videox-wgpu` and delivers packed `Pixels::Rgba` bytes. For a custom GPU host using `videox-native` directly, keep every `GpuFrame` alive until the last GPU read completes. On Vulkan, wait on `GpuFrame::ready()` before sampling and leave the image in `SHADER_READ_ONLY_OPTIMAL`. `Device` keeps its host owner alive until after native teardown finishes. When replacing a Vulkan swapchain directly, call the unsafe `Device::wait_idle` while holding exclusive access to the host queue so `vkDeviceWaitIdle` serializes with native media submissions. The `videox-wgpu` bridge handles these synchronization and lifetime rules for `wgpu` 30 and 31.
+`Player::open` returns a player that delivers packed `Pixels::Rgba` bytes without `videox-wgpu`.
+
+If you use `videox-native` directly, keep each `GpuFrame` alive until the last GPU read finishes. `Device` keeps the host owner alive through teardown.
+
+On Vulkan, wait on `GpuFrame::ready()` before sampling and leave the image in `SHADER_READ_ONLY_OPTIMAL`. When replacing a swapchain, hold exclusive access to the host queue and call the unsafe `Device::wait_idle` to serialize `vkDeviceWaitIdle` with media submissions. The `videox-wgpu` bridge handles synchronization for `wgpu` 30 and 31.

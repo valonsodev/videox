@@ -1,3 +1,3 @@
 # videox-core
 
-Presentation timing prediction, refresh cadence matching, and adaptive bitrate selection for [videox](https://github.com/valonsodev/videox). This crate has no external dependencies, forbids `unsafe` code, and runs without FFmpeg or a graphics backend.
+Predict frame presentation times, match video cadence to the display refresh rate, and select a streaming bitrate. [videox](https://github.com/valonsodev/videox) uses these algorithms for playback. The crate has no dependencies and forbids `unsafe` code.
