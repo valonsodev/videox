@@ -309,13 +309,15 @@ static const AVCodec *find_hw_decoder(enum AVCodecID id, enum AVHWDeviceType hw_
     }
     return codec;
 }
-static AVCodecContext *open_codec(AVStream *st, Device *d, int thumbnail_threads) {
+static AVCodecContext *open_codec(AVStream *st, Device *d, int thumbnail_threads,
+                                  int decode_backend) {
     AVBufferRef *hw_ctx = NULL;
     const AVCodec *codec = NULL;
     if (d) {
 #ifdef VIDEO_VK
-        hw_ctx = decoder_device(d, st->codecpar->codec_id);
+        hw_ctx = decoder_device(d, decode_backend);
 #else
+        (void)decode_backend;
         hw_ctx = av_buffer_ref(d->hw);
 #endif
         if (!hw_ctx)
@@ -323,6 +325,7 @@ static AVCodecContext *open_codec(AVStream *st, Device *d, int thumbnail_threads
         AVHWDeviceContext *hw = (void *)hw_ctx->data;
         codec = find_hw_decoder(st->codecpar->codec_id, hw->type);
     } else {
+        (void)decode_backend;
         codec = avcodec_find_decoder(st->codecpar->codec_id);
     }
     if (!codec) {
@@ -427,7 +430,7 @@ void video_decoder_free(Decoder *d) {
     free(d);
 }
 Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate, int channels,
-                       Source *sidecar, int thumbnail_threads) {
+                       Source *sidecar, int thumbnail_threads, int decode_backend) {
     Source *subs = sidecar ? sidecar : s;
     if ((unsigned)stream >= s->fmt->nb_streams ||
         (sub >= 0 && (unsigned)sub >= subs->fmt->nb_streams))
@@ -438,9 +441,9 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
     AVStream *st = s->fmt->streams[stream];
     if (thumbnail_threads && !(d->held = av_frame_alloc()))
         goto fail;
-    d->codec = open_codec(st, device, thumbnail_threads);
+    d->codec = open_codec(st, device, thumbnail_threads, decode_backend);
     if (!d->codec && device)
-        d->codec = open_codec(st, NULL, thumbnail_threads);
+        d->codec = open_codec(st, NULL, thumbnail_threads, 0);
     d->frame = av_frame_alloc();
     d->download = av_frame_alloc();
     d->mapped = av_frame_alloc();
@@ -465,7 +468,7 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
         AVStream *subtitle = subs->fmt->streams[sub];
         d->sub_origin = sidecar ? 0 : s->origin;
         d->sub_time = subtitle->time_base;
-        d->subtitle = open_codec(subtitle, NULL, 0);
+        d->subtitle = open_codec(subtitle, NULL, 0, 0);
         if (!d->subtitle)
             return d;
         d->library = ass_library_init();

@@ -85,7 +85,83 @@ static void test_rgba_output(void) {
     free(rgba);
 }
 
+static void test_vulkan_ffi_guards(void) {
+    VideoVkProbe probe = {0};
+    assert(video_vulkan_probe(0, 0, &probe) == -1);
+    assert(video_vulkan_probe(1, 0, NULL) == -1);
+
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    uint64_t out = 0;
+
+    VideoVkPlan plan = {
+        .graphics_family = 0,
+        .host_queue = 1,
+        .queue_create_flags = 0,
+        .create_queue_count = 1,
+        .ffmpeg_queue_count = 1,
+    };
+    plan.create_queues[0] = (VideoVkQueueCreate){.family_index = 0, .queue_count = 2};
+    plan.ffmpeg_queues[0] = (VideoVkFfmpegQueue){
+        .family_index = 0,
+        .num_queues = 1,
+        .flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+    };
+    assert(validate_vk_plan(&plan));
+
+    // Null / negative / inconsistent argument guards return NULL before touching Vulkan.
+    assert(!video_device_create(0, 1, NULL, 0, &features, &plan, &out));
+    assert(!video_device_create(1, 0, NULL, 0, &features, &plan, &out));
+    assert(!video_device_create(1, 1, NULL, 0, NULL, &plan, &out));
+    assert(!video_device_create(1, 1, NULL, 0, &features, NULL, &out));
+    assert(!video_device_create(1, 1, NULL, 0, &features, &plan, NULL));
+    assert(!video_device_create(1, 1, NULL, -1, &features, &plan, &out));
+    assert(!video_device_create(1, 1, NULL, 1, &features, &plan, &out));
+
+    // Malformed plan guards prevent OOB priorities/queues reads.
+    VideoVkPlan bad = plan;
+    bad.create_queue_count = 0;
+    assert(!validate_vk_plan(&bad));
+    assert(!video_device_create(1, 1, NULL, 0, &features, &bad, &out));
+
+    bad = plan;
+    bad.create_queue_count = VIDEO_VK_MAX_QUEUES + 1;
+    assert(!validate_vk_plan(&bad));
+
+    bad = plan;
+    bad.create_queues[0].queue_count = 3; // exceeds priorities[2]
+    assert(!validate_vk_plan(&bad));
+
+    bad = plan;
+    bad.host_queue = 2;
+    assert(!validate_vk_plan(&bad));
+
+    bad = plan;
+    bad.queue_create_flags = 0x10; // unknown flag
+    assert(!validate_vk_plan(&bad));
+
+    bad = plan;
+    bad.graphics_family = 7; // absent from create_queues
+    assert(!validate_vk_plan(&bad));
+
+    bad = plan;
+    bad.create_queues[0].queue_count = 1; // mismatches host_queue + 1 (2)
+    assert(!validate_vk_plan(&bad));
+
+    bad = plan;
+    bad.ffmpeg_queues[0].flags = 0;
+    assert(!validate_vk_plan(&bad));
+
+    bad = plan;
+    bad.ffmpeg_queues[0].num_queues = 0;
+    assert(!validate_vk_plan(&bad));
+
+    // Null guards on wait_idle and slot_free.
+    assert(video_device_wait_idle(NULL) == VK_ERROR_INITIALIZATION_FAILED);
+    video_slot_free(NULL, NULL);
+}
+
 int main(void) {
+    test_vulkan_ffi_guards();
     test_overlay_recovery();
     test_rgba_output();
     Source source = {0};

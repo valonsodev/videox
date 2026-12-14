@@ -39,10 +39,8 @@ static AVBufferRef *matched_device(Device *d, bool nvidia) {
     VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceDrmPropertiesEXT drm = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
-    for (int i = 0; i < d->count; i++) {
-        if (!strcmp(d->extensions[i], VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME))
-            id.pNext = &drm;
-    }
+    if (d->has_drm_ext)
+        id.pNext = &drm;
     VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                          .pNext = &id};
     vkGetPhysicalDeviceProperties2(d->vk->phys_device, &props);
@@ -65,40 +63,20 @@ static AVBufferRef *matched_device(Device *d, bool nvidia) {
     return result;
 }
 
-// Pick a hardware decoder that can feed the Vulkan renderer. FFmpeg verifies
-// the actual stream profile and retries get_format without failed formats.
-static AVBufferRef *decoder_device(Device *d, enum AVCodecID codec) {
-    const char *extension = NULL;
-    switch (codec) {
-    case AV_CODEC_ID_H264:
-        extension = "VK_KHR_video_decode_h264";
-        break;
-    case AV_CODEC_ID_HEVC:
-        extension = "VK_KHR_video_decode_h265";
-        break;
-    case AV_CODEC_ID_AV1:
-        extension = "VK_KHR_video_decode_av1";
-        break;
-    case AV_CODEC_ID_VP9:
-        extension = "VK_KHR_video_decode_vp9";
-        break;
+// Pick a hardware decoder matching the backend policy resolved in Rust.
+// FFmpeg verifies the actual stream profile and retries get_format without failed formats.
+static AVBufferRef *decoder_device(Device *d, int backend) {
+    switch (backend) {
+    case VIDEO_VK_DECODE_VULKAN:
+        return av_buffer_ref(d->hw);
+    case VIDEO_VK_DECODE_NVDEC:
+        return matched_device(d, true);
+    case VIDEO_VK_DECODE_VAAPI:
+        return matched_device(d, false);
+    case VIDEO_VK_DECODE_SOFTWARE:
     default:
-        break;
-    }
-    const char *test = getenv("WGPU_VIDEO_DECODER");
-    VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(d->vk->phys_device, &props);
-    // NVIDIA supports coincident output/DPB without separate reference
-    // images on some profiles. FFmpeg 9 allocates separate images anyway.
-    // Prefer NVDEC and an explicit device-to-device transfer on this vendor.
-    if (extension && !test && props.vendorID != 0x10de) {
-        for (int i = 0; i < d->count; i++)
-            if (!strcmp(extension, d->extensions[i]))
-                return av_buffer_ref(d->hw);
-    }
-    if (test && !strcmp(test, "software"))
         return NULL;
-    return matched_device(d, props.vendorID == 0x10de);
+    }
 }
 
 // CUDA's FFmpeg transfer is a device-to-device copy into exportable Vulkan

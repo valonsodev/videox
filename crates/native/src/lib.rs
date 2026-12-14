@@ -13,10 +13,13 @@ mod decoder;
 mod ffi;
 mod metadata;
 mod packet;
+mod platform;
+mod vulkan;
 
 pub use decoder::{AudioDecoder, Frame, GpuFrame, Pixels, ThumbnailVideo, VideoDecoder};
 pub use metadata::{DecoderKind, Kind, MediaInfo, SourceColor, Track};
 pub use packet::Packet;
+pub use platform::validate_size;
 
 use anyhow::{Context, Result, bail, ensure};
 use ffi::{AVERROR_INVALIDDATA, NativeDevice, NativeSource};
@@ -63,6 +66,14 @@ pub struct Device {
     raw: NonNull<NativeDevice>,
     handle: u64,
     family: u32,
+    #[cfg(not(any(windows, target_os = "macos")))]
+    host_queue: u32,
+    #[cfg(not(any(windows, target_os = "macos")))]
+    internally_synchronized: bool,
+    #[cfg(not(any(windows, target_os = "macos")))]
+    vendor_id: u32,
+    #[cfg(not(any(windows, target_os = "macos")))]
+    video_decode_caps: vulkan::VulkanVideoDecodeCaps,
     // Keep the host instance/device alive until after `video_device_free` runs in `Drop`.
     _owner: Box<dyn Send + Sync>,
 }
@@ -97,24 +108,40 @@ impl Device {
             "null Vulkan instance or physical device"
         );
         ensure!(!features.is_null(), "null Vulkan feature chain");
-        ensure!(
-            extensions.iter().all(|p| !p.is_null()),
-            "null Vulkan extension name"
-        );
         let count = c_int::try_from(extensions.len()).context("too many Vulkan extensions")?;
-        let (mut handle, mut family) = (0u64, 0u32);
+        // SAFETY: Caller guarantees every non-null extension pointer is a valid
+        // static NUL-terminated C string; `parse_extensions` rejects null entries.
+        let ext_caps = unsafe { vulkan::parse_extensions(extensions) }?;
+        let mut probe = vulkan::RawVkProbe::default();
+        // SAFETY: `physical` is a valid non-null `VkPhysicalDevice` per caller
+        // contract and `probe` is an exclusively owned writable `RawVkProbe`.
+        let probed = unsafe {
+            ffi::video_vulkan_probe(
+                physical,
+                c_int::from(ext_caps.has_internal_sync),
+                &mut probe,
+            )
+        };
+        ensure!(
+            probed == 0,
+            "failed to probe Vulkan physical device capabilities"
+        );
+        let plan = vulkan::plan_vulkan_device(&probe, ext_caps, vulkan::QueueMode::from_env())
+            .context("no compatible Vulkan video device or safely synchronized graphics queue")?;
+        let mut handle = 0u64;
         // SAFETY: Non-null handles, feature chain, and extension pointers are verified
         // above; caller upholds Vulkan handle validity, `'static` extension strings,
-        // `VkPhysicalDeviceFeatures2` layout, and `owner` lifetime.
+        // `VkPhysicalDeviceFeatures2` layout, and `owner` lifetime. `plan.raw` was
+        // constructed and bounds-checked by `plan_vulkan_device`.
         let raw = NonNull::new(unsafe {
-            ffi::video_device_new(
+            ffi::video_device_create(
                 instance,
                 physical,
                 extensions.as_ptr(),
                 count,
                 features,
+                &plan.raw,
                 &mut handle,
-                &mut family,
             )
         })
         .context("no compatible Vulkan video device or safely synchronized graphics queue")?;
@@ -122,7 +149,11 @@ impl Device {
         Ok(Arc::new(Self {
             raw,
             handle,
-            family,
+            family: plan.graphics_family(),
+            host_queue: plan.host_queue(),
+            internally_synchronized: plan.internally_synchronized(),
+            vendor_id: plan.vendor_id,
+            video_decode_caps: plan.video_decode_caps,
             _owner: Box::new(owner),
         }))
     }
@@ -167,15 +198,16 @@ impl Device {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn host_queue(&self) -> u32 {
-        // SAFETY: `self.raw` is a live `NativeDevice` and `host_queue` is immutable
-        // after `video_device_new`.
-        unsafe { ffi::video_host_queue(self.raw.as_ptr()) }
+        self.host_queue
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn internally_synchronized(&self) -> bool {
-        // SAFETY: `self.raw` is a live `NativeDevice` and `flags` is immutable after
-        // `video_device_new`.
-        unsafe { ffi::video_internal_sync(self.raw.as_ptr()) != 0 }
+        self.internally_synchronized
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(crate) fn select_decode_backend(&self, codec_name: &str) -> c_int {
+        vulkan::select_decoder_backend_from_env(self.vendor_id, self.video_decode_caps, codec_name)
+            .as_native()
     }
     pub fn family(&self) -> u32 {
         self.family
@@ -183,7 +215,7 @@ impl Device {
 }
 impl Drop for Device {
     fn drop(&mut self) {
-        // SAFETY: `self.raw` was created by `video_device_new` or `video_platform_new`
+        // SAFETY: `self.raw` was created by `video_device_create` or `video_platform_new`
         // and is uniquely owned here. `Drop::drop` runs before fields drop, so
         // `self._owner` keeps the host graphics instance/device alive until after
         // `video_device_free` returns.
@@ -383,14 +415,6 @@ impl Source {
     }
 }
 
-pub fn validate_size(w: u32, h: u32) -> Result<()> {
-    ensure!(
-        (1..=16384).contains(&w) && (1..=16384).contains(&h),
-        "output dimensions must be in 1..=16384"
-    );
-    Ok(())
-}
-
 // Compile-time thread-safety contract assertions.
 // Negative `!Sync` assertions for `Source`, `VideoDecoder`, `AudioDecoder`,
 // `ThumbnailVideo`, and `Packet`
@@ -507,5 +531,28 @@ mod tests {
             std::mem::size_of::<Option<Packet>>(),
             std::mem::size_of::<Packet>()
         );
+    }
+
+    #[test]
+    fn video_rgba_size_matches_packed_rgba_and_rejects_invalid_dimensions() {
+        for (w, h) in [(1, 1), (13, 7), (1920, 1080), (3840, 2160), (7680, 4320)] {
+            let o = ffi::Output {
+                width: w,
+                height: h,
+                ..ffi::Output::default()
+            };
+            // SAFETY: `o` is a valid `Output` struct with positive dimensions.
+            let native_len = check(unsafe { ffi::video_rgba_size(&o) }).unwrap() as usize;
+            assert_eq!(native_len, (w as usize) * (h as usize) * 4);
+        }
+        for (w, h) in [(0, 1080), (-1, 1080), (1920, 0), (1920, -4)] {
+            let o = ffi::Output {
+                width: w,
+                height: h,
+                ..ffi::Output::default()
+            };
+            // SAFETY: `o` is a valid `Output` struct; FFmpeg rejects non-positive dimensions.
+            assert!(check(unsafe { ffi::video_rgba_size(&o) }).is_err());
+        }
     }
 }

@@ -244,6 +244,16 @@ pub(crate) fn has_track(source: &Source, id: i32, kind: Kind) -> bool {
     id >= 0 && source.query_info(id, &mut raw) && Kind::from_native(raw.kind) == kind
 }
 
+pub(crate) fn track_codec(source: &Source, id: i32, kind: Kind) -> Option<String> {
+    let mut raw = RawInfo::default();
+    if id < 0 || !source.query_info(id, &mut raw) || Kind::from_native(raw.kind) != kind {
+        return None;
+    }
+    // SAFETY: `query_info` returned `true`, so `raw.name` is either NULL or a
+    // static NUL-terminated FFmpeg codec name borrowed from `source`.
+    Some(unsafe { cstr_lossy(raw.name) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

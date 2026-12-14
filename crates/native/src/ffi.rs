@@ -4,6 +4,8 @@
 //! callers never depend on `sizeof(AVPacket)` or `bindgen`/`libclang`, while
 //! still catching mismatched handle pointers at compile time.
 
+#[cfg(not(any(windows, target_os = "macos")))]
+use crate::vulkan::{RawVkPlan, RawVkProbe};
 use std::ffi::{c_char, c_int, c_void};
 use std::marker::{PhantomData, PhantomPinned};
 
@@ -118,23 +120,25 @@ unsafe extern "C" {
 
     // Native media/GPU/subtitle boundary in `media.c`.
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub(crate) fn video_device_new(
+    pub(crate) fn video_vulkan_probe(
+        physical: u64,
+        query_internal_sync: c_int,
+        out: *mut RawVkProbe,
+    ) -> c_int;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(crate) fn video_device_create(
         instance: u64,
         physical: u64,
         extensions: *const *const c_char,
         count: c_int,
         features: *const c_void,
+        plan: *const RawVkPlan,
         out: *mut u64,
-        family: *mut u32,
     ) -> *mut NativeDevice;
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn video_platform_new(device: *mut c_void, queue: *mut c_void) -> *mut NativeDevice;
     #[cfg(not(any(windows, target_os = "macos")))]
     pub(crate) fn video_device_wait_idle(d: *mut NativeDevice) -> c_int;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pub(crate) fn video_host_queue(d: *mut NativeDevice) -> u32;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pub(crate) fn video_internal_sync(d: *mut NativeDevice) -> c_int;
     pub(crate) fn video_device_free(d: *mut NativeDevice);
     pub(crate) fn video_slot_free(d: *mut NativeDevice, s: *mut NativeSlot);
     pub(crate) fn video_alloc(
@@ -167,6 +171,7 @@ unsafe extern "C" {
         channels: c_int,
         sidecar: *mut NativeSource,
         thumbnail_threads: c_int,
+        decode_backend: c_int,
     ) -> *mut NativeDecoder;
     pub(crate) fn video_swap_picture(d: *mut NativeDecoder);
     pub(crate) fn video_decoder_flush(d: *mut NativeDecoder, flush_subs: c_int);

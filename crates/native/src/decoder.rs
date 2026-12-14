@@ -76,20 +76,29 @@
 use crate::ffi::{self, NativeDecoder, NativeSlot, Output};
 use crate::metadata::{self, DecoderKind, Kind, SourceColor};
 use crate::packet::{AvPacket, Origin, Packet};
+use crate::platform::{SlotPool, SlotSpec, validate_output_extent};
 use crate::{Device, Source, check, validate_size};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::c_int,
     ptr::{self, NonNull},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
 };
 
 struct Slot {
     raw: *mut NativeSlot,
     device: Arc<Device>,
 }
-// SAFETY: A `Slot` is uniquely owned by one `GpuFrame` or stored in the `Mutex`-guarded
-// pool. `video_slot_free` is thread-safe on all backends (libplacebo Vulkan locks,
+impl Slot {
+    fn empty(device: Arc<Device>) -> Self {
+        Self {
+            raw: ptr::null_mut(),
+            device,
+        }
+    }
+}
+// SAFETY: A `Slot` is uniquely owned by one `GpuFrame` or stored in the `SlotPool`.
+// `video_slot_free` is thread-safe on all backends (libplacebo Vulkan locks,
 // COM `Release` on D3D11/D3D12, `CFRelease` on Metal), and `self.device` keeps the
 // native device alive until after `Slot::drop`.
 unsafe impl Send for Slot {}
@@ -98,21 +107,20 @@ unsafe impl Send for Slot {}
 unsafe impl Sync for Slot {}
 impl Drop for Slot {
     fn drop(&mut self) {
-        // SAFETY: `self.device` is alive until after `Drop::drop` finishes, `self.raw`
-        // is either NULL or a `NativeSlot` created for `self.device`, and `video_slot_free`
-        // safely ignores NULL.
-        unsafe { ffi::video_slot_free(self.device.raw.as_ptr(), self.raw) }
+        if !self.raw.is_null() {
+            // SAFETY: `self.device` is alive until after `Drop::drop` finishes, and
+            // `self.raw` is a non-null `NativeSlot` created for `self.device`.
+            unsafe { ffi::video_slot_free(self.device.raw.as_ptr(), self.raw) }
+        }
     }
 }
-type Slots = Mutex<Vec<Slot>>;
 pub struct GpuFrame {
     slot: Option<Slot>,
-    pool: Weak<Slots>,
+    pool: Weak<SlotPool<Slot>>,
+    spec: SlotSpec,
     image: u64,
     sem: u64,
     value: u64,
-    hdr: bool,
-    size: (u32, u32),
 }
 impl GpuFrame {
     /// For hosts which hold their own COM reference but cannot signal when
@@ -122,10 +130,10 @@ impl GpuFrame {
         self.pool = Weak::new();
     }
     pub fn hdr(&self) -> bool {
-        self.hdr
+        self.spec.format.is_hdr()
     }
     pub fn size(&self) -> (u32, u32) {
-        self.size
+        (self.spec.width, self.spec.height)
     }
     pub fn image(&self) -> u64 {
         self.image
@@ -143,12 +151,10 @@ impl GpuFrame {
 }
 impl Drop for GpuFrame {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.upgrade()
-            && let Ok(mut slots) = pool.lock()
-            && slots.len() < 8
-            && let Some(slot) = self.slot.take()
+        if let Some(slot) = self.slot.take()
+            && let Some(pool) = self.pool.upgrade()
         {
-            slots.push(slot);
+            pool.release(self.spec, slot);
         }
     }
 }
@@ -186,7 +192,7 @@ struct Codec {
     raw: NonNull<NativeDecoder>,
     // Retained until after `video_decoder_free` runs in `Drop`.
     device: Option<Arc<Device>>,
-    pool: Arc<Slots>,
+    pool: Arc<SlotPool<Slot>>,
     out: Output,
     valid: bool,
     input: Origin,
@@ -222,15 +228,22 @@ impl Codec {
                 (Kind::Audio, rate, c_int::from(channels))
             }
         };
-        ensure!(
-            metadata::has_track(source, id, kind),
-            "invalid {kind:?} track {id}"
-        );
+        let codec_name = metadata::track_codec(source, id, kind)
+            .with_context(|| format!("invalid {kind:?} track {id}"))?;
         ensure!(
             subtitle < 0
                 || metadata::has_track(sidecar.unwrap_or(source), subtitle, Kind::Subtitle),
             "invalid subtitle track"
         );
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let decode_backend = device
+            .as_deref()
+            .map_or(0, |d| d.select_decode_backend(&codec_name));
+        #[cfg(any(windows, target_os = "macos"))]
+        let decode_backend = {
+            let _ = &codec_name;
+            0
+        };
         // SAFETY: `source` (and `sidecar`, if present) are live opened `NativeSource`s
         // (`!Sync`, no concurrent mutation). If `device` is `Some`, its `Arc<Device>`
         // is stored inside the returned `Codec` and outlives `video_decoder_free`.
@@ -246,6 +259,7 @@ impl Codec {
                 channels,
                 sidecar.map_or(ptr::null_mut(), |s| s.raw.as_ptr()),
                 c_int::from(thumbnail_threads),
+                decode_backend,
             )
         })
         .with_context(|| format!("cannot initialize decoder for stream {id}"))?;
@@ -330,11 +344,9 @@ impl Codec {
             o.height = h as c_int;
             (w, h)
         } else {
-            let w = u32::try_from(o.width).context("invalid decoded frame width")?;
-            let h = u32::try_from(o.height).context("invalid decoded frame height")?;
-            validate_size(w, h)?;
-            (w, h)
+            validate_output_extent(o.width, o.height)?
         };
+        let spec = SlotSpec::new(width, height, hdr);
         let decoder = DecoderKind::from_native(o.decoder);
         let source_color = SourceColor {
             depth: o.depth,
@@ -360,36 +372,38 @@ impl Codec {
         if let Some(device) = &self.device {
             let mut slot = self
                 .pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop()
-                .unwrap_or_else(|| Slot {
-                    raw: ptr::null_mut(),
-                    device: device.clone(),
-                });
+                .acquire(spec)
+                .unwrap_or_else(|| Slot::empty(device.clone()));
             // SAFETY: Only `VideoDecoder` and `ThumbnailVideo` call this, so `self.raw` is
             // an exclusively borrowed video decoder holding a valid decoded frame
             // (`self.valid`), `o` has validated dimensions in `1..=16384`, and
             // `slot.raw` is either NULL or a retired slot belonging to `self.device`
-            // (whose `Arc<Device>` stays alive inside `slot`).
+            // with matching `spec` (whose `Arc<Device>` stays alive inside `slot`).
             let rendered = unsafe {
-                ffi::video_render_gpu(self.raw.as_ptr(), o, &mut slot.raw, c_int::from(hdr), delay)
+                ffi::video_render_gpu(
+                    self.raw.as_ptr(),
+                    o,
+                    &mut slot.raw,
+                    c_int::from(spec.format.is_hdr()),
+                    delay,
+                )
             };
             if rendered >= 0 && !slot.raw.is_null() {
                 out.pixels = Pixels::Gpu(GpuFrame {
                     slot: Some(slot),
                     pool: Arc::downgrade(&self.pool),
+                    spec,
                     image: o.image,
                     sem: o.sem,
                     value: o.value,
-                    hdr,
-                    size: (out.width, out.height),
                 });
                 out.pass_ns = o.pass_ns;
                 out.mask_bytes = o.mask_bytes;
                 out.upload_bytes = o.upload_bytes;
                 return Ok(out);
             }
+            // On failure `slot` drops here (freeing any native allocation)
+            // without returning to the pool, then falls back to CPU RGBA.
         }
         // SAFETY: `o` is a valid `Output` with dimensions validated in `1..=16384`.
         let len = usize::try_from(check(unsafe { ffi::video_rgba_size(o) })?)
