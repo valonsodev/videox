@@ -9,6 +9,9 @@
 //!
 //! Features are additive and both modules can be enabled together.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(all(
     any(feature = "wgpu30", feature = "wgpu31"),
     not(any(windows, target_os = "macos"))

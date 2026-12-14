@@ -10,6 +10,8 @@ pub(crate) struct AvPacket(NonNull<ffi::AvPacket>);
 impl AvPacket {
     /// Allocates an empty FFmpeg packet via `av_packet_alloc()`.
     pub(crate) fn alloc() -> Result<Self> {
+        // SAFETY: `av_packet_alloc` has no preconditions and returns either a
+        // freshly allocated `AVPacket` owned by the caller or NULL on OOM.
         let Some(ptr) = NonNull::new(unsafe { ffi::av_packet_alloc() }) else {
             bail!("packet allocation failed");
         };
@@ -19,8 +21,9 @@ impl AvPacket {
     /// Creates an independently owned header sharing the reference-counted
     /// compressed payload buffer (`av_packet_clone`), without copying data.
     pub(crate) fn try_clone(&self) -> Option<Self> {
-        // SAFETY: `self.0` points to a valid live `AVPacket`. `av_packet_clone`
-        // allocates a new header and increments the `AVBufferRef` refcount.
+        // SAFETY: `self.0` points to a valid live `AVPacket` and `AvPacket` is `!Sync`,
+        // so no other thread concurrently mutates its header while `av_packet_clone`
+        // allocates a new header and atomically increments `AVBufferRef` refcounts.
         NonNull::new(unsafe { ffi::av_packet_clone(self.0.as_ptr()) }).map(Self)
     }
 
@@ -31,14 +34,18 @@ impl AvPacket {
         unsafe { ffi::av_packet_unref(self.0.as_ptr()) };
     }
 
+    pub(crate) fn as_ptr(&self) -> *const ffi::AvPacket {
+        self.0.as_ptr()
+    }
+
     pub(crate) fn as_mut_ptr(&mut self) -> *mut ffi::AvPacket {
         self.0.as_ptr()
     }
 }
 
-// SAFETY: Each `AvPacket` has a single Rust owner. Shared compressed payloads
-// inside FFmpeg use atomic `AVBufferRef` reference counts, so moving a packet
-// (or clones of it) across threads is thread-safe.
+// SAFETY: Each `AvPacket` has a single Rust owner (`!Sync`). Shared compressed
+// payloads inside FFmpeg use atomic `AVBufferRef` reference counts, so moving a
+// packet (or clones of it) across threads is thread-safe.
 unsafe impl Send for AvPacket {}
 
 impl Drop for AvPacket {
@@ -51,6 +58,13 @@ impl Drop for AvPacket {
 }
 
 /// Demuxed compressed packet with source-relative presentation metadata.
+///
+/// `Packet` is `Send` (packets may be moved to a decoder thread) and `!Sync`:
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<wgpu_video_native::Packet>();
+/// ```
 pub struct Packet {
     raw: AvPacket,
     pos: i64,
@@ -75,8 +89,8 @@ impl Packet {
         }
     }
 
-    pub(crate) fn as_mut_ptr(&mut self) -> *mut ffi::AvPacket {
-        self.raw.as_mut_ptr()
+    pub(crate) fn as_ptr(&self) -> *const ffi::AvPacket {
+        self.raw.as_ptr()
     }
 
     /// Byte offset in the input, when reported by the demuxer.

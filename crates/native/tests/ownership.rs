@@ -190,3 +190,69 @@ fn loop_eof_reset_io_and_backward_seek() {
     let after = src.read().unwrap().expect("expected packet after seek(0)");
     assert!(after.size > 0);
 }
+
+#[test]
+#[ignore = "generate test media as described in docs/build.md"]
+fn audio_decode_and_thumbnail_hold_render() {
+    // Verify audio rate overflow rejection and safe f32 audio decoding.
+    let mut src = Source::open(&fixture("main10.mkv")).unwrap();
+    let info = src.info();
+    let a_id = info.first(Kind::Audio).unwrap();
+    assert!(src.audio(a_id, 0, 2).is_err());
+    assert!(src.audio(a_id, 48_000, 0).is_err());
+    assert!(src.audio(a_id, u32::MAX, 2).is_err());
+
+    src.select(-1, a_id, -1);
+    let mut adec = src.audio(a_id, 48_000, 2).unwrap();
+    let mut got_audio = false;
+    while let Some(mut pkt) = src.read().unwrap() {
+        if pkt.stream != a_id {
+            continue;
+        }
+        adec.send(Some(&mut pkt)).unwrap();
+        if adec.receive().unwrap().is_some() {
+            let (_pts, samples) = adec.audio().unwrap();
+            assert!(!samples.is_empty());
+            assert_eq!(samples.len() % 2, 0);
+            got_audio = true;
+            break;
+        }
+    }
+    assert!(got_audio, "expected at least one decoded audio frame");
+
+    // Verify ThumbnailVideo hold + rotated RGBA render + SwapGuard restoration.
+    let mut rot = Source::open(&fixture("thumbnail-rotated.mp4")).unwrap();
+    let v_id = rot.info().first(Kind::Video).unwrap();
+    rot.select(v_id, -1, -1);
+    assert!(rot.thumbnail_video(v_id, None, 0).is_err());
+    let mut thumb = rot.thumbnail_video(v_id, None, 1).unwrap();
+    let mut held = false;
+    while let Some(mut pkt) = rot.read().unwrap() {
+        if pkt.stream != v_id {
+            continue;
+        }
+        thumb.send(Some(&mut pkt)).unwrap();
+        if thumb.receive().unwrap().is_some() {
+            thumb.hold().unwrap();
+            held = true;
+            break;
+        }
+    }
+    if !held {
+        thumb.send(None).unwrap();
+        if thumb.receive().unwrap().is_some() {
+            thumb.hold().unwrap();
+            held = true;
+        }
+    }
+    assert!(held, "expected a decoded thumbnail picture");
+    // Render twice to verify SwapGuard restores the held picture cleanly.
+    for _ in 0..2 {
+        let frame = thumb.render((90, 160)).unwrap();
+        let Pixels::Rgba(buf) = frame.pixels else {
+            panic!("expected CPU RGBA thumbnail");
+        };
+        assert_eq!((frame.width, frame.height), (90, 160));
+        assert_eq!(buf.len(), 90 * 160 * 4);
+    }
+}

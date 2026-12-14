@@ -27,6 +27,9 @@ void video_slot_free(Device *d, Slot *slot) {
     }
 }
 Device *video_platform_new(void *raw, void *unused) {
+    (void)unused;
+    if (!raw)
+        return NULL;
     @autoreleasepool {
         id<MTLDevice> device = (__bridge id<MTLDevice>)raw;
         Device *d = calloc(1, sizeof(*d));

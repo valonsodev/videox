@@ -55,6 +55,8 @@ void video_device_free(Device *d) {
     free(d);
 }
 Device *video_platform_new(ID3D12Device *host, ID3D12CommandQueue *queue) {
+    if (!host || !queue)
+        return NULL;
     Device *d = calloc(1, sizeof(*d));
     if (!d)
         return NULL;

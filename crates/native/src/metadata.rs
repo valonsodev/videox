@@ -4,9 +4,9 @@
 //! conversion (`CStr::to_string_lossy`) instead of `str::from_utf8_unchecked`,
 //! and numeric metadata such as HLS `variant_bitrate` is parsed in Rust.
 
-use crate::ffi::{self, NativeSource, RawInfo};
-use std::ffi::{CStr, c_char};
-use std::ptr::NonNull;
+use crate::Source;
+use crate::ffi::RawInfo;
+use std::ffi::{CStr, c_char, c_int};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderKind {
@@ -19,7 +19,7 @@ pub enum DecoderKind {
 }
 
 impl DecoderKind {
-    pub(crate) fn from_native(code: i32) -> Self {
+    pub(crate) fn from_native(code: c_int) -> Self {
         match code {
             1 => Self::VulkanVideo,
             2 => Self::Nvdec,
@@ -52,7 +52,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub(crate) fn from_native(kind: i32) -> Self {
+    pub(crate) fn from_native(kind: c_int) -> Self {
         match kind {
             0 => Self::Video,
             1 => Self::Audio,
@@ -124,11 +124,15 @@ impl MediaInfo {
 
 /// Converts a nullable C string to an owned UTF-8 `String` without UB on
 /// invalid UTF-8 bytes from untrusted media containers.
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to a valid NUL-terminated C string whose
+/// memory remains readable and unmutated for the duration of this call.
 pub(crate) unsafe fn cstr_lossy(ptr: *const c_char) -> String {
     if ptr.is_null() {
         String::new()
     } else {
-        // SAFETY: Caller guarantees `ptr` points to a valid NUL-terminated C string.
+        // SAFETY: Caller guarantees `ptr` points to a valid, live NUL-terminated C string.
         unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned()
@@ -164,27 +168,47 @@ pub(crate) fn parse_variant_bitrate(raw: &str) -> i64 {
     acc
 }
 
-pub(crate) fn build_media_info(source: NonNull<NativeSource>) -> MediaInfo {
+pub(crate) fn build_media_info(source: &Source) -> MediaInfo {
     let mut raw = RawInfo::default();
-    unsafe { ffi::video_info(source.as_ptr(), -1, &mut raw) };
+    let has_container = source.query_info(-1, &mut raw);
+    let (title, format) = if has_container {
+        // SAFETY: `query_info` returned `true`, so `video_info` populated `raw.title`
+        // and `raw.name` with either NULL or NUL-terminated strings borrowed from
+        // `source`'s `AVFormatContext` (which is `!Sync` and kept alive by `&Source`).
+        unsafe { (cstr_lossy(raw.title), cstr_lossy(raw.name)) }
+    } else {
+        (String::new(), String::new())
+    };
     let mut info = MediaInfo {
-        title: unsafe { cstr_lossy(raw.title) },
-        format: unsafe { cstr_lossy(raw.name) },
-        duration: (raw.duration > 0).then_some(raw.duration),
-        seekable: raw.id != 0,
+        title,
+        format,
+        duration: (has_container && raw.duration > 0).then_some(raw.duration),
+        seekable: has_container && raw.id != 0,
         tracks: vec![],
         chapters: vec![],
     };
-    for id in 0.. {
-        if unsafe { ffi::video_info(source.as_ptr(), id, &mut raw) } == 0 {
+    for id in 0..=c_int::MAX {
+        if !source.query_info(id, &mut raw) {
             break;
         }
         let kind = Kind::from_native(raw.kind);
         let bitrate = if raw.variant_bitrate.is_null() {
             raw.bitrate
         } else {
+            // SAFETY: `video_info` returned `1`, so `raw.variant_bitrate` points to
+            // a NUL-terminated string owned by `source`'s live `AVFormatContext`.
             let tag = unsafe { cstr_lossy(raw.variant_bitrate) };
             parse_variant_bitrate(&tag)
+        };
+        // SAFETY: `video_info` returned `1`, so `raw.name`, `raw.language`, and
+        // `raw.title` are either NULL or valid NUL-terminated C strings owned by
+        // `source`'s live, unmutated `AVFormatContext`.
+        let (codec, language, title) = unsafe {
+            (
+                cstr_lossy(raw.name),
+                cstr_lossy(raw.language),
+                cstr_lossy(raw.title),
+            )
         };
         let track = Track {
             id: raw.id,
@@ -202,9 +226,9 @@ pub(crate) fn build_media_info(source: NonNull<NativeSource>) -> MediaInfo {
             start: raw.start,
             duration: raw.duration,
             bitrate,
-            codec: unsafe { cstr_lossy(raw.name) },
-            language: unsafe { cstr_lossy(raw.language) },
-            title: unsafe { cstr_lossy(raw.title) },
+            codec,
+            language,
+            title,
         };
         if kind == Kind::Chapter {
             info.chapters.push(track);
@@ -215,11 +239,9 @@ pub(crate) fn build_media_info(source: NonNull<NativeSource>) -> MediaInfo {
     info
 }
 
-pub(crate) fn has_track(source: NonNull<NativeSource>, id: i32, kind: Kind) -> bool {
+pub(crate) fn has_track(source: &Source, id: i32, kind: Kind) -> bool {
     let mut raw = RawInfo::default();
-    id >= 0
-        && unsafe { ffi::video_info(source.as_ptr(), id, &mut raw) } != 0
-        && Kind::from_native(raw.kind) == kind
+    id >= 0 && source.query_info(id, &mut raw) && Kind::from_native(raw.kind) == kind
 }
 
 #[cfg(test)]
@@ -228,8 +250,10 @@ mod tests {
 
     #[test]
     fn cstr_lossy_handles_null_and_invalid_utf8() {
+        // SAFETY: `cstr_lossy` explicitly accepts NULL.
         assert_eq!(unsafe { cstr_lossy(std::ptr::null()) }, "");
         let bytes = [b'o', b'k', 0xff, 0xfe, b'!', 0];
+        // SAFETY: `bytes` is a valid, NUL-terminated stack array for the duration of the call.
         let s = unsafe { cstr_lossy(bytes.as_ptr().cast::<c_char>()) };
         assert_eq!(s, "ok\u{FFFD}\u{FFFD}!");
     }

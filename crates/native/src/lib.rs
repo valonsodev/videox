@@ -1,4 +1,13 @@
 //! Internal ownership boundary for FFmpeg, libass and libplacebo.
+//!
+//! Raw FFI declarations remain crate-private:
+//!
+//! ```compile_fail,E0603
+//! let _ = wgpu_video_native::ffi::av_packet_alloc;
+//! ```
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod ffi;
 mod metadata;
@@ -11,9 +20,12 @@ use anyhow::{Context, Result, bail, ensure};
 use ffi::{AVERROR_INVALIDDATA, NativeDecoder, NativeDevice, NativeSlot, NativeSource, Output};
 use packet::AvPacket;
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_void},
     ptr::{self, NonNull},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// FFmpeg rejected a damaged packet. Fatal errors have a different type.
@@ -26,16 +38,21 @@ impl std::fmt::Display for InvalidData {
 }
 impl std::error::Error for InvalidData {}
 
-fn check(n: i32) -> Result<i32> {
+fn check(n: c_int) -> Result<c_int> {
     if n < 0 {
         if n == AVERROR_INVALIDDATA {
             return Err(InvalidData.into());
         }
         let mut buf = [0 as c_char; 128];
-        unsafe {
+        // SAFETY: `buf` is a valid writable 128-byte buffer for `av_strerror`.
+        // Forcing the last byte to NUL guarantees `CStr::from_ptr` stays in-bounds
+        // even if `av_strerror` returns an unknown-error fallback.
+        let msg = unsafe {
             ffi::av_strerror(n, buf.as_mut_ptr(), buf.len());
-            bail!("{}", CStr::from_ptr(buf.as_ptr()).to_string_lossy())
-        }
+            buf[buf.len() - 1] = 0;
+            CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+        };
+        bail!("{msg}");
     }
     Ok(n)
 }
@@ -44,16 +61,27 @@ pub struct Device {
     raw: NonNull<NativeDevice>,
     handle: u64,
     family: u32,
-    // Keep the host instance alive for native device destruction.
+    // Keep the host instance/device alive until after `video_device_free` runs in `Drop`.
     _owner: Box<dyn Send + Sync>,
 }
-// Native references are immutable after init. libplacebo and FFmpeg coordinate queue access.
+// SAFETY: `NativeDevice` handles and metadata are immutable after initialization.
+// Cross-thread queue/context access is synchronized by libplacebo/FFmpeg locks
+// (Vulkan), D3D11 immediate-context lock + free-threaded D3D12 queue (Windows),
+// and thread-safe `MTLCommandQueue`/`CIContext` (macOS).
 unsafe impl Send for Device {}
+// SAFETY: Shared `&Device` access only reads immutable fields or calls
+// internally synchronized native operations (except `wait_idle`, which is `unsafe`
+// and documents its host-queue exclusivity requirement).
 unsafe impl Sync for Device {}
 impl Device {
     /// # Safety
-    /// The Vulkan handles and feature chain must be valid, all extension strings must be static and
-    /// from the same adapter. Owner must keep the instance alive until dropped.
+    /// - `instance` and `physical` must be valid, live Vulkan handles (`VkInstance`,
+    ///   `VkPhysicalDevice`) from the same Vulkan instance.
+    /// - Every pointer in `extensions` must be a valid NUL-terminated `'static` C string
+    ///   naming an extension supported by `physical`.
+    /// - `features` must point to a valid, properly chained `VkPhysicalDeviceFeatures2`
+    ///   struct that remains readable for the duration of this call.
+    /// - `owner` must keep `instance` (and any referenced Vulkan state) alive until dropped.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub unsafe fn new(
         instance: u64,
@@ -62,19 +90,33 @@ impl Device {
         features: *const c_void,
         owner: impl Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
-        let (mut handle, mut family) = (0, 0);
+        ensure!(
+            instance != 0 && physical != 0,
+            "null Vulkan instance or physical device"
+        );
+        ensure!(!features.is_null(), "null Vulkan feature chain");
+        ensure!(
+            extensions.iter().all(|p| !p.is_null()),
+            "null Vulkan extension name"
+        );
+        let count = c_int::try_from(extensions.len()).context("too many Vulkan extensions")?;
+        let (mut handle, mut family) = (0u64, 0u32);
+        // SAFETY: Non-null handles, feature chain, and extension pointers are verified
+        // above; caller upholds Vulkan handle validity, `'static` extension strings,
+        // `VkPhysicalDeviceFeatures2` layout, and `owner` lifetime.
         let raw = NonNull::new(unsafe {
             ffi::video_device_new(
                 instance,
                 physical,
                 extensions.as_ptr(),
-                extensions.len() as _,
+                count,
                 features,
                 &mut handle,
                 &mut family,
             )
         })
         .context("no compatible Vulkan video device or safely synchronized graphics queue")?;
+        ensure!(handle != 0, "native Vulkan device returned null handle");
         Ok(Arc::new(Self {
             raw,
             handle,
@@ -83,27 +125,39 @@ impl Device {
         }))
     }
     /// # Safety
-    /// Pointers must refer to the host Metal device or D3D12 device and its
-    /// direct queue, kept live by owner.
+    /// - On Windows, `device` must be a valid `ID3D12Device*` and `queue` must be its
+    ///   matching `ID3D12CommandQueue*`.
+    /// - On macOS, `device` must be a valid Objective-C `id<MTLDevice>` pointer.
+    /// - `owner` must keep the host graphics device (and queue on Windows) alive until
+    ///   dropped.
     #[cfg(any(windows, target_os = "macos"))]
     pub unsafe fn platform(
         device: *mut c_void,
         queue: *mut c_void,
         owner: impl Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
+        ensure!(!device.is_null(), "null native graphics device");
+        #[cfg(windows)]
+        ensure!(!queue.is_null(), "null native command queue");
+        // SAFETY: Non-null pointers are verified above; caller guarantees valid host
+        // graphics handles kept alive by `owner` until after `Device::drop`.
         let raw = NonNull::new(unsafe { ffi::video_platform_new(device, queue) })
             .context("native video initialization failed")?;
         Ok(Arc::new(Self {
             raw,
-            handle: device as u64,
+            handle: device.addr() as u64,
             family: 0,
             _owner: Box::new(owner),
         }))
     }
     /// # Safety
-    /// The caller must have exclusive access to the host queue.
+    /// The caller must hold exclusive access to the host Vulkan queue (matching
+    /// `vkDeviceWaitIdle` external synchronization rules for the host queue).
     #[cfg(not(any(windows, target_os = "macos")))]
     pub unsafe fn wait_idle(&self) -> i32 {
+        // SAFETY: `self.raw` is a live `NativeDevice`. Caller guarantees exclusive
+        // host-queue access; `video_device_wait_idle` locks the native media queues
+        // before invoking `vkDeviceWaitIdle`.
         unsafe { ffi::video_device_wait_idle(self.raw.as_ptr()) }
     }
     pub fn handle(&self) -> u64 {
@@ -111,10 +165,14 @@ impl Device {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn host_queue(&self) -> u32 {
+        // SAFETY: `self.raw` is a live `NativeDevice` and `host_queue` is immutable
+        // after `video_device_new`.
         unsafe { ffi::video_host_queue(self.raw.as_ptr()) }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn internally_synchronized(&self) -> bool {
+        // SAFETY: `self.raw` is a live `NativeDevice` and `flags` is immutable after
+        // `video_device_new`.
         unsafe { ffi::video_internal_sync(self.raw.as_ptr()) != 0 }
     }
     pub fn family(&self) -> u32 {
@@ -123,6 +181,10 @@ impl Device {
 }
 impl Drop for Device {
     fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `video_device_new` or `video_platform_new`
+        // and is uniquely owned here. `Drop::drop` runs before fields drop, so
+        // `self._owner` keeps the host graphics instance/device alive until after
+        // `video_device_free` returns.
         unsafe { ffi::video_device_free(self.raw.as_ptr()) }
     }
 }
@@ -131,11 +193,19 @@ struct Slot {
     raw: *mut NativeSlot,
     device: Arc<Device>,
 }
-// Each slot has a single owner or lives in the locked free list.
+// SAFETY: A `Slot` is uniquely owned by one `GpuFrame` or stored in the `Mutex`-guarded
+// pool. `video_slot_free` is thread-safe on all backends (libplacebo Vulkan locks,
+// COM `Release` on D3D11/D3D12, `CFRelease` on Metal), and `self.device` keeps the
+// native device alive until after `Slot::drop`.
 unsafe impl Send for Slot {}
+// SAFETY: No `&Slot` operation reads, mutates, or dereferences `self.raw`; `self.raw`
+// is only touched under exclusive `&mut self` (during render reuse or `Drop`).
 unsafe impl Sync for Slot {}
 impl Drop for Slot {
     fn drop(&mut self) {
+        // SAFETY: `self.device` is alive until after `Drop::drop` finishes, `self.raw`
+        // is either NULL or a `NativeSlot` created for `self.device`, and `video_slot_free`
+        // safely ignores NULL.
         unsafe { ffi::video_slot_free(self.device.raw.as_ptr(), self.raw) }
     }
 }
@@ -169,16 +239,21 @@ impl GpuFrame {
         (self.sem, self.value)
     }
     pub fn device(&self) -> &Arc<Device> {
-        &self.slot.as_ref().unwrap().device
+        &self
+            .slot
+            .as_ref()
+            .expect("GpuFrame slot always present before Drop")
+            .device
     }
 }
 impl Drop for GpuFrame {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.upgrade() {
-            let mut slots = pool.lock().unwrap();
-            if slots.len() < 8 {
-                slots.push(self.slot.take().unwrap());
-            }
+        if let Some(pool) = self.pool.upgrade()
+            && let Ok(mut slots) = pool.lock()
+            && slots.len() < 8
+            && let Some(slot) = self.slot.take()
+        {
+            slots.push(slot);
         }
     }
 }
@@ -203,27 +278,118 @@ pub struct Frame {
     pub download_bytes: u64,
 }
 
-struct SourceHandle(NonNull<NativeSource>);
-// Only the atomic interrupt flag can be accessed by another thread.
-unsafe impl Send for SourceHandle {}
-unsafe impl Sync for SourceHandle {}
-impl Drop for SourceHandle {
-    fn drop(&mut self) {
-        unsafe { ffi::video_close(self.0.as_ptr()) }
+/// Callback invoked from FFmpeg's `AVIOInterruptCB` and `media.c` seek/preroll loops.
+///
+/// # Safety
+/// `ctx` must be either NULL or a pointer obtained from `Arc::as_ptr` on an
+/// `Arc<AtomicBool>` that remains alive for the duration of this call.
+unsafe extern "C" fn source_is_aborted(ctx: *const c_void) -> c_int {
+    if ctx.is_null() {
+        return 0;
     }
+    // SAFETY: Caller (`media.c`) passes the `abort_ctx` pointer registered by
+    // `UnopenedSource`/`Source`, which keeps the backing `Arc<AtomicBool>` alive
+    // until after `video_close` finishes all FFmpeg callbacks.
+    let flag = unsafe { &*ctx.cast::<AtomicBool>() };
+    c_int::from(flag.load(Ordering::Acquire))
 }
 
+/// Cross-thread cancellation handle for a [`Source`].
+///
+/// Setting the interrupt flag only updates a shared atomic boolean and never
+/// retains or closes the underlying FFmpeg `AVFormatContext`.
 #[derive(Clone)]
-pub struct Interrupt(Weak<SourceHandle>);
+pub struct Interrupt(Weak<AtomicBool>);
 impl Interrupt {
     pub fn set(&self, flag: bool) {
-        if let Some(s) = self.0.upgrade() {
-            unsafe { ffi::video_abort(s.0.as_ptr(), flag as _) }
+        if let Some(abort) = self.0.upgrade() {
+            abort.store(flag, Ordering::Release);
         }
     }
 }
 
-pub struct Source(Arc<SourceHandle>);
+/// RAII guard for a `NativeSource` between `video_alloc` and a successful `video_open`.
+/// Ensures no `Source` value can ever exist with an unopened (`fmt == NULL`) context.
+struct UnopenedSource {
+    raw: Option<NonNull<NativeSource>>,
+    abort: Arc<AtomicBool>,
+}
+impl UnopenedSource {
+    fn alloc() -> Result<Self> {
+        let abort = Arc::new(AtomicBool::new(false));
+        // SAFETY: `source_is_aborted` matches `VideoAbortCb` and `Arc::as_ptr(&abort)`
+        // points to a heap-allocated `AtomicBool` kept alive by `self.abort` until
+        // after `video_close` finishes.
+        let raw = NonNull::new(unsafe {
+            ffi::video_alloc(source_is_aborted, Arc::as_ptr(&abort).cast::<c_void>())
+        })
+        .context("source allocation failed")?;
+        Ok(Self {
+            raw: Some(raw),
+            abort,
+        })
+    }
+
+    fn as_ptr(&self) -> *mut NativeSource {
+        self.raw
+            .expect("UnopenedSource raw handle still owned")
+            .as_ptr()
+    }
+
+    fn interrupt(&self) -> Interrupt {
+        Interrupt(Arc::downgrade(&self.abort))
+    }
+
+    fn into_opened(mut self) -> Source {
+        let raw = self
+            .raw
+            .take()
+            .expect("UnopenedSource raw handle still owned");
+        Source {
+            raw,
+            abort: Arc::clone(&self.abort),
+        }
+    }
+}
+impl Drop for UnopenedSource {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            // SAFETY: `raw` was allocated by `video_alloc` and was not transferred to
+            // `Source`. `Drop::drop` runs before `self.abort` drops, so `abort_ctx`
+            // remains valid throughout `video_close`.
+            unsafe { ffi::video_close(raw.as_ptr()) };
+        }
+    }
+}
+
+/// Owned, opened media demuxer (`AVFormatContext`).
+///
+/// `Source` is `Send` (may be moved to a demuxer worker) and `!Sync` (FFmpeg's
+/// `AVFormatContext` is not safe for concurrent shared access; use [`Interrupt`]
+/// for cross-thread cancellation):
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<wgpu_video_native::Source>();
+/// ```
+pub struct Source {
+    raw: NonNull<NativeSource>,
+    // Kept alive until after `video_close` finishes in `Drop`.
+    abort: Arc<AtomicBool>,
+}
+// SAFETY: `Source` has exclusive ownership of `self.raw` (`!Sync`, `!Clone`), so
+// moving it between threads transfers all `AVFormatContext` access cleanly.
+// `self.abort` is a heap-allocated `Arc<AtomicBool>` whose address stays stable
+// across moves and outlives `video_close`.
+unsafe impl Send for Source {}
+impl Drop for Source {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was allocated by `video_alloc` and is uniquely owned by
+        // `self`. `Drop::drop` runs before fields drop, so `self.abort` remains alive
+        // throughout `video_close` while FFmpeg tears down I/O.
+        unsafe { ffi::video_close(self.raw.as_ptr()) };
+    }
+}
 impl Source {
     pub fn open(url: &str) -> Result<Self> {
         Self::open_with_headers(url, None)
@@ -241,47 +407,62 @@ impl Source {
     ) -> Result<Self> {
         let url = CString::new(url)?;
         let headers = headers.map(CString::new).transpose()?;
-        let ptr =
-            NonNull::new(unsafe { ffi::video_alloc() }).context("source allocation failed")?;
-        let s = Self(Arc::new(SourceHandle(ptr)));
-        register(s.interrupt());
+        let pending = UnopenedSource::alloc()?;
+        register(pending.interrupt());
         let headers_ptr = headers.as_ref().map_or(ptr::null(), |h| h.as_ptr());
-        check(unsafe { ffi::video_open(ptr.as_ptr(), url.as_ptr(), headers_ptr) })
+        // SAFETY: `pending` owns a freshly allocated, unopened `NativeSource`, `url` is
+        // a valid NUL-terminated C string, and `headers_ptr` is either NULL or a valid
+        // NUL-terminated C string for the duration of `video_open`.
+        check(unsafe { ffi::video_open(pending.as_ptr(), url.as_ptr(), headers_ptr) })
             .context("opening input")?;
-        Ok(s)
+        Ok(pending.into_opened())
     }
     pub fn interrupt(&self) -> Interrupt {
-        Interrupt(Arc::downgrade(&self.0))
+        Interrupt(Arc::downgrade(&self.abort))
+    }
+    pub(crate) fn query_info(&self, index: c_int, out: &mut ffi::RawInfo) -> bool {
+        // SAFETY: Every `Source` is successfully opened (`fmt != NULL`) and `!Sync`, so
+        // no concurrent thread accesses `AVFormatContext` during `video_info`. `out` is
+        // a valid writable `RawInfo`.
+        unsafe { ffi::video_info(self.raw.as_ptr(), index, out) != 0 }
     }
     pub fn info(&self) -> MediaInfo {
-        metadata::build_media_info(self.0.0)
+        metadata::build_media_info(self)
     }
     /// Enable a second live variant until its first random-access packet.
     pub fn enable(&mut self, stream: i32) {
-        unsafe { ffi::video_enable(self.0.0.as_ptr(), stream) }
+        // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
+        unsafe { ffi::video_enable(self.raw.as_ptr(), stream) }
     }
     pub fn select(&mut self, v: i32, a: i32, s: i32) {
-        unsafe { ffi::video_select(self.0.0.as_ptr(), v, a, s) }
+        // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
+        unsafe { ffi::video_select(self.raw.as_ptr(), v, a, s) }
     }
     pub fn reset_io(&mut self) {
-        unsafe { ffi::video_reset_io(self.0.0.as_ptr()) }
+        // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
+        unsafe { ffi::video_reset_io(self.raw.as_ptr()) }
     }
     pub fn seek(&mut self, us: i64) -> Result<()> {
-        check(unsafe { ffi::video_seek(self.0.0.as_ptr(), us) })?;
+        // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
+        check(unsafe { ffi::video_seek(self.raw.as_ptr(), us) })?;
         Ok(())
     }
     /// Seek with a freshly initialized video decoder. Restore active embedded
     /// cues when the local demuxer supports subtitle preroll.
     pub fn seek_video(&mut self, decoder: &mut Decoder, us: i64) -> Result<()> {
         if decoder.sub >= 0 {
-            unsafe { ffi::video_preroll(self.0.0.as_ptr(), decoder.raw.as_ptr(), decoder.sub, us) }
+            // SAFETY: Both `self.raw` (opened `NativeSource`) and `decoder.raw` (live
+            // `NativeDecoder`) are borrowed exclusively for the duration of `video_preroll`.
+            unsafe { ffi::video_preroll(self.raw.as_ptr(), decoder.raw.as_ptr(), decoder.sub, us) }
         }
         self.seek(us)
     }
     fn read_into(&mut self, raw: &mut AvPacket) -> Result<Option<ffi::RawPacketMeta>> {
         let mut meta = ffi::RawPacketMeta::default();
+        // SAFETY: `self.raw` is a live opened `NativeSource`, `raw` is a valid uniquely
+        // owned `AVPacket`, and `meta` is a valid writable `RawPacketMeta`.
         let got = check(unsafe {
-            ffi::video_read_packet(self.0.0.as_ptr(), raw.as_mut_ptr(), &mut meta)
+            ffi::video_read_packet(self.raw.as_ptr(), raw.as_mut_ptr(), &mut meta)
         })?;
         Ok((got != 0).then_some(meta))
     }
@@ -328,7 +509,9 @@ impl Source {
         let mut raw = AvPacket::alloc()?;
         while let Some(meta) = subs.read_into(&mut raw)? {
             if meta.stream == track {
-                unsafe { ffi::video_sub(d.raw.as_ptr(), raw.as_mut_ptr()) };
+                // SAFETY: `d.raw` is an exclusively owned `NativeDecoder` and `raw` is a
+                // valid populated `AVPacket` borrowed immutably by `video_sub`.
+                unsafe { ffi::video_sub(d.raw.as_ptr(), raw.as_ptr()) };
             }
             raw.unref();
         }
@@ -340,7 +523,7 @@ impl Source {
         self.decoder(id, -1, None, Some((rate, channels)), None, 0)
     }
     fn has_track(&self, id: i32, kind: Kind) -> bool {
-        metadata::has_track(self.0.0, id, kind)
+        metadata::has_track(self, id, kind)
     }
     fn decoder(
         &self,
@@ -352,22 +535,28 @@ impl Source {
         thumbnail_threads: u16,
     ) -> Result<Decoder> {
         let (rate, channels) = audio.unwrap_or_default();
+        let rate_c = c_int::try_from(rate).context("audio sample rate out of range")?;
+        let channels_c = c_int::from(channels);
         let kind = if rate == 0 { Kind::Video } else { Kind::Audio };
         ensure!(self.has_track(id, kind), "invalid {kind:?} track {id}");
         ensure!(
             sub < 0 || sidecar.unwrap_or(self).has_track(sub, Kind::Subtitle),
             "invalid subtitle track"
         );
+        // SAFETY: `self` (and `sidecar`, if present) are live opened `NativeSource`s
+        // (`!Sync`, no concurrent mutation). If `device` is `Some`, its `Arc<Device>`
+        // is stored inside the returned `Decoder` and outlives `video_decoder_free`.
+        // Stream indices and audio parameters are validated above.
         let raw = NonNull::new(unsafe {
             ffi::video_decoder(
-                self.0.0.as_ptr(),
+                self.raw.as_ptr(),
                 id,
                 sub,
                 device.as_ref().map_or(ptr::null_mut(), |d| d.raw.as_ptr()),
-                rate as _,
-                channels as _,
-                sidecar.map_or(ptr::null_mut(), |s| s.0.0.as_ptr()),
-                thumbnail_threads.into(),
+                rate_c,
+                channels_c,
+                sidecar.map_or(ptr::null_mut(), |s| s.raw.as_ptr()),
+                c_int::from(thumbnail_threads),
             )
         })
         .with_context(|| format!("cannot initialize decoder for stream {id}"))?;
@@ -385,11 +574,19 @@ impl Source {
 }
 
 /// Single-owner decoder with one retained picture and one lookahead picture.
+///
+/// `ThumbnailVideo` is `Send` and `!Sync`:
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<wgpu_video_native::ThumbnailVideo>();
+/// ```
 pub struct ThumbnailVideo {
     decoder: Decoder,
     held: Option<Output>,
 }
-// As for Decoder, the video output metadata is private to the decoding thread.
+// SAFETY: `ThumbnailVideo` exclusively owns its `Decoder` (`Send`, `!Sync`) and
+// video-only `Output` metadata (`held.pixels` is never populated for video).
 unsafe impl Send for ThumbnailVideo {}
 impl ThumbnailVideo {
     pub fn flush(&mut self) {
@@ -406,27 +603,56 @@ impl ThumbnailVideo {
         ensure!(self.decoder.valid, "no decoded picture");
         self.held = Some(self.decoder.out);
         self.decoder.valid = false;
-        // SAFETY: only thumbnail_video constructs this type, with both frames allocated.
+        // SAFETY: Only `Source::thumbnail_video` (with `threads > 0`) constructs
+        // `ThumbnailVideo`, so `media.c` allocated both `frame` and `held` `AVFrame`s.
         unsafe { ffi::video_swap_picture(self.decoder.raw.as_ptr()) };
         Ok(())
     }
     /// Render the held picture without consuming the lookahead or copying input pixels.
     pub fn render(&mut self, size: (u32, u32)) -> Result<Frame> {
-        let d = &mut self.decoder;
+        /// Restores the swapped `AVFrame` headers and lookahead metadata even on unwind.
+        struct SwapGuard<'a> {
+            decoder: &'a mut Decoder,
+            next: Output,
+            valid: bool,
+        }
+        impl Drop for SwapGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: Reverses the `video_swap_picture` performed when creating
+                // `SwapGuard` on this thumbnail decoder.
+                unsafe { ffi::video_swap_picture(self.decoder.raw.as_ptr()) };
+                self.decoder.out = self.next;
+                self.decoder.valid = self.valid;
+            }
+        }
+
         let held = self.held.context("no held picture")?;
+        let d = &mut self.decoder;
         let next = std::mem::replace(&mut d.out, held);
         let valid = std::mem::replace(&mut d.valid, true);
+        // SAFETY: Only `Source::thumbnail_video` constructs `ThumbnailVideo` with both
+        // `frame` and `held` allocated; `SwapGuard` unconditionally swaps them back.
         unsafe { ffi::video_swap_picture(d.raw.as_ptr()) };
-        let result = d.render_at(false, 0, Some(size));
-        unsafe { ffi::video_swap_picture(d.raw.as_ptr()) };
-        d.out = next;
-        d.valid = valid;
-        result
+        let guard = SwapGuard {
+            decoder: d,
+            next,
+            valid,
+        };
+        guard.decoder.render_at(false, 0, Some(size))
     }
 }
 
+/// Exclusive single-thread media decoder (`AVCodecContext` + optional libass/libplacebo state).
+///
+/// `Decoder` is `Send` and `!Sync`:
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<wgpu_video_native::Decoder>();
+/// ```
 pub struct Decoder {
     raw: NonNull<NativeDecoder>,
+    // Retained until after `video_decoder_free` runs in `Drop`.
     device: Option<Arc<Device>>,
     pool: Arc<Slots>,
     out: Output,
@@ -435,44 +661,71 @@ pub struct Decoder {
     stream: i32,
     sub: i32,
 }
-// A decoder and its renderer are exclusively owned by one worker.
+// SAFETY: A `Decoder` and its FFmpeg/libass/libplacebo renderer are exclusively owned
+// by one thread (`!Sync`), and `self.device` (`Arc<Device>`) is `Send + Sync`.
 unsafe impl Send for Decoder {}
 impl Drop for Decoder {
     fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `video_decoder` and is uniquely owned here.
+        // `Drop::drop` runs before fields drop, so `self.device` remains alive throughout
+        // `video_decoder_free`.
         unsafe { ffi::video_decoder_free(self.raw.as_ptr()) }
     }
 }
 impl Decoder {
     pub fn flush(&mut self, flush_subs: bool) {
         self.valid = false;
-        unsafe { ffi::video_decoder_flush(self.raw.as_ptr(), i32::from(flush_subs)) }
+        // SAFETY: `self.raw` is a live `NativeDecoder` borrowed exclusively.
+        unsafe { ffi::video_decoder_flush(self.raw.as_ptr(), c_int::from(flush_subs)) }
     }
     pub fn send(&mut self, pkt: Option<&mut Packet>) -> Result<()> {
         if let Some(p) = pkt {
             if p.stream == self.sub {
-                unsafe { ffi::video_sub(self.raw.as_ptr(), p.as_mut_ptr()) };
+                // SAFETY: `self.raw` is borrowed exclusively and `p.as_ptr()` points to
+                // a valid `AVPacket` read-only for the duration of `video_sub`.
+                unsafe { ffi::video_sub(self.raw.as_ptr(), p.as_ptr()) };
                 return Ok(());
             }
             ensure!(p.stream == self.stream, "wrong decoder");
-            check(unsafe { ffi::video_send(self.raw.as_ptr(), p.as_mut_ptr()) })?;
+            // SAFETY: `self.raw` is borrowed exclusively and `p.as_ptr()` points to
+            // a valid `AVPacket` read-only for the duration of `video_send`.
+            check(unsafe { ffi::video_send(self.raw.as_ptr(), p.as_ptr()) })?;
         } else {
-            check(unsafe { ffi::video_send(self.raw.as_ptr(), ptr::null_mut()) })?;
+            // SAFETY: `self.raw` is borrowed exclusively; NULL signals EOF drain to FFmpeg.
+            check(unsafe { ffi::video_send(self.raw.as_ptr(), ptr::null()) })?;
         }
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Option<i64>> {
         self.valid = false;
         self.out = Output::default();
+        // SAFETY: `self.raw` is borrowed exclusively and `self.out` is a valid writable
+        // `Output` struct.
         self.valid = check(unsafe { ffi::video_receive(self.raw.as_ptr(), &mut self.out) })? != 0;
         Ok(self.valid.then_some(self.out.pts))
     }
     pub fn audio(&mut self) -> Result<(i64, Vec<f32>)> {
         ensure!(self.valid && self.audio, "no audio frame");
         self.valid = false;
+        // SAFETY: `self.raw` is borrowed exclusively, holds a freshly received audio
+        // `AVFrame` (`self.valid && self.audio`), and `self.out` is writable.
         check(unsafe { ffi::video_audio(self.raw.as_ptr(), &mut self.out) })?;
-        let data = unsafe {
-            std::slice::from_raw_parts(self.out.pixels.cast::<f32>(), self.out.samples as usize)
-        };
+        let samples = usize::try_from(self.out.samples).context("invalid audio sample count")?;
+        if samples == 0 {
+            return Ok((self.out.pts, Vec::new()));
+        }
+        let ptr = self.out.pixels.cast::<f32>();
+        ensure!(!ptr.is_null(), "null audio sample buffer");
+        ensure!(ptr.is_aligned(), "misaligned audio sample buffer");
+        ensure!(
+            samples <= isize::MAX as usize / std::mem::size_of::<f32>(),
+            "audio buffer size overflow"
+        );
+        // SAFETY: `video_audio` succeeded and wrote `samples` initialized `f32`
+        // (`AV_SAMPLE_FMT_FLT`) elements into `d->buf`, which is allocated via
+        // `av_fast_malloc` (aligned >= 32 bytes), non-null, aligned for `f32`, within
+        // `isize::MAX` bytes, and unmutated while `&mut self` is held.
+        let data = unsafe { std::slice::from_raw_parts(ptr, samples) };
         Ok((self.out.pts, data.to_vec()))
     }
     pub fn frame_duration(&self) -> i64 {
@@ -486,11 +739,17 @@ impl Decoder {
         ensure!(self.valid && !self.audio, "no video frame");
         self.valid = false;
         let o = &mut self.out;
-        if let Some((w, h)) = size {
+        let (width, height) = if let Some((w, h)) = size {
             validate_size(w, h)?;
-            o.width = w as i32;
-            o.height = h as i32;
-        }
+            o.width = w as c_int;
+            o.height = h as c_int;
+            (w, h)
+        } else {
+            let w = u32::try_from(o.width).context("invalid decoded frame width")?;
+            let h = u32::try_from(o.height).context("invalid decoded frame height")?;
+            validate_size(w, h)?;
+            (w, h)
+        };
         let decoder = DecoderKind::from_native(o.decoder);
         let source_color = SourceColor {
             depth: o.depth,
@@ -504,8 +763,8 @@ impl Decoder {
             source_color,
             pts: o.pts,
             duration: o.duration,
-            width: o.width as _,
-            height: o.height as _,
+            width,
+            height,
             hardware: o.hardware != 0,
             pixels: Pixels::Rgba(Vec::new()),
             pass_ns: 0,
@@ -514,14 +773,23 @@ impl Decoder {
             download_bytes: 0,
         };
         if let Some(device) = &self.device {
-            let mut slot = self.pool.lock().unwrap().pop().unwrap_or_else(|| Slot {
-                raw: ptr::null_mut(),
-                device: device.clone(),
-            });
-            if unsafe {
-                ffi::video_render_gpu(self.raw.as_ptr(), o, &mut slot.raw, hdr as _, delay)
-            } >= 0
-            {
+            let mut slot = self
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+                .unwrap_or_else(|| Slot {
+                    raw: ptr::null_mut(),
+                    device: device.clone(),
+                });
+            // SAFETY: `self.raw` is an exclusively borrowed video decoder holding a valid
+            // decoded frame (`self.valid && !self.audio`), `o` has validated dimensions
+            // in `1..=16384`, and `slot.raw` is either NULL or a retired slot belonging
+            // to `self.device` (whose `Arc<Device>` stays alive inside `slot`).
+            let rendered = unsafe {
+                ffi::video_render_gpu(self.raw.as_ptr(), o, &mut slot.raw, c_int::from(hdr), delay)
+            };
+            if rendered >= 0 && !slot.raw.is_null() {
                 out.pixels = Pixels::Gpu(GpuFrame {
                     slot: Some(slot),
                     pool: Arc::downgrade(&self.pool),
@@ -537,22 +805,26 @@ impl Decoder {
                 return Ok(out);
             }
         }
-        let len = check(unsafe { ffi::video_rgba_size(o) })? as usize;
-        // Leave padding for SIMD stores at the end of the last row.
+        // SAFETY: `o` is a valid `Output` with dimensions validated in `1..=16384`.
+        let len = usize::try_from(check(unsafe { ffi::video_rgba_size(o) })?)
+            .context("invalid RGBA buffer size")?;
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .context("RGBA buffer size overflow")?;
+        ensure!(len == expected_len, "unexpected RGBA buffer size");
+        // Leave 64 bytes of trailing padding for swscale SIMD stores at the end of the last row.
+        let capacity = len.checked_add(64).context("RGBA padding overflow")?;
         let mut rgba = Vec::new();
-        rgba.try_reserve_exact(len + 64)?;
-        // SAFETY: video_rgba_size uses this output's packed RGBA stride.
-        // The native renderer retains no pointer and only succeeds after
-        // sws_scale writes every row. Never expose the trailing padding.
-        unsafe {
-            check(ffi::video_render_rgba(
-                self.raw.as_ptr(),
-                o,
-                rgba.as_mut_ptr(),
-                delay,
-            ))?;
-            rgba.set_len(len);
-        }
+        rgba.try_reserve_exact(capacity)?;
+        // SAFETY: `rgba` has at least `len + 64` writable bytes (`len == width * height * 4`),
+        // `self.raw` holds a valid decoded video frame borrowed exclusively, and
+        // `video_render_rgba` retains no pointer to `rgba`.
+        check(unsafe { ffi::video_render_rgba(self.raw.as_ptr(), o, rgba.as_mut_ptr(), delay) })?;
+        // SAFETY: `video_render_rgba` only returns `>= 0` after `sws_scale` writes all
+        // `height` rows of `4 * width` packed RGBA bytes (and any rotation writes every
+        // pixel bijectively), initializing all `len` bytes. Trailing padding is never exposed.
+        unsafe { rgba.set_len(len) };
         out.download_bytes = o.download_bytes;
         out.upload_bytes = len as u64;
         out.pixels = Pixels::Rgba(rgba);
@@ -568,6 +840,22 @@ pub fn validate_size(w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
+// Compile-time thread-safety contract assertions.
+// Negative `!Sync` assertions for `Source`, `Decoder`, `ThumbnailVideo`, and `Packet`
+// are enforced via `compile_fail,E0277` doctests on each type.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<Device>();
+    assert_send_sync::<GpuFrame>();
+    assert_send_sync::<Frame>();
+    assert_send_sync::<Interrupt>();
+    assert_send::<Source>();
+    assert_send::<Decoder>();
+    assert_send::<ThumbnailVideo>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,15 +863,84 @@ mod tests {
     #[test]
     fn averror_invaliddata_matches_ffmpeg_runtime() {
         let mut buf = [0 as c_char; 128];
-        let rc = unsafe { ffi::av_strerror(AVERROR_INVALIDDATA, buf.as_mut_ptr(), buf.len()) };
+        // SAFETY: `buf` is a writable 128-byte buffer; forcing the trailing NUL
+        // ensures `CStr::from_ptr` stays in-bounds.
+        let (rc, msg) = unsafe {
+            let rc = ffi::av_strerror(AVERROR_INVALIDDATA, buf.as_mut_ptr(), buf.len());
+            buf[buf.len() - 1] = 0;
+            let msg = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+            (rc, msg)
+        };
         assert_eq!(rc, 0, "FFmpeg should recognize AVERROR_INVALIDDATA");
-        let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
         assert!(
             msg.to_ascii_lowercase().contains("invalid data"),
             "unexpected av_strerror output: {msg}"
         );
         let err = check(AVERROR_INVALIDDATA).unwrap_err();
         assert!(err.is::<InvalidData>());
+    }
+
+    #[test]
+    fn check_handles_ok_and_generic_error() {
+        assert_eq!(check(0).unwrap(), 0);
+        assert_eq!(check(7).unwrap(), 7);
+        let err = check(-1).unwrap_err();
+        assert!(!err.is::<InvalidData>());
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn validate_size_enforces_bounds() {
+        assert!(validate_size(0, 1).is_err());
+        assert!(validate_size(1, 0).is_err());
+        assert!(validate_size(1, 1).is_ok());
+        assert!(validate_size(16384, 16384).is_ok());
+        assert!(validate_size(16385, 16384).is_err());
+        assert!(validate_size(16384, 16385).is_err());
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn device_new_rejects_null_inputs_before_ffi() {
+        let dummy = 0u8;
+        let features = (&raw const dummy).cast::<c_void>();
+        // SAFETY: Pre-validation rejects zero handles, null features, and null
+        // extension pointers before any FFI call is made.
+        unsafe {
+            assert!(Device::new(0, 1, &[], features, ()).is_err());
+            assert!(Device::new(1, 0, &[], features, ()).is_err());
+            assert!(Device::new(1, 1, &[], ptr::null(), ()).is_err());
+            assert!(Device::new(1, 1, &[ptr::null()], features, ()).is_err());
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn device_platform_rejects_null_inputs_before_ffi() {
+        // SAFETY: Pre-validation rejects null handles before any FFI call is made.
+        unsafe {
+            assert!(Device::platform(ptr::null_mut(), ptr::null_mut(), ()).is_err());
+        }
+    }
+
+    #[test]
+    fn interrupt_callback_handles_null_and_flag_updates() {
+        // SAFETY: `source_is_aborted` explicitly accepts NULL.
+        assert_eq!(unsafe { source_is_aborted(ptr::null()) }, 0);
+        let flag = Arc::new(AtomicBool::new(false));
+        let intr = Interrupt(Arc::downgrade(&flag));
+        let ptr = Arc::as_ptr(&flag).cast::<c_void>();
+        // SAFETY: `flag` stays alive across both callback invocations.
+        assert_eq!(unsafe { source_is_aborted(ptr) }, 0);
+        intr.set(true);
+        // SAFETY: `flag` stays alive across both callback invocations.
+        assert_eq!(unsafe { source_is_aborted(ptr) }, 1);
+        intr.set(false);
+        // SAFETY: `flag` stays alive across both callback invocations.
+        assert_eq!(unsafe { source_is_aborted(ptr) }, 0);
+        drop(flag);
+        // After owner drop, `Interrupt::set` is a safe no-op.
+        intr.set(true);
     }
 
     #[test]

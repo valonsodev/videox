@@ -4,7 +4,6 @@
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #define INITGUID
 #endif
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,9 +34,11 @@
 
 // Only opaque pointers cross the API. All timestamps use microseconds relative
 // to the start of the presentation, including streams with nonzero origins.
+typedef int (*VideoAbortCb)(const void *ctx);
 typedef struct {
     AVFormatContext *fmt;
-    atomic_int abort;
+    VideoAbortCb is_aborted;
+    const void *abort_ctx;
     int64_t origin;
 } Source;
 typedef struct {
@@ -68,15 +69,21 @@ static const char *tag(AVDictionary *dict, const char *key) {
     AVDictionaryEntry *e = av_dict_get(dict, key, NULL, 0);
     return e ? e->value : "";
 }
-static int interrupted(void *ctx) { return atomic_load(&((Source *)ctx)->abort); }
-Source *video_alloc(void) {
+static int interrupted(void *ctx) {
+    Source *src = (Source *)ctx;
+    return src->is_aborted ? src->is_aborted(src->abort_ctx) : 0;
+}
+Source *video_alloc(VideoAbortCb is_aborted, const void *abort_ctx) {
     Source *src = calloc(1, sizeof(Source));
-    if (src)
-        atomic_init(&src->abort, 0);
+    if (src) {
+        src->is_aborted = is_aborted;
+        src->abort_ctx = abort_ctx;
+    }
     return src;
 }
-void video_abort(Source *src, int flag) { atomic_store(&src->abort, flag); }
 void video_close(Source *src) {
+    if (!src)
+        return;
     avformat_close_input(&src->fmt);
     free(src);
 }
@@ -500,8 +507,8 @@ static int64_t subtitle_pts(int64_t pts, int64_t packet, AVRational time, int64_
         pts = av_rescale_q(packet, time, AV_TIME_BASE_Q);
     return pts == AV_NOPTS_VALUE ? next : av_sat_sub64(pts, origin);
 }
-int video_send(Decoder *d, AVPacket *pkt) { return avcodec_send_packet(d->codec, pkt); }
-void video_sub(Decoder *d, AVPacket *pkt) {
+int video_send(Decoder *d, const AVPacket *pkt) { return avcodec_send_packet(d->codec, pkt); }
+void video_sub(Decoder *d, const AVPacket *pkt) {
     if (!d->subtitle || (d->preroll_pos > 0 && pkt->pos >= 0 && pkt->pos <= d->preroll_pos))
         return;
     AVSubtitle sub = {0};
@@ -800,9 +807,12 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
         return AVERROR_EXTERNAL;
     if (src.rotation == PL_ROTATION_0 && d->rotation)
         src.rotation = d->rotation;
-    if (!o->hardware)
-        o->upload_bytes =
+    if (!o->hardware) {
+        int bytes =
             av_image_get_buffer_size(d->frame->format, d->frame->width, d->frame->height, 1);
+        if (bytes > 0)
+            o->upload_bytes = (uint64_t)bytes;
+    }
     struct pl_frame dst = {
         .num_planes = 1,
         .planes = {{.texture = s->texture, .components = 4, .component_mapping = {0, 1, 2, 3}}},
@@ -827,8 +837,8 @@ static int render_gpu(Decoder *d, Output *o, Slot **slot, int hdr, int64_t delay
         return AVERROR_EXTERNAL;
     s->ready = ready;
     pl_gpu_flush(gpu);
-    o->image = (uintptr_t)image;
-    o->sem = (uintptr_t)s->ready.sem;
+    o->image = vk_handle_to_u64(image);
+    o->sem = vk_handle_to_u64(s->ready.sem);
     o->value = s->ready.value;
     return 0;
 }
@@ -864,7 +874,9 @@ int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba, int64_t delay) {
             return ret;
         av_frame_copy_props(d->download, f);
         f = d->download;
-        o->download_bytes = av_image_get_buffer_size(f->format, f->width, f->height, 1);
+        int bytes = av_image_get_buffer_size(f->format, f->width, f->height, 1);
+        if (bytes > 0)
+            o->download_bytes = (uint64_t)bytes;
     }
     int ret = tone_map(d, &f);
     if (ret < 0 && ret != AVERROR_FILTER_NOT_FOUND)
@@ -907,7 +919,8 @@ int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba, int64_t delay) {
             for (int x = 0; x < w; x++) {
                 int dx = turns == 1 ? h - 1 - y : turns == 2 ? w - 1 - x : y;
                 int dy = turns == 1 ? x : turns == 2 ? h - 1 - y : w - 1 - x;
-                memcpy(rgba + 4 * (dy * o->width + dx), d->buf + 4 * (y * w + x), 4);
+                memcpy(rgba + 4 * ((size_t)dy * (size_t)o->width + (size_t)dx),
+                       d->buf + 4 * ((size_t)y * (size_t)w + (size_t)x), 4);
             }
         return 0; // Thumbnail decoders never composite subtitles.
     }
@@ -932,7 +945,7 @@ int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba, int64_t delay) {
                 int a = m->bitmap[(size_t)y * m->stride + x] * opacity / 255;
                 if (!a)
                     continue;
-                uint8_t *dst = rgba + dy * stride[0] + 4 * dx;
+                uint8_t *dst = rgba + (size_t)dy * (size_t)stride[0] + 4 * (size_t)dx;
                 for (int c = 0; c < 3; c++)
                     dst[c] =
                         (dst[c] * (255 - a) + ((m->color >> (24 - c * 8)) & 255) * a + 127) / 255;
@@ -956,7 +969,7 @@ int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba, int64_t delay) {
                 const uint8_t *src = b->rgba + 4 * (by * b->w + bx);
                 if (!src[3])
                     continue;
-                uint8_t *dst = rgba + y * stride[0] + 4 * x;
+                uint8_t *dst = rgba + (size_t)y * (size_t)stride[0] + 4 * (size_t)x;
                 for (int c = 0; c < 3; c++)
                     dst[c] = (src[c] * src[3] + dst[c] * (255 - src[3]) + 127) / 255;
             }

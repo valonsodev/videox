@@ -48,50 +48,64 @@ impl Output {
             desc.required_limits.check_limits(&adapter.limits()),
             "unsupported host limits"
         );
-        // SAFETY: the native backend creates the device on precisely this adapter, using
-        // HAL's required extensions and feature chain. Both HAL and the video
-        // device retain the adapter. A shared queue uses internal synchronization.
-        unsafe {
-            let hal = adapter.as_hal::<Vulkan>().context("not a Vulkan adapter")?;
-            let instance = hal.shared_instance().raw_instance();
-            let mut extensions = hal.required_device_extensions(desc.required_features);
-            let capabilities = hal.physical_device_capabilities();
-            for name in [
-                c"VK_KHR_internally_synchronized_queues",
-                c"VK_EXT_physical_device_drm",
-                c"VK_KHR_video_queue",
-                c"VK_KHR_video_decode_queue",
-                c"VK_KHR_video_decode_h264",
-                c"VK_KHR_video_decode_h265",
-                c"VK_KHR_video_decode_av1",
-                c"VK_KHR_video_decode_vp9",
-                c"VK_KHR_external_memory_fd",
-                c"VK_EXT_external_memory_dma_buf",
-                c"VK_EXT_image_drm_format_modifier",
-                c"VK_KHR_external_semaphore_fd",
-            ] {
-                if capabilities.supports_extension(name) && !extensions.contains(&name) {
-                    extensions.push(name)
-                }
+        // SAFETY: Accessing the adapter's Vulkan HAL handle; the returned guard is
+        // dropped before `create_device_from_hal` acquires internal adapter state.
+        let hal = unsafe { adapter.as_hal::<Vulkan>() }.context("not a Vulkan adapter")?;
+        let instance = hal.shared_instance().raw_instance();
+        let mut extensions = hal.required_device_extensions(desc.required_features);
+        let capabilities = hal.physical_device_capabilities();
+        for name in [
+            c"VK_KHR_internally_synchronized_queues",
+            c"VK_EXT_physical_device_drm",
+            c"VK_KHR_video_queue",
+            c"VK_KHR_video_decode_queue",
+            c"VK_KHR_video_decode_h264",
+            c"VK_KHR_video_decode_h265",
+            c"VK_KHR_video_decode_av1",
+            c"VK_KHR_video_decode_vp9",
+            c"VK_KHR_external_memory_fd",
+            c"VK_EXT_external_memory_dma_buf",
+            c"VK_EXT_image_drm_format_modifier",
+            c"VK_KHR_external_semaphore_fd",
+        ] {
+            if capabilities.supports_extension(name) && !extensions.contains(&name) {
+                extensions.push(name)
             }
-            let mut features = hal.physical_device_features(&extensions, desc.required_features);
-            let mut required = vk::PhysicalDeviceFeatures2::default().features(features.get_core());
-            let info = features.add_to_device_create(vk::DeviceCreateInfo::default());
-            required.p_next = info.p_next.cast_mut();
-            let names = extensions
-                .iter()
-                .map(|name| name.as_ptr())
-                .collect::<Vec<_>>();
-            let native = Native::new(
+        }
+        let mut features = hal.physical_device_features(&extensions, desc.required_features);
+        let mut required = vk::PhysicalDeviceFeatures2::default().features(features.get_core());
+        let info = features.add_to_device_create(vk::DeviceCreateInfo::default());
+        required.p_next = info.p_next.cast_mut();
+        let names = extensions
+            .iter()
+            .map(|name| name.as_ptr())
+            .collect::<Vec<_>>();
+        // SAFETY: `instance` and `hal.raw_physical_device()` are live handles from
+        // `adapter`. Every pointer in `names` is a `'static` extension name supported
+        // by this physical device. `required` and the `features` chain it points into
+        // remain live for the duration of `Native::new`. Passing `adapter.clone()` as
+        // `owner` keeps the `VkInstance` alive until after `Device::drop`.
+        let native = unsafe {
+            Native::new(
                 instance.handle().as_raw(),
                 hal.raw_physical_device().as_raw(),
                 &names,
                 (&raw const required).cast(),
                 adapter.clone(),
-            )?;
-            let raw = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(native.handle()));
-            let (raw, owner) = vulkan::register(raw, &native);
-            let opened = hal.device_from_raw(
+            )
+        }?;
+        // SAFETY: `native.handle()` is the live `VkDevice` just created on `instance`
+        // by `Native::new`, and `instance.fp_v1_0()` is the matching Vulkan 1.0 loader table.
+        let raw =
+            unsafe { ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(native.handle())) };
+        let (raw, owner) = vulkan::register(raw, &native);
+        // SAFETY: `raw` was created on `hal.raw_physical_device()` with `extensions`,
+        // `desc.required_features`, and `native.family()` / `native.host_queue()`.
+        // Moving `owner` into the drop callback keeps `native` (and its `VkDevice`)
+        // alive until `wgpu-hal` finishes destroying the device. Shared queues use
+        // `VK_KHR_internally_synchronized_queues` via `vulkan::register`.
+        let opened = unsafe {
+            hal.device_from_raw(
                 raw,
                 Some(Box::new(move || drop(owner))),
                 &extensions,
@@ -100,15 +114,17 @@ impl Output {
                 &desc.memory_hints,
                 native.family(),
                 native.host_queue(),
-            )?;
-            drop(hal);
-            let (device, queue) = adapter.create_device_from_hal::<Vulkan>(opened, desc)?;
-            Ok(Self {
-                device,
-                queue,
-                native: Some(native),
-            })
-        }
+            )
+        }?;
+        drop(hal);
+        // SAFETY: `opened` was constructed from `adapter`'s Vulkan HAL with features
+        // and limits already checked against `adapter` above.
+        let (device, queue) = unsafe { adapter.create_device_from_hal::<Vulkan>(opened, desc) }?;
+        Ok(Self {
+            device,
+            queue,
+            native: Some(native),
+        })
     }
 
     /// Imports a lease as a read-only sampled texture. Cloning the texture or
@@ -135,6 +151,17 @@ impl Output {
         });
         match frame.pixels {
             Pixels::Rgba(bytes) => {
+                let bytes_per_row = frame
+                    .width
+                    .checked_mul(4)
+                    .context("RGBA row stride overflow")?;
+                let expected_len = (bytes_per_row as usize)
+                    .checked_mul(frame.height as usize)
+                    .context("RGBA buffer size overflow")?;
+                ensure!(
+                    bytes.len() >= expected_len,
+                    "RGBA buffer smaller than frame extent"
+                );
                 desc.usage |= wgpu::TextureUsages::COPY_DST;
                 let texture = self.device.create_texture(&desc);
                 self.queue.write_texture(
@@ -142,7 +169,7 @@ impl Output {
                     &bytes,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(frame.width * 4),
+                        bytes_per_row: Some(bytes_per_row),
                         rows_per_image: None,
                     },
                     desc.size,
@@ -164,6 +191,7 @@ impl Output {
                     "frame extent mismatch"
                 );
                 let (sem, value) = f.ready();
+                ensure!(f.image() != 0 && sem != 0, "empty Vulkan frame handle");
                 let image = vk::Image::from_raw(f.image());
                 let retained = Arc::new(f);
                 let owned = retained.clone();
@@ -178,34 +206,44 @@ impl Output {
                     memory_flags: hal::MemoryFlags::empty(),
                     view_formats: vec![]
                 });
-                // SAFETY: libplacebo filled the complete image and handed off
-                // SHADER_READ_ONLY_OPTIMAL, matching RESOURCE. The timeline
-                // wait precedes all host sampling. Neither HAL nor wgpu owns
-                // the allocation. Retire the lease after the last GPU use.
+                // SAFETY: `image` was created on `self.native` (verified via `Arc::ptr_eq`)
+                // with format/extent matching `hd` and is owned externally by `owned`,
+                // which stays alive until `wgpu-hal` invokes the drop callback.
+                let raw = unsafe {
+                    self.device
+                        .as_hal::<Vulkan>()
+                        .context("not a Vulkan device")?
+                        .texture_from_raw(
+                            image,
+                            &hd,
+                            Some(Box::new(move || drop(owned))),
+                            hal::vulkan::TextureMemory::External,
+                        )
+                };
+                // SAFETY: `sem` is a live timeline semaphore on this Vulkan device owned
+                // by `retained`; libplacebo signaled `value` after transitioning `image`
+                // to `SHADER_READ_ONLY_OPTIMAL`. The HAL queue guard drops before `submit`.
                 unsafe {
-                    let raw = self.device.as_hal::<Vulkan>().unwrap().texture_from_raw(
-                        image,
-                        &hd,
-                        Some(Box::new(move || drop(owned))),
-                        hal::vulkan::TextureMemory::External,
-                    );
-                    self.queue.as_hal::<Vulkan>().unwrap().add_wait_semaphore(
-                        vk::Semaphore::from_raw(sem),
-                        Some(value),
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                    );
-                    // vkQueueSubmit wait scope includes later operations in
-                    // submission order on this queue. Submit now so even an
-                    // unused texture has a definite semaphore retirement point.
-                    self.queue.submit([]);
-                    self.queue.on_submitted_work_done(move || drop(retained));
-                    Ok(import::<Vulkan>(
-                        &self.device,
-                        raw,
-                        &desc,
-                        wgpu::TextureUses::RESOURCE,
-                    ))
+                    self.queue
+                        .as_hal::<Vulkan>()
+                        .context("not a Vulkan queue")?
+                        .add_wait_semaphore(
+                            vk::Semaphore::from_raw(sem),
+                            Some(value),
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                        );
                 }
+                // vkQueueSubmit wait scope includes later operations in
+                // submission order on this queue. Submit now so even an
+                // unused texture has a definite semaphore retirement point.
+                self.queue.submit([]);
+                self.queue.on_submitted_work_done(move || drop(retained));
+                // SAFETY: `raw` belongs to `self.device`, matches `desc`, was fully
+                // written by libplacebo, and is in `SHADER_READ_ONLY_OPTIMAL` (`RESOURCE`),
+                // synchronized by the timeline semaphore wait submitted above.
+                Ok(unsafe {
+                    import::<Vulkan>(&self.device, raw, &desc, wgpu::TextureUses::RESOURCE)
+                })
             }
             #[cfg(any(windows, target_os = "macos"))]
             Pixels::Gpu(f) => self.import_platform(f, &desc),
@@ -232,29 +270,35 @@ impl Output {
     }
 
     fn platform(device: &wgpu::Device) -> Result<Arc<Native>> {
-        // SAFETY: retain the host device, including its queue, for every
-        // decoder and outstanding native resource.
         #[cfg(windows)]
-        unsafe {
+        {
             use windows::core::Interface;
-            let hal = device
-                .as_hal::<wgpu::hal::api::Dx12>()
-                .context("not a DX12 adapter")?;
-            Native::platform(
-                hal.raw_device().as_raw(),
-                hal.raw_queue().as_raw(),
-                device.clone(),
-            )
+            // SAFETY: Reading the DX12 HAL device guard to extract its raw COM handles;
+            // the guard drops before `platform` returns.
+            let hal =
+                unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.context("not a DX12 adapter")?;
+            // SAFETY: `raw_device()` and `raw_queue()` are the host `ID3D12Device` and
+            // its direct `ID3D12CommandQueue`; passing `device.clone()` as `owner` keeps
+            // both alive for the entire lifetime of the returned `Native` device.
+            unsafe {
+                Native::platform(
+                    hal.raw_device().as_raw(),
+                    hal.raw_queue().as_raw(),
+                    device.clone(),
+                )
+            }
         }
         #[cfg(target_os = "macos")]
-        unsafe {
-            let hal = device
-                .as_hal::<wgpu::hal::api::Metal>()
+        {
+            // SAFETY: Reading the Metal HAL device guard to extract its raw `MTLDevice`.
+            let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
                 .context("not a Metal adapter")?;
             let ptr = objc2::rc::Retained::as_ptr(hal.raw_device())
                 .cast_mut()
                 .cast();
-            Native::platform(ptr, std::ptr::null_mut(), device.clone())
+            // SAFETY: `ptr` is the host `id<MTLDevice>`; passing `device.clone()` as
+            // `owner` keeps it alive until after `Device::drop`.
+            unsafe { Native::platform(ptr, std::ptr::null_mut(), device.clone()) }
         }
     }
 
@@ -274,44 +318,64 @@ impl Output {
             "frame extent mismatch"
         );
         #[cfg(windows)]
-        unsafe {
+        {
             use windows::{Win32::Graphics::Direct3D12::ID3D12Resource, core::Interface};
-            let ptr = frame.image() as *mut std::ffi::c_void;
-            // Keep a separate COM reference. The decoder queues a wait on
-            // the host queue before publishing the frame.
-            let resource = ID3D12Resource::from_raw_borrowed(&ptr)
+            let addr = usize::try_from(frame.image())
+                .ok()
+                .filter(|&addr| addr != 0)
+                .context("empty resource")?;
+            let ptr: *mut std::ffi::c_void = std::ptr::with_exposed_provenance_mut(addr);
+            // SAFETY: `frame` belongs to `self.native` (verified via `Arc::ptr_eq`), so
+            // `ptr` is a live `ID3D12Resource*` owned by `frame`'s slot for this borrow.
+            // Cloning acquires an independent COM reference before transferring `frame`.
+            let resource = unsafe { ID3D12Resource::from_raw_borrowed(&ptr) }
                 .context("empty resource")?
                 .clone();
-            let raw = dx_texture(resource, desc, frame);
-            Ok(import::<wgpu::hal::api::Dx12>(
-                &self.device,
-                raw,
-                desc,
-                wgpu::TextureUses::empty(),
-            ))
+            // SAFETY: `resource` is a valid shared D3D12 texture matching `desc` on this
+            // device; the decoder queued a fence wait on the host queue before publishing.
+            let raw = unsafe { dx_texture(resource, desc, frame) };
+            // SAFETY: `raw` belongs to `self.device`, matches `desc`, and simultaneous-access
+            // shared textures decay to `COMMON` (`TextureUses::empty()`).
+            Ok(unsafe {
+                import::<wgpu::hal::api::Dx12>(&self.device, raw, desc, wgpu::TextureUses::empty())
+            })
         }
         #[cfg(target_os = "macos")]
-        unsafe {
+        {
             use objc2::rc::Retained;
-            // Core Image completed on the decode worker. Recycle the slot only
-            // after both HAL's reference and all queued work have retired.
-            let texture =
-                Retained::retain(frame.image() as *mut _).context("empty Metal texture")?;
-            let raw = wgpu::hal::metal::Device::texture_from_raw(
-                texture,
-                desc.format,
-                objc2_metal::MTLTextureType::Type2D,
-                1,
-                1,
-                desc.size.into(),
-                Some(Box::new(move || drop(frame))),
-            );
-            Ok(import::<wgpu::hal::api::Metal>(
-                &self.device,
-                raw,
-                desc,
-                wgpu::TextureUses::RESOURCE,
-            ))
+            let addr = usize::try_from(frame.image())
+                .ok()
+                .filter(|&addr| addr != 0)
+                .context("empty Metal texture")?;
+            let ptr = std::ptr::with_exposed_provenance_mut(addr);
+            // SAFETY: `frame` belongs to `self.native` (verified via `Arc::ptr_eq`), so
+            // `ptr` is a live `id<MTLTexture>` owned by `frame`'s slot. `Retained::retain`
+            // increments its reference count for `wgpu-hal`.
+            let texture = unsafe { Retained::retain(ptr) }.context("empty Metal texture")?;
+            // SAFETY: `texture` matches `desc` (2D, 1 mip, 1 sample) and Core Image
+            // completed rendering before publishing. Moving `frame` into the HAL drop
+            // callback prevents slot reuse until `wgpu-hal` releases the texture.
+            let raw = unsafe {
+                wgpu::hal::metal::Device::texture_from_raw(
+                    texture,
+                    desc.format,
+                    objc2_metal::MTLTextureType::Type2D,
+                    1,
+                    1,
+                    desc.size.into(),
+                    Some(Box::new(move || drop(frame))),
+                )
+            };
+            // SAFETY: `raw` belongs to `self.device`, matches `desc`, and was fully
+            // rendered and synchronized on the decode worker before publishing.
+            Ok(unsafe {
+                import::<wgpu::hal::api::Metal>(
+                    &self.device,
+                    raw,
+                    desc,
+                    wgpu::TextureUses::RESOURCE,
+                )
+            })
         }
     }
 }

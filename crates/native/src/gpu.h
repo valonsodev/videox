@@ -6,6 +6,12 @@
 #include <libplacebo/renderer.h>
 #include <libplacebo/utils/libav.h>
 
+#if defined(VK_USE_64_BIT_PTR_DEFINES) && VK_USE_64_BIT_PTR_DEFINES == 1
+#define vk_handle_to_u64(h) ((uint64_t)(uintptr_t)(h))
+#else
+#define vk_handle_to_u64(h) ((uint64_t)(h))
+#endif
+
 typedef struct {
     pl_log log;
     pl_gpu gpu;
@@ -74,10 +80,15 @@ static void unlock_queue(AVHWDeviceContext *dev, uint32_t family, uint32_t idx) 
 }
 #endif
 
-Device *video_device_new(VkInstance instance, VkPhysicalDevice physical,
+Device *video_device_new(uint64_t instance_raw, uint64_t physical_raw,
                          const char *const *extensions, int count,
-                         const VkPhysicalDeviceFeatures2 *features, VkDevice *out,
+                         const VkPhysicalDeviceFeatures2 *features, uint64_t *out,
                          uint32_t *family) {
+    if (!instance_raw || !physical_raw || count < 0 || (count > 0 && !extensions) || !features ||
+        !out || !family)
+        return NULL;
+    VkInstance instance = (VkInstance)(uintptr_t)instance_raw;
+    VkPhysicalDevice physical = (VkPhysicalDevice)(uintptr_t)physical_raw;
     Device *d = calloc(1, sizeof(*d));
     if (!d)
         return NULL;
@@ -87,10 +98,12 @@ Device *video_device_new(VkInstance instance, VkPhysicalDevice physical,
     }
     d->log = pl_log_create(PL_API_VER, pl_log_params(.log_cb = pl_log_simple,
                                                      .log_level = PL_LOG_WARN, .log_priv = stderr));
-    d->extensions = calloc(count, sizeof(*extensions));
-    if (!d->extensions)
-        goto fail;
-    memcpy(d->extensions, extensions, count * sizeof(*extensions));
+    if (count > 0) {
+        d->extensions = calloc((size_t)count, sizeof(*extensions));
+        if (!d->extensions)
+            goto fail;
+        memcpy(d->extensions, extensions, (size_t)count * sizeof(*extensions));
+    }
     d->count = count;
     VkPhysicalDeviceProperties hardware;
     vkGetPhysicalDeviceProperties(physical, &hardware);
@@ -227,13 +240,13 @@ Device *video_device_new(VkInstance instance, VkPhysicalDevice physical,
             used |= VK_QUEUE_COMPUTE_BIT;
         if (i == vk->queue_transfer.index)
             used |= VK_QUEUE_TRANSFER_BIT;
-        if (used)
+        if (used && v->nb_qf < (int)FF_ARRAY_ELEMS(v->qf))
             v->qf[v->nb_qf++] = (AVVulkanDeviceQueueFamily){
                 .idx = i, .num = 1, .flags = used, .video_caps = videos[i].videoCodecOperations};
     }
     if (av_hwdevice_ctx_init(d->hw) < 0)
         goto fail;
-    *out = vk->device;
+    *out = (uint64_t)(uintptr_t)vk->device;
     return d;
 fail:
     video_device_free(d);
