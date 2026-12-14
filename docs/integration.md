@@ -5,15 +5,18 @@ If your app and this checkout share a parent directory, use path dependencies. F
 ```toml
 [dependencies]
 wgpu-video = { path = "../wgpu-video/crates/player" }
-bridge = { package = "wgpu-video-wgpu31", path = "../wgpu-video/crates/wgpu31" }
+wgpu-video-wgpu = { path = "../wgpu-video/crates/wgpu", features = ["wgpu31"] }
 anyhow = "1"
 ```
 
 ## Create the device
 
-Negotiate before the framework creates its renderer. Use the resulting device **and** queue for the host. A framework with an existing device can always use `Output::attach` for uploads. On DX12 and Metal it can also attempt `Output::try_attach`.
+For wgpu 30, replace `wgpu31` with `wgpu30` in the manifest and import.
+
+Call `Output::negotiate` before the framework creates its renderer. Use the returned device and queue together. A framework with an existing device can always use `Output::attach` for uploads. On DX12 and Metal it can also attempt `Output::try_attach`.
 
 ```rust
+use wgpu_video_wgpu::wgpu31 as bridge;
 use bridge::{Output, wgpu};
 use std::sync::Arc;
 use wgpu_video::{Options, Player};

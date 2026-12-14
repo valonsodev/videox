@@ -8,13 +8,13 @@ This is an experimental library. Linux on NVIDIA has had the most testing. See t
 
 ## Add it to your app
 
-Install the [native dependencies](docs/build.md) first. Use the bridge that matches your wgpu version. For wgpu 30, change the package name to `wgpu-video-wgpu30`. You can omit the bridge entirely for CPU output.
+Install the [native dependencies](docs/build.md) first. Enable the feature that matches your renderer, either `wgpu30` or `wgpu31`. For CPU output, omit `wgpu-video-wgpu`.
 
 ```toml
 [dependencies]
 anyhow = "1"
 wgpu-video = { git = "https://github.com/valonsodev/wgpu-video.git" }
-bridge = { package = "wgpu-video-wgpu31", git = "https://github.com/valonsodev/wgpu-video.git" }
+wgpu-video-wgpu = { features = ["wgpu31"], git = "https://github.com/valonsodev/wgpu-video.git" }
 ```
 
 ```rust
@@ -59,10 +59,9 @@ For playback controls, frame timing and streaming, see the [playback guide](docs
 | `wgpu-video` | Player, demux and decode workers, CPAL playback, seeking and track changes |
 | `wgpu-video-core` | Presentation predictor and adaptive quality policy, with no external dependencies |
 | `wgpu-video-native` | FFmpeg, libass and the platform GPU implementation behind an ownership boundary |
-| `wgpu-video-gpu` | Re-exports native device, pixel and frame lease types |
-| `wgpu-video-wgpu30`, `wgpu-video-wgpu31` | Optional host device negotiation, texture import and blit |
+| `wgpu-video-wgpu` | Optional host device negotiation, texture import and blit |
 
-Both bridges share source in `crates/bridge`. Use Git or a local checkout so Cargo can find that directory.
+The bridge has no default features. If your application uses both wgpu versions, enable both features and import each version from its own module.
 
 ## License
 

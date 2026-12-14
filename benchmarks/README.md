@@ -29,9 +29,9 @@ In separate five-second trials with the player running, playback alone delivered
 ```sh
 scripts/bench-media.sh
 python3 scripts/thumbnail-bench.py
-VIDEO_THUMBNAILS=1 cargo run --release -p wgpu-video-wgpu30 --example probe30 -- fixtures/main10.mkv
-VIDEO_THUMBNAILS=1 cargo run --release -p wgpu-video-wgpu31 --example probe31 -- fixtures/main10.mkv
-VIDEO_THUMBNAILS=bench cargo run --release -p wgpu-video-wgpu31 --example probe31 -- fixtures/bench-24.mkv
+VIDEO_THUMBNAILS=1 cargo run --release -p wgpu-video-wgpu --features wgpu30 --example probe30 -- fixtures/main10.mkv
+VIDEO_THUMBNAILS=1 cargo run --release -p wgpu-video-wgpu --features wgpu31 --example probe31 -- fixtures/main10.mkv
+VIDEO_THUMBNAILS=bench cargo run --release -p wgpu-video-wgpu --features wgpu31 --example probe31 -- fixtures/bench-24.mkv
 ```
 
 ## Shared graphics queue

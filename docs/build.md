@@ -15,12 +15,12 @@ On Windows, use the Windows SDK or the MSYS2 UCRT64 toolchain and a D3D11 build 
 Run these commands from the repository root. The scripts generate synthetic media in `fixtures/` and overwrite files with matching names. They need Bash, fontconfig, DejaVu Sans, ffmpeg and ffprobe. Enable libx264, libx265 and libopus in FFmpeg. Python 3 runs the HTTP and HLS tests on loopback.
 
 ```sh
-cargo build --locked --workspace
+cargo build --locked --workspace --all-features
 SIZE=640x360 scripts/fixture.sh
 scripts/formats.sh
 scripts/hdr.sh
 scripts/hls.sh
-cargo test --locked --workspace -- --include-ignored
+cargo test --locked --workspace --all-features -- --include-ignored
 python3 scripts/network.py
 # Linux, with AddressSanitizer and UndefinedBehaviorSanitizer
 scripts/native-test.sh
@@ -33,7 +33,7 @@ VIDEO_TEST_AUDIO=1 cargo test -p wgpu-video recover_audio_device -- --ignored
 The probes fail if playback falls back to software. They import the frames, keep an older texture alive through subsequent decode work, and compute a small aggregate in a shader.
 
 ```sh
-cargo run -p wgpu-video-wgpu30 --example probe30 -- fixtures/main10.mkv
-cargo run -p wgpu-video-wgpu31 --example probe31 -- fixtures/main10.mkv
-VIDEO_HDR=1 cargo run -p wgpu-video-wgpu31 --example probe31 -- fixtures/hdr.mkv
+cargo run -p wgpu-video-wgpu --features wgpu30 --example probe30 -- fixtures/main10.mkv
+cargo run -p wgpu-video-wgpu --features wgpu31 --example probe31 -- fixtures/main10.mkv
+VIDEO_HDR=1 cargo run -p wgpu-video-wgpu --features wgpu31 --example probe31 -- fixtures/hdr.mkv
 ```
