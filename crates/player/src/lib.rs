@@ -64,7 +64,7 @@
 
 pub use videox_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
 pub use videox_native::{Device, Frame as FrameLease, GpuFrame, Pixels};
-pub use videox_native::{SubtitleEdge, SubtitleStyle};
+pub use videox_native::{SubtitleAlign, SubtitleEdge, SubtitleStyle};
 
 mod audio;
 mod error;

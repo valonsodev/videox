@@ -650,6 +650,13 @@ impl VideoDecoder {
                 bottom: s.bottom.map_or(-1.0, f64::from),
                 font: font.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
                 enabled: 1,
+                edge_width: f64::from(s.edge_width.max(0.0)),
+                bold: c_int::from(s.bold),
+                align: match s.align {
+                    crate::SubtitleAlign::Left => 0,
+                    crate::SubtitleAlign::Center => 1,
+                    crate::SubtitleAlign::Right => 2,
+                },
             },
             None => ffi::SubStyle {
                 scale: 1.0,
@@ -660,6 +667,9 @@ impl VideoDecoder {
                 bottom: -1.0,
                 font: std::ptr::null(),
                 enabled: 0,
+                edge_width: 0.0,
+                bold: 0,
+                align: 1,
             },
         };
         // SAFETY: `self.codec.raw` is borrowed exclusively, and `raw` with the

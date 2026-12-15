@@ -398,6 +398,9 @@ typedef struct {
     double bottom;                 // bottom margin as a fraction of the height, < 0 for the track's own
     const char *font;              // NULL or empty for the track's own
     int enabled;                   // 0 restores the track's own style
+    double edge_width;             // outline width or shadow depth, as a fraction of the height
+    int bold;
+    int align;                     // 0 left, 1 centre, 2 right
 } SubStyle;
 
 static uint32_t ass_color(uint32_t rgba) { return (rgba & 0xFFFFFF00u) | (255 - (rgba & 0xFF)); }
@@ -443,6 +446,8 @@ int video_sub_style(Decoder *d, const SubStyle *st) {
             s->Outline = b->Outline;
             s->Shadow = b->Shadow;
             s->MarginV = b->MarginV;
+            s->Bold = b->Bold;
+            s->Alignment = b->Alignment;
             continue;
         }
         s->FontSize = b->FontSize * (st->scale > 0 ? st->scale : 1);
@@ -452,13 +457,17 @@ int video_sub_style(Decoder *d, const SubStyle *st) {
         int boxed = (st->back & 0xFF) != 0;
         // Style 4 draws a box in BackColour behind the text and keeps its outline.
         s->BorderStyle = boxed ? 4 : 1;
+        double edge = play_y * st->edge_width;
         // In a box the outline width pads the box, so keep some even without an outline.
-        s->Outline = st->edge == 1 ? play_y / 288.0 * 1.4 : boxed ? play_y / 288.0 * 1.2 : 0;
+        s->Outline = st->edge == 1 ? edge : boxed ? (edge > 0 ? edge : play_y * 0.004) : 0;
         if (boxed && st->edge != 1)
             s->OutlineColour = s->BackColour;
-        s->Shadow = st->edge == 2 && !boxed ? play_y / 288.0 * 1.4 : 0;
+        s->Shadow = st->edge == 2 && !boxed ? edge : 0;
         if (st->edge == 2 && !boxed)
             s->BackColour = ass_color(st->outline);
+        s->Bold = st->bold ? -1 : 0;
+        // ASS numpad alignment: 1, 2 and 3 along the bottom.
+        s->Alignment = 1 + (st->align < 0 ? 1 : st->align > 2 ? 2 : st->align);
         s->MarginV = st->bottom >= 0 ? (int)(play_y * st->bottom + 0.5) : b->MarginV;
     }
 #ifdef VIDEO_PL
