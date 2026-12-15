@@ -265,6 +265,9 @@ pub(crate) struct SubStyle {
     pub bottom: f64,
     pub font: *const c_char,
     pub enabled: c_int,
+    pub edge_width: f64,
+    pub bold: c_int,
+    pub align: c_int,
 }
 
 #[repr(C)]
