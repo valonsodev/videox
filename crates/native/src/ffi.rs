@@ -202,6 +202,7 @@ unsafe extern "C" {
     pub(crate) fn video_decoder_free(d: *mut NativeDecoder);
     pub(crate) fn video_send(d: *mut NativeDecoder, p: *const AvPacket) -> c_int;
     pub(crate) fn video_sub(d: *mut NativeDecoder, p: *const AvPacket, ops: *const SubtitleOps);
+    pub(crate) fn video_sub_style(d: *mut NativeDecoder, style: *const SubStyle) -> c_int;
     pub(crate) fn video_receive(d: *mut NativeDecoder, o: *mut Output) -> c_int;
     pub(crate) fn video_audio_size(d: *mut NativeDecoder, delay: *mut i64) -> c_int;
     pub(crate) fn video_audio(d: *mut NativeDecoder, samples: *mut f32, capacity: c_int) -> c_int;
@@ -252,6 +253,18 @@ pub(crate) struct DecodeConfig {
     pub rotation: i32,
     pub threads: i32,
     pub thumbnail: i32,
+}
+
+#[repr(C)]
+pub(crate) struct SubStyle {
+    pub scale: f64,
+    pub text: u32,
+    pub outline: u32,
+    pub back: u32,
+    pub edge: c_int,
+    pub bottom: f64,
+    pub font: *const c_char,
+    pub enabled: c_int,
 }
 
 #[repr(C)]

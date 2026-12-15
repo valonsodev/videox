@@ -628,6 +628,44 @@ impl VideoDecoder {
         };
         Ok(())
     }
+    /// Restyle this decoder's text subtitles for later pictures, or restore
+    /// the track's own style with `None`. Returns whether the track took it:
+    /// ASS, SSA and picture subtitles keep their look, and so does a decoder
+    /// without subtitles.
+    pub fn set_subtitle_style(&mut self, style: Option<&crate::SubtitleStyle>) -> bool {
+        let font = style
+            .and_then(|s| s.font.as_deref())
+            .and_then(|f| std::ffi::CString::new(f).ok());
+        let raw = match style {
+            Some(s) => ffi::SubStyle {
+                scale: f64::from(s.scale),
+                text: s.text,
+                outline: s.edge_color,
+                back: s.background,
+                edge: match s.edge {
+                    crate::SubtitleEdge::None => 0,
+                    crate::SubtitleEdge::Outline => 1,
+                    crate::SubtitleEdge::Shadow => 2,
+                },
+                bottom: s.bottom.map_or(-1.0, f64::from),
+                font: font.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+                enabled: 1,
+            },
+            None => ffi::SubStyle {
+                scale: 1.0,
+                text: 0,
+                outline: 0,
+                back: 0,
+                edge: 0,
+                bottom: -1.0,
+                font: std::ptr::null(),
+                enabled: 0,
+            },
+        };
+        // SAFETY: `self.codec.raw` is borrowed exclusively, and `raw` with the
+        // font string it points to outlives the call, which copies what it keeps.
+        unsafe { ffi::video_sub_style(self.codec.raw.as_ptr(), &raw) != 0 }
+    }
     /// Receive the next picture's presentation time in microseconds. Render it
     /// before calling `receive` again.
     pub fn receive(&mut self) -> Result<Option<i64>> {
