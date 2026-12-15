@@ -7,6 +7,10 @@ use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use videox::{Device as Native, FrameLease, Pixels};
 
+/// How long importing a frame waits for its render before giving up on it.
+#[cfg(not(any(windows, target_os = "macos")))]
+const RENDER_TIMEOUT_NS: u64 = 2_000_000_000;
+
 fn frame_texture_format(hdr: bool) -> wgpu::TextureFormat {
     if hdr {
         wgpu::TextureFormat::Rgba16Float
@@ -248,6 +252,29 @@ impl Output {
         let (sem, value) = f.ready();
         validate_vulkan_handles(f.image(), sem, value)?;
         let image = vk::Image::from_raw(f.image());
+        // A semaphore wait only orders the commands of the batch that carries it, and the
+        // batch below carries none: the frame that samples this texture is a later one. So
+        // the render is waited for here, before the texture can reach any submission.
+        // Without it a texture still being written can be sampled, and a reused slot then
+        // shows part of its previous picture. A frame rendered ahead of display, the usual
+        // case, has long been signaled and costs one query.
+        // SAFETY: `sem` is a live timeline semaphore on this Vulkan device, owned by
+        // `f`, and `value` is the signal libplacebo submitted for this render.
+        let waited = unsafe {
+            let semaphores = [vk::Semaphore::from_raw(sem)];
+            let values = [value];
+            let wait = vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values);
+            self.device
+                .as_hal::<Vulkan>()
+                .context("not a Vulkan device")?
+                .raw_device()
+                .wait_semaphores(&wait, RENDER_TIMEOUT_NS)
+        };
+        if let Err(e) = waited {
+            anyhow::bail!("video frame render did not finish: {e}");
+        }
         let retained = Arc::new(f);
         let owned = retained.clone();
         let hd = descriptor!(hal::TextureDescriptor {
@@ -285,12 +312,11 @@ impl Output {
                 .add_wait_semaphore(
                     vk::Semaphore::from_raw(sem),
                     Some(value),
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
                 );
         }
-        // vkQueueSubmit wait scope includes later operations in
-        // submission order on this queue. Submit now so even an
-        // unused texture has a definite semaphore retirement point.
+        // Submit now so even an unused texture has a definite semaphore
+        // retirement point.
         self.queue.submit([]);
         self.queue.on_submitted_work_done(move || drop(retained));
         // SAFETY: `raw` belongs to `self.device`, matches `desc`, was fully
