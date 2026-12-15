@@ -484,7 +484,8 @@ int video_sub_style(Decoder *d, const SubStyle *st) {
         if (st->edge == 2 && !boxed)
             s->BackColour = ass_color(st->outline);
         s->Bold = st->bold ? -1 : 0;
-        // ASS numpad alignment: 1, 2 and 3 along the bottom.
+        // libass's own alignment flags: HALIGN 1, 2 and 3 are left, centre and right along the
+        // bottom (VALIGN_SUB is 0).
         s->Alignment = 1 + (st->align < 0 ? 1 : st->align > 2 ? 2 : st->align);
         s->MarginL = b->MarginL;
         s->MarginR = b->MarginR;
@@ -498,6 +499,14 @@ int video_sub_style(Decoder *d, const SubStyle *st) {
             s->MarginR = c < play_x / 2.0 ? (int)(play_x - 2 * c + 0.5) : 0;
         }
         s->MarginV = st->bottom >= 0 ? (int)(play_y * st->bottom + 0.5) : b->MarginV;
+        if (st->bottom > 0.5) {
+            // In the top half the text hangs from its top edge, where one line would start, so
+            // more lines grow down into the picture rather than up out of it.
+            // libass keeps alignment as flags, not ASS numpad digits: 4 is VALIGN_TOP.
+            s->Alignment |= 4;
+            double top = play_y * (1 - st->bottom) - s->FontSize;
+            s->MarginV = top > 0 ? (int)(top + 0.5) : 0;
+        }
     }
 #ifdef VIDEO_PL
     d->overlay_dirty = true;
