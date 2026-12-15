@@ -52,6 +52,9 @@ pub struct SubtitleStyle {
     pub bold: bool,
     /// Where lines sit across the picture.
     pub align: SubtitleAlign,
+    /// The centre of each line across the picture, as a fraction of its width, in place of
+    /// [`align`](Self::align). Lines near an edge wrap narrower to stay inside it.
+    pub center: Option<f32>,
 }
 
 impl Default for SubtitleStyle {
@@ -67,6 +70,7 @@ impl Default for SubtitleStyle {
             font: None,
             bold: false,
             align: SubtitleAlign::Center,
+            center: None,
         }
     }
 }

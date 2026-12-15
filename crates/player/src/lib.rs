@@ -737,6 +737,13 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = style;
         self.control.style_version.fetch_add(1, Ordering::AcqRel);
     }
+    /// Where text subtitles sit on the newest rendered picture, as `[x, y, width,
+    /// height]` fractions of the picture, or `None` when it shows no text. The
+    /// newest rendered picture can be a few frames ahead of the one on screen.
+    #[must_use]
+    pub fn subtitle_bounds(&self) -> Option<[f32; 4]> {
+        worker::unpack_bounds(self.control.sub_bounds.load(Ordering::Acquire))
+    }
     /// The text subtitle style set with [`set_subtitle_style`](Self::set_subtitle_style).
     #[must_use]
     pub fn subtitle_style(&self) -> Option<SubtitleStyle> {

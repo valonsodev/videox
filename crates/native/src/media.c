@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -220,6 +221,8 @@ typedef struct {
     // The text track's own style values, kept so a restyle can be undone.
     ASS_Style *sub_base;
     int sub_base_n;
+    // Where libass drew text last, in output pixels, and the output's size then.
+    int sub_box[4], sub_box_valid, sub_box_w, sub_box_h;
 #ifdef VIDEO_PL
     pl_renderer rr;
     pl_tex planes[4];
@@ -401,7 +404,20 @@ typedef struct {
     double edge_width;             // outline width or shadow depth, as a fraction of the height
     int bold;
     int align;                     // 0 left, 1 centre, 2 right
+    double center;                 // centre of each line across the width, as a fraction; < 0 to align instead
 } SubStyle;
+
+// Where libass last drew text, as fractions of the output's width and height. Returns 0 when no
+// text was on the last picture.
+int video_sub_bounds(Decoder *d, double *out) {
+    if (!d || !d->sub_box_valid || d->sub_box_w <= 0 || d->sub_box_h <= 0)
+        return 0;
+    out[0] = (double)d->sub_box[0] / d->sub_box_w;
+    out[1] = (double)d->sub_box[1] / d->sub_box_h;
+    out[2] = (double)d->sub_box[2] / d->sub_box_w;
+    out[3] = (double)d->sub_box[3] / d->sub_box_h;
+    return 1;
+}
 
 static uint32_t ass_color(uint32_t rgba) { return (rgba & 0xFFFFFF00u) | (255 - (rgba & 0xFF)); }
 
@@ -448,6 +464,8 @@ int video_sub_style(Decoder *d, const SubStyle *st) {
             s->MarginV = b->MarginV;
             s->Bold = b->Bold;
             s->Alignment = b->Alignment;
+            s->MarginL = b->MarginL;
+            s->MarginR = b->MarginR;
             continue;
         }
         s->FontSize = b->FontSize * (st->scale > 0 ? st->scale : 1);
@@ -468,6 +486,17 @@ int video_sub_style(Decoder *d, const SubStyle *st) {
         s->Bold = st->bold ? -1 : 0;
         // ASS numpad alignment: 1, 2 and 3 along the bottom.
         s->Alignment = 1 + (st->align < 0 ? 1 : st->align > 2 ? 2 : st->align);
+        s->MarginL = b->MarginL;
+        s->MarginR = b->MarginR;
+        if (st->center >= 0) {
+            // Plain styles have no free x position, but a centred line sits midway between the
+            // margins, so uneven margins put its centre anywhere.
+            int play_x = t->PlayResX > 0 ? t->PlayResX : 384;
+            double c = (st->center > 1 ? 1 : st->center) * play_x;
+            s->Alignment = 2;
+            s->MarginL = c > play_x / 2.0 ? (int)(2 * c - play_x + 0.5) : 0;
+            s->MarginR = c < play_x / 2.0 ? (int)(play_x - 2 * c + 0.5) : 0;
+        }
         s->MarginV = st->bottom >= 0 ? (int)(play_y * st->bottom + 0.5) : b->MarginV;
     }
 #ifdef VIDEO_PL
@@ -749,6 +778,24 @@ static ASS_Image *subtitles(Decoder *d, Output *o, int *changed, int64_t now) {
     ass_set_frame_size(d->renderer, o->width, o->height);
     ass_set_storage_size(d->renderer, d->frame->width, d->frame->height);
     ASS_Image *images = ass_render_frame(d->renderer, d->track, now / 1000, changed);
+    int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+    for (ASS_Image *m = images; m; m = m->next) {
+        if (m->w <= 0 || m->h <= 0)
+            continue;
+        x0 = m->dst_x < x0 ? m->dst_x : x0;
+        y0 = m->dst_y < y0 ? m->dst_y : y0;
+        x1 = m->dst_x + m->w > x1 ? m->dst_x + m->w : x1;
+        y1 = m->dst_y + m->h > y1 ? m->dst_y + m->h : y1;
+    }
+    d->sub_box_valid = x1 > x0 && y1 > y0;
+    if (d->sub_box_valid) {
+        d->sub_box[0] = x0;
+        d->sub_box[1] = y0;
+        d->sub_box[2] = x1 - x0;
+        d->sub_box[3] = y1 - y0;
+        d->sub_box_w = o->width;
+        d->sub_box_h = o->height;
+    }
     if (o->width != d->sub_width || o->height != d->sub_height) {
         *changed = 2;
         d->sub_width = o->width;
