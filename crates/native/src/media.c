@@ -217,6 +217,9 @@ typedef struct {
     ASS_Track *track;
     Bitmap *bitmaps;
     int visible, sub_width, sub_height, rotation;
+    // The text track's own style values, kept so a restyle can be undone.
+    ASS_Style *sub_base;
+    int sub_base_n;
 #ifdef VIDEO_PL
     pl_renderer rr;
     pl_tex planes[4];
@@ -372,6 +375,98 @@ void video_decoder_flush(Decoder *d, int flush_subs) {
         d->swr_rate = 0;
     }
 }
+static char *copy_str(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *c = malloc(n);
+    if (c)
+        memcpy(c, s, n);
+    return c;
+}
+
+static void free_sub_base(Decoder *d) {
+    for (int i = 0; i < d->sub_base_n; i++)
+        free(d->sub_base[i].FontName);
+    free(d->sub_base);
+    d->sub_base = NULL;
+    d->sub_base_n = 0;
+}
+
+typedef struct {
+    double scale;                  // font size, 1 for the track's own
+    uint32_t text, outline, back;  // 0xRRGGBBAA, AA the opacity
+    int edge;                      // 0 none, 1 outline, 2 drop shadow
+    double bottom;                 // bottom margin as a fraction of the height, < 0 for the track's own
+    const char *font;              // NULL or empty for the track's own
+    int enabled;                   // 0 restores the track's own style
+} SubStyle;
+
+static uint32_t ass_color(uint32_t rgba) { return (rgba & 0xFFFFFF00u) | (255 - (rgba & 0xFF)); }
+
+// Restyles text subtitles (SRT, WebVTT and the like, which FFmpeg turns into a
+// plain ASS style). ASS and SSA tracks keep their author's styles, and
+// picture subtitles are unchanged. Returns 1 when the track was restyled.
+int video_sub_style(Decoder *d, const SubStyle *st) {
+    if (!d || !d->track || !d->subtitle)
+        return 0;
+    enum AVCodecID id = d->subtitle->codec_id;
+    if (id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA ||
+        (d->subtitle->codec_descriptor && !(d->subtitle->codec_descriptor->props & AV_CODEC_PROP_TEXT_SUB)))
+        return 0;
+    ASS_Track *t = d->track;
+    if (!d->sub_base && t->n_styles > 0) {
+        d->sub_base = calloc(t->n_styles, sizeof(ASS_Style));
+        if (!d->sub_base)
+            return 0;
+        for (int i = 0; i < t->n_styles; i++) {
+            d->sub_base[i] = t->styles[i];
+            d->sub_base[i].Name = NULL;
+            d->sub_base[i].FontName = copy_str(t->styles[i].FontName ? t->styles[i].FontName : "");
+        }
+        d->sub_base_n = t->n_styles;
+    }
+    int play_y = t->PlayResY > 0 ? t->PlayResY : 288;
+    for (int i = 0; i < t->n_styles && i < d->sub_base_n; i++) {
+        ASS_Style *s = &t->styles[i];
+        const ASS_Style *b = &d->sub_base[i];
+        const char *font = st->enabled && st->font && *st->font ? st->font : b->FontName;
+        char *name = copy_str(font ? font : "");
+        if (name) {
+            free(s->FontName);
+            s->FontName = name;
+        }
+        if (!st->enabled) {
+            s->FontSize = b->FontSize;
+            s->PrimaryColour = b->PrimaryColour;
+            s->OutlineColour = b->OutlineColour;
+            s->BackColour = b->BackColour;
+            s->BorderStyle = b->BorderStyle;
+            s->Outline = b->Outline;
+            s->Shadow = b->Shadow;
+            s->MarginV = b->MarginV;
+            continue;
+        }
+        s->FontSize = b->FontSize * (st->scale > 0 ? st->scale : 1);
+        s->PrimaryColour = ass_color(st->text);
+        s->OutlineColour = ass_color(st->outline);
+        s->BackColour = ass_color(st->back);
+        int boxed = (st->back & 0xFF) != 0;
+        // Style 4 draws a box in BackColour behind the text and keeps its outline.
+        s->BorderStyle = boxed ? 4 : 1;
+        // In a box the outline width pads the box, so keep some even without an outline.
+        s->Outline = st->edge == 1 ? play_y / 288.0 * 1.4 : boxed ? play_y / 288.0 * 1.2 : 0;
+        if (boxed && st->edge != 1)
+            s->OutlineColour = s->BackColour;
+        s->Shadow = st->edge == 2 && !boxed ? play_y / 288.0 * 1.4 : 0;
+        if (st->edge == 2 && !boxed)
+            s->BackColour = ass_color(st->outline);
+        s->MarginV = st->bottom >= 0 ? (int)(play_y * st->bottom + 0.5) : b->MarginV;
+    }
+#ifdef VIDEO_PL
+    d->overlay_dirty = true;
+#endif
+    return 1;
+}
+
 void video_decoder_free(Decoder *d) {
     if (!d)
         return;
@@ -398,6 +493,7 @@ void video_decoder_free(Decoder *d) {
     swr_free(&d->swr);
     av_channel_layout_uninit(&d->swr_layout);
     sws_freeContext(d->sws);
+    free_sub_base(d);
     if (d->track)
         ass_free_track(d->track);
     if (d->renderer)

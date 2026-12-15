@@ -64,6 +64,7 @@
 
 pub use videox_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
 pub use videox_native::{Device, Frame as FrameLease, GpuFrame, Pixels};
+pub use videox_native::{SubtitleEdge, SubtitleStyle};
 
 mod audio;
 mod error;
@@ -722,6 +723,28 @@ impl Player {
         self.control
             .delay
             .store(delay.into().as_micros(), Ordering::Release);
+    }
+    /// Restyle text subtitles (SRT, WebVTT and similar) on later pictures, or
+    /// go back to each track's own style with `None`. ASS and SSA tracks keep
+    /// their author's styles, and picture subtitles are unchanged. Like
+    /// [`set_subtitle_delay`](Self::set_subtitle_delay), it leaves queued
+    /// frames as they are.
+    pub fn set_subtitle_style(&mut self, style: Option<SubtitleStyle>) {
+        *self
+            .control
+            .style
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = style;
+        self.control.style_version.fetch_add(1, Ordering::AcqRel);
+    }
+    /// The text subtitle style set with [`set_subtitle_style`](Self::set_subtitle_style).
+    #[must_use]
+    pub fn subtitle_style(&self) -> Option<SubtitleStyle> {
+        self.control
+            .style
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     /// Current subtitle offset.
     #[must_use]

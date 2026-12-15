@@ -21,6 +21,7 @@ mod metadata;
 mod packet;
 mod pixels;
 mod platform;
+mod subtitle_style;
 #[cfg(not(any(windows, target_os = "macos")))]
 mod vulkan;
 
@@ -28,6 +29,7 @@ pub use decoder::{AudioDecoder, Frame, GpuFrame, Pixels, ThumbnailVideo, VideoDe
 pub use metadata::{DecoderKind, Kind, MediaInfo, SourceColor, Track};
 pub use packet::Packet;
 pub use platform::validate_size;
+pub use subtitle_style::{SubtitleEdge, SubtitleStyle};
 
 use anyhow::{Context, Result, bail, ensure};
 use ffi::{AVERROR_INVALIDDATA, NativeDevice, NativeSource};

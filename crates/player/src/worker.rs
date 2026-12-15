@@ -61,6 +61,10 @@ pub(super) struct Control {
     pub size: AtomicU64,
     pub playhead: AtomicI64,
     pub skipped: AtomicU64,
+    /// The viewer's text subtitle style, `None` for each track's own.
+    pub style: std::sync::Mutex<Option<SubtitleStyle>>,
+    /// Bumped on every style change, so decoders restyle once.
+    pub style_version: AtomicU64,
 }
 
 // FFmpeg can reject a single damaged access unit and decode the next
@@ -252,7 +256,20 @@ impl Job {
         abort: &Receiver<()>,
     ) -> Result<()> {
         let mut errors = Recovery::default();
+        // A cached decoder may carry an older style, so restyle on entry.
+        let mut styled = None;
         loop {
+            let version = self.control.style_version.load(Ordering::Acquire);
+            if styled != Some(version) {
+                let style = self
+                    .control
+                    .style
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                decoder.set_subtitle_style(style.as_ref());
+                styled = Some(version);
+            }
             let packet = crossbeam_channel::select! {
                 recv(self.cancel)->_=>return Ok(()),
                 recv(abort)->_=>return Ok(()),
