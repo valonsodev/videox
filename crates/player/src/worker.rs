@@ -65,6 +65,25 @@ pub(super) struct Control {
     pub style: std::sync::Mutex<Option<SubtitleStyle>>,
     /// Bumped on every style change, so decoders restyle once.
     pub style_version: AtomicU64,
+    /// Where text subtitles sit on the newest rendered picture, packed by
+    /// [`pack_bounds`], or 0 for none.
+    pub sub_bounds: AtomicU64,
+}
+
+/// Four fractions in 16 bits each, with the lowest bit of the width forced on
+/// so a box never packs to 0, which means none.
+pub(super) fn pack_bounds(bounds: Option<[f32; 4]>) -> u64 {
+    let Some(b) = bounds else { return 0 };
+    let q = |v: f32| u64::from((v.clamp(0.0, 1.0) * 65535.0).round() as u16);
+    (q(b[0]) << 48) | (q(b[1]) << 32) | ((q(b[2]) | 1) << 16) | q(b[3])
+}
+
+pub(super) fn unpack_bounds(packed: u64) -> Option<[f32; 4]> {
+    if packed == 0 {
+        return None;
+    }
+    let f = |shift: u32| ((packed >> shift) & 0xFFFF) as f32 / 65535.0;
+    Some([f(48), f(32), f(16), f(0)])
 }
 
 // FFmpeg can reject a single damaged access unit and decode the next
@@ -332,6 +351,9 @@ impl Job {
                     }
                 };
                 errors.0 = 0;
+                self.control
+                    .sub_bounds
+                    .store(pack_bounds(decoder.subtitle_bounds()), Ordering::Release);
                 crossbeam_channel::select! {
                     recv(self.cancel)->_=>return Ok(()),
                     recv(abort)->_=>return Ok(()),
@@ -888,5 +910,20 @@ mod tests {
         assert_eq!(rx.recv(), Some(999));
         drop(rx);
         assert_eq!(tx.send(1), Err(1));
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::{pack_bounds, unpack_bounds};
+
+    #[test]
+    fn packs_subtitle_bounds_and_none() {
+        assert_eq!(unpack_bounds(pack_bounds(None)), None);
+        let b = unpack_bounds(pack_bounds(Some([0.25, 0.8, 0.5, 0.1]))).unwrap();
+        for (got, want) in b.iter().zip([0.25, 0.8, 0.5, 0.1]) {
+            assert!((got - want).abs() < 1e-3, "{got} vs {want}");
+        }
+        assert!(unpack_bounds(pack_bounds(Some([0.0, 0.0, 0.0, 0.0]))).is_some());
     }
 }

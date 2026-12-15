@@ -657,6 +657,7 @@ impl VideoDecoder {
                     crate::SubtitleAlign::Center => 1,
                     crate::SubtitleAlign::Right => 2,
                 },
+                center: s.center.map_or(-1.0, |c| f64::from(c.clamp(0.0, 1.0))),
             },
             None => ffi::SubStyle {
                 scale: 1.0,
@@ -670,11 +671,21 @@ impl VideoDecoder {
                 edge_width: 0.0,
                 bold: 0,
                 align: 1,
+                center: -1.0,
             },
         };
         // SAFETY: `self.codec.raw` is borrowed exclusively, and `raw` with the
         // font string it points to outlives the call, which copies what it keeps.
         unsafe { ffi::video_sub_style(self.codec.raw.as_ptr(), &raw) != 0 }
+    }
+    /// Where text subtitles were drawn on the last rendered picture, as `[x, y,
+    /// width, height]` fractions of the output, or `None` when it had no text.
+    pub fn subtitle_bounds(&mut self) -> Option<[f32; 4]> {
+        let mut out = [0f64; 4];
+        // SAFETY: `self.codec.raw` is borrowed exclusively and `out` has the four
+        // doubles `video_sub_bounds` writes.
+        let found = unsafe { ffi::video_sub_bounds(self.codec.raw.as_ptr(), out.as_mut_ptr()) };
+        (found != 0).then(|| out.map(|v| v as f32))
     }
     /// Receive the next picture's presentation time in microseconds. Render it
     /// before calling `receive` again.
