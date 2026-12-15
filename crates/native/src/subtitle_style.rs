@@ -44,7 +44,9 @@ pub struct SubtitleStyle {
     /// Box behind each line; fully transparent draws none.
     pub background: u32,
     /// Space under the bottom line, as a fraction of the picture's height.
-    /// `None` keeps the track's own.
+    /// `None` keeps the track's own. Above half the height, text hangs from
+    /// where one line would start, so further lines grow downwards and stay in
+    /// the picture.
     pub bottom: Option<f32>,
     /// Font family, `None` to keep the track's own.
     pub font: Option<String>,
