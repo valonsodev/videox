@@ -2,14 +2,36 @@
 //!
 //! All C strings from untrusted media containers are decoded with lossy UTF-8
 //! conversion (`CStr::to_string_lossy`) instead of `str::from_utf8_unchecked`,
-//! and numeric metadata such as HLS `variant_bitrate` is parsed in Rust.
+//! and numeric metadata such as HLS `variant_bitrate` is parsed in Rust. The result
+//! uses the shared [`MediaInfo`] types.
 
 use crate::Source;
-use crate::ffi::RawInfo;
-use std::ffi::{CStr, c_char, c_int};
+use crate::ffi::{AV_NOPTS_VALUE, RawInfo};
+use std::{
+    ffi::{CStr, c_char, c_int},
+    time::Duration,
+};
+use videox_core::{
+    AudioFormat, AudioTrackId, Chapter, MediaInfo, SourceColor, SubtitleFormat, SubtitleTrackId,
+    Timestamp, Track, TrackKind, VideoFormat, VideoTrackId,
+};
+
+// Entry types reported by `video_info`. The first three are AVMediaType values.
+const VIDEO: c_int = 0;
+const AUDIO: c_int = 1;
+const SUBTITLE: c_int = 3;
+const CHAPTER: c_int = 100;
+
+fn native_kind(kind: TrackKind) -> c_int {
+    match kind {
+        TrackKind::Video => VIDEO,
+        TrackKind::Audio => AUDIO,
+        TrackKind::Subtitle => SUBTITLE,
+    }
+}
 
 /// Hardware or software decoder backend reported on a rendered frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecoderKind {
     /// CPU software decoder.
     Software,
@@ -26,6 +48,11 @@ pub enum DecoderKind {
 }
 
 impl DecoderKind {
+    /// Whether decoding ran on a hardware decoder.
+    #[must_use]
+    pub const fn is_hardware(self) -> bool {
+        !matches!(self, Self::Software)
+    }
     pub(crate) fn from_native(code: c_int) -> Self {
         match code {
             1 => Self::VulkanVideo,
@@ -35,136 +62,6 @@ impl DecoderKind {
             5 => Self::VideoToolbox,
             _ => Self::Software,
         }
-    }
-}
-
-/// Original bit depth and FFmpeg color identifiers before conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceColor {
-    /// Component bit depth reported by the decoder.
-    pub depth: i32,
-    /// FFmpeg `AVColorPrimaries` value.
-    pub primaries: i32,
-    /// FFmpeg `AVColorTransferCharacteristic` value.
-    pub transfer: i32,
-    /// FFmpeg `AVColorSpace` matrix value.
-    pub matrix: i32,
-    /// FFmpeg `AVColorRange` value.
-    pub range: i32,
-}
-
-/// Kind of stream or entry reported in [`MediaInfo`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// Video stream.
-    Video,
-    /// Audio stream.
-    Audio,
-    /// Subtitle stream.
-    Subtitle,
-    /// Embedded attachment such as a font.
-    Attachment,
-    /// Chapter marker entry.
-    Chapter,
-    /// Any other container stream kind.
-    Other,
-}
-
-impl Kind {
-    pub(crate) fn from_native(kind: c_int) -> Self {
-        match kind {
-            0 => Self::Video,
-            1 => Self::Audio,
-            3 => Self::Subtitle,
-            4 => Self::Attachment,
-            100 => Self::Chapter,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// Metadata for one stream or chapter reported by FFmpeg.
-#[derive(Debug, Clone)]
-pub struct Track {
-    /// Container stream index or chapter index.
-    pub id: i32,
-    /// Entry kind.
-    pub kind: Kind,
-    /// Coded width in pixels (`0` for non-video tracks).
-    pub width: u32,
-    /// Coded height in pixels (`0` for non-video tracks).
-    pub height: u32,
-    /// Sample aspect ratio numerator.
-    pub sar_num: i32,
-    /// Sample aspect ratio denominator.
-    pub sar_den: i32,
-    /// Clockwise display rotation in degrees (`0`, `90`, `180`, or `270`).
-    pub rotation: i32,
-    /// Source component bit depth.
-    pub depth: i32,
-    /// FFmpeg `AVColorPrimaries` value.
-    pub primaries: i32,
-    /// FFmpeg `AVColorTransferCharacteristic` value.
-    pub transfer: i32,
-    /// FFmpeg `AVColorSpace` matrix value.
-    pub matrix: i32,
-    /// FFmpeg `AVColorRange` value.
-    pub range: i32,
-    /// Start timestamp in microseconds (used for chapters).
-    pub start: i64,
-    /// Duration in microseconds, when known.
-    pub duration: i64,
-    /// Bitrate in bits per second, including parsed HLS `variant_bitrate` tags.
-    pub bitrate: i64,
-    /// FFmpeg codec name.
-    pub codec: String,
-    /// Language tag from stream metadata.
-    pub language: String,
-    /// Title tag from stream or chapter metadata.
-    pub title: String,
-}
-
-impl Track {
-    /// Display aspect ratio accounting for sample aspect ratio (SAR) and rotation metadata.
-    pub fn display_aspect(&self) -> Option<f32> {
-        if self.width == 0 || self.height == 0 {
-            return None;
-        }
-        let sar = if self.sar_num > 0 && self.sar_den > 0 {
-            self.sar_num as f32 / self.sar_den as f32
-        } else {
-            1.0
-        };
-        let aspect = (self.width as f32 * sar) / self.height as f32;
-        Some(if self.rotation % 180 != 0 {
-            1.0 / aspect
-        } else {
-            aspect
-        })
-    }
-}
-
-/// Container metadata, streams, and chapters probed from a [`Source`].
-#[derive(Debug, Clone)]
-pub struct MediaInfo {
-    /// Container title metadata, if present.
-    pub title: String,
-    /// FFmpeg demuxer format name.
-    pub format: String,
-    /// Container duration in microseconds, when known.
-    pub duration: Option<i64>,
-    /// Whether the input supports random-access seeking.
-    pub seekable: bool,
-    /// Streams in container order.
-    pub tracks: Vec<Track>,
-    /// Chapter entries in container order.
-    pub chapters: Vec<Track>,
-}
-
-impl MediaInfo {
-    /// Stream index of the first track matching `kind`.
-    pub fn first(&self, kind: Kind) -> Option<i32> {
-        self.tracks.iter().find(|t| t.kind == kind).map(|t| t.id)
     }
 }
 
@@ -185,145 +82,184 @@ pub(crate) unsafe fn cstr_lossy(ptr: *const c_char) -> String {
     }
 }
 
-/// Parses an HLS `variant_bitrate` tag value in base 10, matching `strtoll(..., 10)`
-/// semantics for valid integers while clamping overflow and returning `0` on empty
-/// or malformed values.
-pub(crate) fn parse_variant_bitrate(raw: &str) -> i64 {
-    let trimmed = raw.trim_start();
-    let (neg, rest) = if let Some(s) = trimmed.strip_prefix('-') {
-        (true, s)
-    } else if let Some(s) = trimmed.strip_prefix('+') {
-        (false, s)
-    } else {
-        (false, trimmed)
-    };
-    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 {
-        return 0;
+/// Leading digits of an HLS `variant_bitrate` tag. `None` when absent or zero.
+fn parse_variant_bitrate(raw: &str) -> Option<u64> {
+    let raw = raw.trim_start().trim_start_matches('+');
+    let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+    // Only an overlong number can fail to parse here.
+    match &raw[..digits] {
+        "" => None,
+        digits => Some(digits.parse().unwrap_or(u64::MAX)).filter(|&n| n > 0),
     }
-    let digits = &rest[..digits_len];
-    let mut acc: i64 = 0;
-    for b in digits.bytes() {
-        let d = (b - b'0') as i64;
-        acc = if neg {
-            acc.saturating_mul(10).saturating_sub(d)
-        } else {
-            acc.saturating_mul(10).saturating_add(d)
+}
+
+/// Owned copies of the strings in a [`RawInfo`], with blank tags as `None`.
+struct Strings {
+    name: String,
+    language: Option<String>,
+    title: Option<String>,
+    variant_bitrate: Option<u64>,
+}
+
+impl Strings {
+    /// # Safety
+    /// `video_info` must have filled `raw` from a source that is still alive.
+    unsafe fn new(raw: &RawInfo) -> Self {
+        // SAFETY: Each pointer is NULL or a NUL-terminated string owned by the
+        // caller's live, unmutated `AVFormatContext`.
+        let [name, language, title, bitrate] = unsafe {
+            [raw.name, raw.language, raw.title, raw.variant_bitrate].map(|p| cstr_lossy(p))
         };
+        Self {
+            name,
+            language: Some(language).filter(|s| !s.trim().is_empty()),
+            title: Some(title).filter(|s| !s.trim().is_empty()),
+            variant_bitrate: parse_variant_bitrate(&bitrate),
+        }
     }
-    acc
+}
+
+fn dimension(n: c_int) -> u32 {
+    u32::try_from(n).unwrap_or(0)
+}
+
+fn color(raw: &RawInfo) -> SourceColor {
+    SourceColor {
+        depth: u8::try_from(raw.depth).unwrap_or(0),
+        primaries: raw.primaries,
+        transfer: raw.transfer,
+        matrix: raw.matrix,
+        range: raw.range,
+    }
+}
+
+fn video_format(raw: &RawInfo) -> VideoFormat {
+    VideoFormat {
+        width: dimension(raw.width),
+        height: dimension(raw.height),
+        pixel_aspect: if raw.sar_num > 0 && raw.sar_den > 0 {
+            f64::from(raw.sar_num) / f64::from(raw.sar_den)
+        } else {
+            1.0
+        },
+        rotation: quarter_turns(raw.rotation) * 90,
+        color: color(raw),
+    }
 }
 
 pub(crate) fn build_media_info(source: &Source) -> MediaInfo {
     let mut raw = RawInfo::default();
-    let has_container = source.query_info(-1, &mut raw);
-    let (title, format) = if has_container {
-        // SAFETY: `query_info` returned `true`, so `video_info` populated `raw.title`
-        // and `raw.name` with either NULL or NUL-terminated strings borrowed from
-        // `source`'s `AVFormatContext` (which is `!Sync` and kept alive by `&Source`).
-        unsafe { (cstr_lossy(raw.title), cstr_lossy(raw.name)) }
-    } else {
-        (String::new(), String::new())
-    };
-    // HLS VOD seeks by segment even when HTTP cannot seek the playlist.
-    let seekable = has_container
-        && if format == "hls" {
-            raw.duration > 0
+    if !source.query_info(-1, &mut raw) {
+        return MediaInfo::default();
+    }
+    // SAFETY: `query_info` just filled `raw`, and `source` outlives this call.
+    let container = unsafe { Strings::new(&raw) };
+    let duration = u64::try_from(raw.duration).ok().filter(|&d| d > 0);
+    let mut info = MediaInfo {
+        title: container.title,
+        duration: duration.map(Duration::from_micros),
+        // HLS VOD seeks by segment even when HTTP cannot seek the playlist.
+        seekable: if container.name == "hls" {
+            duration.is_some()
         } else {
             raw.id != 0
-        };
-    let mut info = MediaInfo {
-        title,
-        format,
-        duration: (has_container && raw.duration > 0).then_some(raw.duration),
-        seekable,
-        tracks: vec![],
-        chapters: vec![],
+        },
+        format: container.name,
+        ..MediaInfo::default()
     };
-    for id in 0..=c_int::MAX {
-        if !source.query_info(id, &mut raw) {
+    for entry in 0..=c_int::MAX {
+        if !source.query_info(entry, &mut raw) {
             break;
         }
-        let kind = Kind::from_native(raw.kind);
-        let bitrate = if raw.variant_bitrate.is_null() {
-            raw.bitrate
-        } else {
-            // SAFETY: `video_info` returned `1`, so `raw.variant_bitrate` points to
-            // a NUL-terminated string owned by `source`'s live `AVFormatContext`.
-            let tag = unsafe { cstr_lossy(raw.variant_bitrate) };
-            parse_variant_bitrate(&tag)
-        };
-        // SAFETY: `video_info` returned `1`, so `raw.name`, `raw.language`, and
-        // `raw.title` are either NULL or valid NUL-terminated C strings owned by
-        // `source`'s live, unmutated `AVFormatContext`.
-        let (codec, language, title) = unsafe {
-            (
-                cstr_lossy(raw.name),
-                cstr_lossy(raw.language),
-                cstr_lossy(raw.title),
-            )
-        };
-        let (sar_num, sar_den) = if raw.sar_num > 0 && raw.sar_den > 0 {
-            (raw.sar_num, raw.sar_den)
-        } else {
-            (1, 1)
-        };
-        let track = Track {
-            id: raw.id,
-            kind,
-            width: u32::try_from(raw.width).unwrap_or(0),
-            height: u32::try_from(raw.height).unwrap_or(0),
-            sar_num,
-            sar_den,
-            rotation: quarter_turns(raw.rotation) * 90,
-            depth: raw.depth,
-            primaries: raw.primaries,
-            transfer: raw.transfer,
-            matrix: raw.matrix,
-            range: raw.range,
-            start: if kind == Kind::Chapter {
-                raw.start.saturating_sub(source.origin)
-            } else {
-                raw.start
-            },
-            duration: raw.duration,
-            bitrate,
-            codec,
-            language,
-            title,
-        };
-        if kind == Kind::Chapter {
-            info.chapters.push(track);
-        } else {
-            info.tracks.push(track);
+        // SAFETY: `query_info` just filled `raw`, and `source` outlives this call.
+        let strings = unsafe { Strings::new(&raw) };
+        let index = raw.id.unsigned_abs();
+        macro_rules! track {
+            ($id:ident, $format:expr) => {
+                Track {
+                    id: $id::from_index(index),
+                    codec: strings.name,
+                    language: strings.language,
+                    title: strings.title,
+                    bitrate: strings.variant_bitrate,
+                    is_default: raw.is_default != 0,
+                    is_forced: raw.is_forced != 0,
+                    format: $format,
+                }
+            };
+        }
+        match raw.kind {
+            VIDEO => info.video.push(track!(VideoTrackId, video_format(&raw))),
+            AUDIO => info.audio.push(track!(
+                AudioTrackId,
+                AudioFormat {
+                    sample_rate: dimension(raw.sample_rate),
+                    channels: u16::try_from(raw.channels).unwrap_or(0),
+                }
+            )),
+            SUBTITLE => info.subtitles.push(track!(
+                SubtitleTrackId,
+                match raw.subtitle_format {
+                    0 => SubtitleFormat::Text,
+                    1 => SubtitleFormat::Styled,
+                    _ => SubtitleFormat::Picture,
+                }
+            )),
+            CHAPTER if raw.start != AV_NOPTS_VALUE => {
+                let start = raw.start.saturating_sub(source.origin);
+                info.chapters.push(Chapter {
+                    title: strings.title,
+                    start: Timestamp::from_micros(start),
+                    end: Timestamp::from_micros(start.saturating_add(raw.duration.max(0))),
+                });
+            }
+            _ => {}
         }
     }
     info
 }
 
-fn track_info(source: &Source, id: i32, kind: Kind) -> Option<RawInfo> {
+fn track_info(source: &Source, index: u32, kind: TrackKind) -> Option<RawInfo> {
     let mut raw = RawInfo::default();
-    (id >= 0 && source.query_info(id, &mut raw) && Kind::from_native(raw.kind) == kind)
-        .then_some(raw)
+    let entry = c_int::try_from(index).ok()?;
+    (source.query_info(entry, &mut raw) && raw.kind == native_kind(kind)).then_some(raw)
 }
 
-pub(crate) fn has_track(source: &Source, id: i32, kind: Kind) -> bool {
-    track_info(source, id, kind).is_some()
+pub(crate) fn has_track(source: &Source, index: u32, kind: TrackKind) -> bool {
+    track_info(source, index, kind).is_some()
 }
 
-fn quarter_turns(degrees: f64) -> i32 {
+fn quarter_turns(degrees: f64) -> u16 {
     if !degrees.is_finite() {
         return 0;
     }
-    ((4.5 - degrees / 90.) as i32).rem_euclid(4)
+    ((4.5 - degrees / 90.) as i32).rem_euclid(4) as u16
 }
 
-/// FFmpeg codec name and clockwise display rotation in quarter turns.
-pub(crate) fn track_codec(source: &Source, id: i32, kind: Kind) -> Option<(String, i32)> {
-    let raw = track_info(source, id, kind)?;
-    // SAFETY: `query_info` succeeded, so `raw.name` is either NULL or a static
-    // NUL-terminated FFmpeg codec name.
-    Some((unsafe { cstr_lossy(raw.name) }, quarter_turns(raw.rotation)))
+/// What a decoder needs to know about its stream before opening.
+pub(crate) struct CodecInfo {
+    /// FFmpeg codec name.
+    #[cfg_attr(
+        any(windows, target_os = "macos"),
+        expect(dead_code, reason = "only Vulkan picks a decoder by codec")
+    )]
+    pub name: String,
+    /// Clockwise display rotation in quarter turns.
+    pub turns: u16,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub(crate) fn codec_info(source: &Source, index: u32, kind: TrackKind) -> Option<CodecInfo> {
+    let raw = track_info(source, index, kind)?;
+    Some(CodecInfo {
+        // SAFETY: `query_info` succeeded, so `raw.name` is either NULL or a static
+        // NUL-terminated FFmpeg codec name.
+        name: unsafe { cstr_lossy(raw.name) },
+        turns: quarter_turns(raw.rotation),
+        width: dimension(raw.width),
+        height: dimension(raw.height),
+    })
 }
 
 #[cfg(test)]
@@ -348,19 +284,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_variant_bitrate_matches_strtoll_safely() {
-        assert_eq!(parse_variant_bitrate(""), 0);
-        assert_eq!(parse_variant_bitrate("abc"), 0);
-        assert_eq!(parse_variant_bitrate("2500000"), 2_500_000);
-        assert_eq!(parse_variant_bitrate("  +128000bps"), 128_000);
-        assert_eq!(parse_variant_bitrate("-42"), -42);
-        assert_eq!(
-            parse_variant_bitrate("99999999999999999999999999"),
-            i64::MAX
-        );
-        assert_eq!(
-            parse_variant_bitrate("-99999999999999999999999999"),
-            i64::MIN
-        );
+    fn variant_bitrate_tags() {
+        for (tag, expected) in [
+            ("", None),
+            ("abc", None),
+            ("0", None),
+            ("-42", None),
+            ("2500000", Some(2_500_000)),
+            ("  +128000bps", Some(128_000)),
+            ("99999999999999999999999999", Some(u64::MAX)),
+        ] {
+            assert_eq!(parse_variant_bitrate(tag), expected, "{tag:?}");
+        }
     }
 }

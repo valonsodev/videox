@@ -25,8 +25,10 @@ mod subtitle_style;
 #[cfg(not(any(windows, target_os = "macos")))]
 mod vulkan;
 
-pub use decoder::{AudioDecoder, Frame, GpuFrame, Pixels, ThumbnailVideo, VideoDecoder};
-pub use metadata::{DecoderKind, Kind, MediaInfo, SourceColor, Track};
+pub use decoder::{
+    AudioDecoder, DecodePath, Frame, GpuFrame, Pixels, RenderCost, ThumbnailVideo, VideoDecoder,
+};
+pub use metadata::DecoderKind;
 pub use packet::Packet;
 pub use platform::validate_size;
 pub use subtitle_style::{
@@ -38,12 +40,15 @@ use ffi::{AVERROR_INVALIDDATA, NativeDevice, NativeSource};
 use packet::AvPacket;
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
+    path::Path,
     ptr::{self, NonNull},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+use videox_core::{AudioTrackId, MediaInfo, SubtitleTrackId, VideoTrackId};
 
 /// FFmpeg rejected a damaged packet. Fatal errors have a different type.
 #[derive(Debug)]
@@ -54,6 +59,11 @@ impl std::fmt::Display for InvalidData {
     }
 }
 impl std::error::Error for InvalidData {}
+
+/// A stream index for C, where negative means none.
+fn stream_index(index: Option<u32>) -> c_int {
+    index.and_then(|i| c_int::try_from(i).ok()).unwrap_or(-1)
+}
 
 fn check(n: c_int) -> Result<c_int> {
     if n < 0 {
@@ -368,6 +378,11 @@ impl Source {
             origin
         }))
     }
+    /// Open a local file, even when its name looks like a URL.
+    pub fn open_file(path: &Path) -> Result<Self> {
+        let path = path.to_str().context("path is not valid UTF-8")?;
+        Self::open(&format!("file:{path}"))
+    }
     /// Create a cross-thread cancellation handle for this source.
     pub fn interrupt(&self) -> Interrupt {
         Interrupt(Arc::downgrade(&self.abort))
@@ -382,15 +397,24 @@ impl Source {
     pub fn info(&self) -> MediaInfo {
         metadata::build_media_info(self)
     }
-    /// Enable a second live variant until its first random-access packet.
-    pub fn enable(&mut self, stream: i32) {
+    /// Also read a second live variant, until its first random-access packet.
+    pub fn enable(&mut self, video: VideoTrackId) {
+        let video = stream_index(Some(video.index()));
         // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
-        unsafe { ffi::video_enable(self.raw.as_ptr(), stream) }
+        unsafe { ffi::video_enable(self.raw.as_ptr(), video) }
     }
-    /// Mark active video, audio, and subtitle stream indices (`-1` disables a stream).
-    pub fn select(&mut self, v: i32, a: i32, s: i32) {
+    /// Read only these streams.
+    pub fn select(
+        &mut self,
+        video: Option<VideoTrackId>,
+        audio: Option<AudioTrackId>,
+        subtitle: Option<SubtitleTrackId>,
+    ) {
+        let video = stream_index(video.map(VideoTrackId::index));
+        let audio = stream_index(audio.map(AudioTrackId::index));
+        let subtitle = stream_index(subtitle.map(SubtitleTrackId::index));
         // SAFETY: `self.raw` is a live opened `NativeSource` borrowed exclusively.
-        unsafe { ffi::video_select(self.raw.as_ptr(), v, a, s) }
+        unsafe { ffi::video_select(self.raw.as_ptr(), video, audio, subtitle) }
     }
     /// Clear EOF and error flags on the underlying FFmpeg I/O context.
     pub fn reset_io(&mut self) {

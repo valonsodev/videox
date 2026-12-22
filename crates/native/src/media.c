@@ -7,11 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
 #include <libavutil/display.h>
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
@@ -40,7 +42,7 @@ typedef struct {
 } Source;
 typedef struct {
     int id, type, width, height, depth, primaries, transfer, matrix, range;
-    int sar_num, sar_den;
+    int sar_num, sar_den, sample_rate, channels, subtitle_format, is_default, is_forced;
     double rotation;
     int64_t start, duration, bitrate;
     const char *name, *language, *title, *variant_bitrate;
@@ -106,6 +108,13 @@ int video_open(Source *src, const char *url, const char *headers, int64_t *origi
     *origin = src->fmt->start_time;
     return 0;
 }
+enum { CUES_TEXT, CUES_STYLED, CUES_PICTURE };
+static int subtitle_format(enum AVCodecID id) {
+    if (id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA)
+        return CUES_STYLED;
+    const AVCodecDescriptor *codec = avcodec_descriptor_get(id);
+    return codec && codec->props & AV_CODEC_PROP_TEXT_SUB ? CUES_TEXT : CUES_PICTURE;
+}
 int video_info(Source *s, int i, Info *out) {
     AVFormatContext *f = s->fmt;
     if (i < 0) {
@@ -139,7 +148,12 @@ int video_info(Source *s, int i, Info *out) {
                       .primaries = p->color_primaries,
                       .transfer = p->color_trc,
                       .matrix = p->color_space,
-                      .range = p->color_range};
+                      .range = p->color_range,
+                      .sample_rate = p->sample_rate,
+                      .channels = p->ch_layout.nb_channels,
+                      .subtitle_format = subtitle_format(p->codec_id),
+                      .is_default = !!(st->disposition & AV_DISPOSITION_DEFAULT),
+                      .is_forced = !!(st->disposition & AV_DISPOSITION_FORCED)};
         if (st->disposition & AV_DISPOSITION_ATTACHED_PIC)
             out->type = 4;
     } else if ((unsigned)i - f->nb_streams < f->nb_chapters) {
@@ -203,16 +217,19 @@ typedef struct {
     AVCodecContext *codec, *subtitle;
     AVRational time, sub_time;
     int64_t preroll_pos;
-    AVFrame *frame, *download, *mapped, *held;
+    AVFrame *frame, *download, *mapped;
+    AVFrame *held;  // thumbnails only: the picture to render while `frame` looks ahead
+    AVFrame *spare; // the last picture skipped on the way to a seek target
     AVFilterGraph *graph;
     AVBufferRef *interop;
     AVFilterContext *input, *sink;
     int tone_key[8];
     struct SwsContext *sws;
+    int sws_key[7];
     SwrContext *swr;
     AVChannelLayout swr_layout;
     int swr_format, swr_rate;
-    int rate, channels;
+    int rate, channels, threads;
     ASS_Library *library;
     ASS_Renderer *renderer;
     ASS_Track *track;
@@ -353,6 +370,7 @@ void video_decoder_flush(Decoder *d, int flush_subs) {
     if (d->subtitle)
         avcodec_flush_buffers(d->subtitle);
     av_frame_unref(d->frame);
+    av_frame_unref(d->spare);
     if (d->held)
         av_frame_unref(d->held);
     av_frame_unref(d->download);
@@ -411,9 +429,7 @@ static uint32_t ass_color(uint32_t rgba) { return (rgba & 0xFFFFFF00u) | (255 - 
 int video_sub_style(Decoder *d, const SubStyle *st) {
     if (!d || !d->renderer || !d->track || !d->subtitle)
         return 0;
-    enum AVCodecID id = d->subtitle->codec_id;
-    if (id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA || !d->subtitle->codec_descriptor ||
-        !(d->subtitle->codec_descriptor->props & AV_CODEC_PROP_TEXT_SUB))
+    if (subtitle_format(d->subtitle->codec_id) != CUES_TEXT)
         return 0;
     if (!st || !st->enabled) {
         ass_set_font_scale(d->renderer, 1.0);
@@ -509,6 +525,7 @@ void video_decoder_free(Decoder *d) {
     av_frame_free(&d->download);
     av_frame_free(&d->frame);
     av_frame_free(&d->held);
+    av_frame_free(&d->spare);
     avcodec_free_context(&d->codec);
     avcodec_free_context(&d->subtitle);
     swr_free(&d->swr);
@@ -521,6 +538,16 @@ void video_decoder_free(Decoder *d) {
     if (d->library)
         ass_library_done(d->library);
     free(d);
+}
+// Keep libass's per-font progress messages out of the host's stderr.
+static void subtitle_log(int level, const char *format, va_list args, void *data) {
+    (void)data;
+    const int warning = 2;
+    if (level > warning)
+        return;
+    fputs("[ass] ", stderr);
+    vfprintf(stderr, format, args);
+    fputc('\n', stderr);
 }
 Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate, int channels,
                        Source *sidecar, const DecodeConfig *config, int *hw_failed) {
@@ -542,8 +569,10 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
     d->frame = av_frame_alloc();
     d->download = av_frame_alloc();
     d->mapped = av_frame_alloc();
-    if (!d->frame || !d->download || !d->mapped)
+    d->spare = av_frame_alloc();
+    if (!d->frame || !d->download || !d->mapped || !d->spare)
         goto fail;
+    d->threads = config->threads;
     d->rate = rate;
     d->channels = channels;
     d->time = st->time_base;
@@ -567,6 +596,7 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
         d->library = ass_library_init();
         if (!d->library)
             goto fail;
+        ass_set_message_cb(d->library, subtitle_log, NULL);
         for (unsigned i = 0; i < s->fmt->nb_streams; i++) {
             AVStream *a = s->fmt->streams[i];
             AVCodecParameters *p = a->codecpar;
@@ -598,6 +628,16 @@ void video_swap_picture(Decoder *d) {
     d->frame = tmp;
 }
 
+// Set the current picture aside, or bring it back once decoding ran out.
+void video_stash_picture(Decoder *d) {
+    av_frame_unref(d->spare);
+    av_frame_move_ref(d->spare, d->frame);
+}
+void video_restore_picture(Decoder *d) {
+    av_frame_unref(d->frame);
+    av_frame_move_ref(d->frame, d->spare);
+}
+
 typedef struct {
     int64_t origin, next;
     int64_t (*timestamp)(int64_t, int64_t, int64_t, int64_t);
@@ -625,40 +665,65 @@ void video_sub(Decoder *d, const AVPacket *pkt, const SubtitleOps *ops) {
     avsubtitle_free(&sub);
 }
 // Seeking to a video keyframe can skip subtitle packets whose cues remain
-// visible. Scan a bounded local window, decoding only the selected subtitles.
-// Matroska packets have physical file positions, so replayed packets can be
-// skipped without conflating different dialogue lines sharing a timestamp.
-void video_preroll(Source *s, Decoder *d, int sub, int64_t start, int64_t stop,
+// visible. Scan the stretch before the target, decoding only the selected
+// subtitles. Matroska packets have physical file positions, so replayed
+// packets can be skipped without conflating different dialogue lines sharing a
+// timestamp.
+void video_preroll(Source *s, Decoder *d, int video, int sub, int64_t start, int64_t stop,
                    const SubtitleOps *ops) {
+    const int64_t max_bytes = 64 * 1024 * 1024, min_window = AV_TIME_BASE;
     AVFormatContext *fmt = s->fmt;
-    if (!d->subtitle || (unsigned)sub >= fmt->nb_streams || !fmt->url ||
+    if (!d->subtitle || (unsigned)sub >= fmt->nb_streams || !fmt->url || !fmt->pb ||
         !strstr(fmt->iformat->name, "matroska"))
         return;
     const char *protocol = avio_find_protocol_name(fmt->url);
-    if (!protocol || strcmp(protocol, "file") || video_seek(s, start) < 0)
+    if (!protocol || strcmp(protocol, "file"))
         return;
 
-    AVPacket *pkt = av_packet_alloc();
-    if (!pkt)
+    // The cues nearest the target matter most. Shorten the window of a high
+    // bitrate file up front instead of running out of budget before the target.
+    if (video_seek(s, stop) < 0)
         return;
-    int64_t last = 0;
-    int64_t budget = 64 * 1024 * 1024;
-    for (int i = 0; i < 8192 && budget > 0 && !interrupted(s); i++) {
-        if (av_read_frame(fmt, pkt) < 0)
+    int64_t end = avio_tell(fmt->pb), begin;
+    for (;; start = stop - (stop - start) / 2) {
+        if (video_seek(s, start) < 0)
+            return;
+        begin = avio_tell(fmt->pb);
+        if (end - begin <= max_bytes || stop - start <= min_window)
             break;
-        budget -= pkt->size;
+    }
+
+    // Video packets mark the progress. Anything else would only cost time.
+    enum AVDiscard *discard = av_malloc_array(fmt->nb_streams, sizeof(*discard));
+    AVPacket *pkt = av_packet_alloc();
+    if (!discard || !pkt)
+        goto done;
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        discard[i] = fmt->streams[i]->discard;
+        if ((int)i != video && (int)i != sub)
+            fmt->streams[i]->discard = AVDISCARD_ALL;
+    }
+    int64_t last = 0;
+    while (!interrupted(s) && avio_tell(fmt->pb) - begin <= 2 * max_bytes &&
+           av_read_frame(fmt, pkt) >= 0) {
         AVStream *stream = fmt->streams[pkt->stream_index];
         int64_t ts = pkt->dts == AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
-        if (ts != AV_NOPTS_VALUE && av_compare_ts(ts, stream->time_base, stop, AV_TIME_BASE_Q) > 0)
-            break;
-        if (pkt->stream_index == sub && pkt->pos > 0) {
+        bool past = ts != AV_NOPTS_VALUE &&
+                    av_compare_ts(ts, stream->time_base, stop, AV_TIME_BASE_Q) > 0;
+        if (!past && pkt->stream_index == sub && pkt->pos > 0) {
             video_sub(d, pkt, ops);
             last = FFMAX(last, pkt->pos);
         }
         av_packet_unref(pkt);
+        if (past)
+            break;
     }
-    av_packet_free(&pkt);
+    for (unsigned i = 0; i < fmt->nb_streams; i++)
+        fmt->streams[i]->discard = discard[i];
     d->preroll_pos = last;
+done:
+    av_packet_free(&pkt);
+    av_free(discard);
 }
 
 int video_receive(Decoder *d, Output *o) {
@@ -1031,6 +1096,62 @@ int video_rgba_size(const Output *o) {
     return av_image_get_buffer_size(AV_PIX_FMT_RGBA, o->width, o->height, 1);
 }
 
+static void keep_buffer(void *opaque, uint8_t *data) {
+    (void)opaque;
+    (void)data;
+}
+// Scale and convert to packed RGBA. swscale spreads work across threads only
+// through its frame API, with output identical to a single thread.
+static int convert(Decoder *d, const AVFrame *f, uint8_t *rgba, int w, int h) {
+    // The legacy full-range aliases are plain formats plus a range flag.
+    enum AVPixelFormat format = f->format;
+    switch (format) {
+    case AV_PIX_FMT_YUVJ420P: format = AV_PIX_FMT_YUV420P; break;
+    case AV_PIX_FMT_YUVJ422P: format = AV_PIX_FMT_YUV422P; break;
+    case AV_PIX_FMT_YUVJ444P: format = AV_PIX_FMT_YUV444P; break;
+    default: break;
+    }
+    int full_range = format != f->format || f->color_range == AVCOL_RANGE_JPEG;
+    int matrix = f->colorspace == AVCOL_SPC_UNSPECIFIED ? SWS_CS_ITU709 : (int)f->colorspace;
+    int key[] = {f->width, f->height, format, w, h, matrix, full_range};
+    int ret;
+    if (!d->sws || memcmp(key, d->sws_key, sizeof(key))) {
+        sws_freeContext(d->sws);
+        if (!(d->sws = sws_alloc_context()))
+            return AVERROR(ENOMEM);
+        const struct {
+            const char *name;
+            int value;
+        } options[] = {{"srcw", f->width},   {"srch", f->height}, {"src_format", format},
+                       {"dstw", w},          {"dsth", h},         {"dst_format", AV_PIX_FMT_RGBA},
+                       {"sws_flags", SWS_BILINEAR}, {"threads", FFMAX(d->threads, 1)}};
+        ret = 0;
+        for (unsigned i = 0; i < FF_ARRAY_ELEMS(options) && ret >= 0; i++)
+            ret = av_opt_set_int(d->sws, options[i].name, options[i].value, 0);
+        if (ret < 0 || (ret = sws_init_context(d->sws, NULL, NULL)) < 0) {
+            sws_freeContext(d->sws);
+            d->sws = NULL;
+            return ret;
+        }
+        const int *coeff = sws_getCoefficients(matrix);
+        sws_setColorspaceDetails(d->sws, coeff, full_range, coeff, 1, 0, 65536, 65536);
+        memcpy(d->sws_key, key, sizeof(key));
+    }
+    AVFrame *out = av_frame_alloc();
+    if (!out)
+        return AVERROR(ENOMEM);
+    out->width = w;
+    out->height = h;
+    out->format = AV_PIX_FMT_RGBA;
+    out->data[0] = rgba;
+    out->linesize[0] = 4 * w;
+    // swscale wants a reference-counted target. Rust keeps owning the memory.
+    out->buf[0] = av_buffer_create(rgba, 4 * (size_t)w * h, keep_buffer, NULL, 0);
+    ret = out->buf[0] ? sws_scale_frame(d->sws, out, f) : AVERROR(ENOMEM);
+    av_frame_free(&out);
+    return ret < 0 ? ret : 0;
+}
+
 // The caller owns the packed RGBA destination for the lifetime of the frame.
 int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba) {
     AVFrame *f = d->frame;
@@ -1052,30 +1173,9 @@ int video_render_rgba(Decoder *d, Output *o, uint8_t *rgba) {
     int turns = d->held ? d->rotation : 0;
     int w = turns & 1 ? o->height : o->width;
     int h = turns & 1 ? o->width : o->height;
-    // MJPEG preview tracks commonly use the legacy full-range aliases.
-    // swscale normalizes them internally, invalidating its cache on each call.
-    enum AVPixelFormat format = f->format;
-    if (d->held) {
-        switch (format) {
-        case AV_PIX_FMT_YUVJ420P: format = AV_PIX_FMT_YUV420P; break;
-        case AV_PIX_FMT_YUVJ422P: format = AV_PIX_FMT_YUV422P; break;
-        case AV_PIX_FMT_YUVJ444P: format = AV_PIX_FMT_YUV444P; break;
-        default: break;
-        }
-    }
-    d->sws = sws_getCachedContext(d->sws, f->width, f->height, format, w, h,
-                                  AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
-    if (!d->sws)
-        return AVERROR(ENOSYS);
-    int *coeff = (int *)sws_getCoefficients(f->colorspace == AVCOL_SPC_UNSPECIFIED ? SWS_CS_ITU709
-                                                                                   : f->colorspace);
-    int full_range = format != f->format || f->color_range == AVCOL_RANGE_JPEG;
-    sws_setColorspaceDetails(d->sws, coeff, full_range, coeff, 1, 0, 65536, 65536);
-    int stride[4] = {4 * w};
-    uint8_t *planes[4] = {rgba};
-    if (sws_scale(d->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, planes,
-                  stride) != h)
-        return AVERROR_EXTERNAL;
+    ret = convert(d, f, rgba, w, h);
+    if (ret < 0)
+        return ret;
     // The Rust caller rotates the packed thumbnail and composites subtitle layers.
     return turns;
 }

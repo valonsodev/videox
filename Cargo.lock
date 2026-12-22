@@ -1269,6 +1269,7 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal",
  "pkg-config",
+ "videox-core",
  "windows",
 ]
 
@@ -1283,6 +1284,7 @@ dependencies = [
  "objc2-metal",
  "pollster",
  "videox",
+ "videox-native",
  "wgpu 30.0.2",
  "wgpu 31.0.1",
  "windows",

@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use videox::{MediaInfoExt, Player, PresentationTiming, Quality};
+use videox::{Player, PresentationTiming, Quality, Track};
 use videox_examples::{output, url};
 use videox_wgpu::wgpu30::{Output, wgpu as w};
 use winit::{
@@ -23,6 +23,12 @@ struct Video {
     scrubbing: Option<f64>,
     size: egui::Vec2,
 }
+fn label<Id, Format>(track: &Track<Id, Format>) -> String {
+    let tag = |tag: &Option<String>| tag.clone().unwrap_or_default();
+    let (language, title) = (tag(&track.language), tag(&track.title));
+    format!("{} • {language} {title}", track.codec)
+}
+
 impl Video {
     fn prepare(
         &mut self,
@@ -47,11 +53,11 @@ impl Video {
         let player = &mut self.player;
         ui.horizontal(|ui| {
             if ui
-                .button(if player.playing() { "Pause" } else { "Play" })
+                .button(if player.is_playing() { "Pause" } else { "Play" })
                 .clicked()
                 || ui.input(|i| i.key_pressed(egui::Key::Space))
             {
-                if player.playing() {
+                if player.is_playing() {
                     player.pause()
                 } else {
                     player.play()
@@ -60,8 +66,8 @@ impl Video {
             let mut pos = self
                 .scrubbing
                 .unwrap_or_else(|| player.position().as_secs_f64());
-            if let Some(duration) = player.info().duration {
-                let end = duration as f64 / 1e6;
+            if let Some(duration) = player.duration() {
+                let end = duration.as_secs_f64();
                 let response = ui.add(egui::Slider::new(&mut pos, 0.0..=end).show_value(false));
                 if response.dragged() {
                     self.scrubbing = Some(pos);
@@ -81,26 +87,20 @@ impl Video {
             ui.menu_button("Tracks", |ui| {
                 let mut selection = player.selection();
                 ui.selectable_value(&mut selection.subtitle, None, "Subtitles off");
-                for (id, track) in player.info().audio_tracks() {
-                    ui.selectable_value(
-                        &mut selection.audio,
-                        Some(id),
-                        format!("{} • {} {}", track.codec, track.language, track.title),
-                    );
+                for track in &player.info().audio {
+                    ui.selectable_value(&mut selection.audio, Some(track.id), label(track));
                 }
-                for (id, track) in player.info().subtitle_tracks() {
-                    ui.selectable_value(
-                        &mut selection.subtitle,
-                        Some(id),
-                        format!("{} • {} {}", track.codec, track.language, track.title),
-                    );
+                for track in &player.info().subtitles {
+                    ui.selectable_value(&mut selection.subtitle, Some(track.id), label(track));
                 }
                 if selection != player.selection() {
                     let _ = player.select(selection);
                 }
                 for i in 0..player.info().chapters.len() {
-                    if ui.button(&player.info().chapters[i].title).clicked() {
-                        let _ = player.chapter(i);
+                    let title = player.info().chapters[i].title.clone();
+                    let title = title.unwrap_or_else(|| format!("Chapter {}", i + 1));
+                    if ui.button(title).clicked() {
+                        let _ = player.seek_to_chapter(i);
                     }
                 }
                 if !player.variants().is_empty() {
@@ -310,7 +310,7 @@ impl Host {
             f.arm(id)
         }
         queue.present(target);
-        if self.video.player.ended() && std::env::var_os("VIDEO_EXIT").is_some() {
+        if self.video.player.is_ended() && std::env::var_os("VIDEO_EXIT").is_some() {
             el.exit()
         }
         Ok(())

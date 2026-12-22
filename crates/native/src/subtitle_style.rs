@@ -1,5 +1,11 @@
 //! Viewer styling and rendered bounds for text subtitles.
 
+use crate::ffi;
+use std::{
+    ffi::{CStr, CString, c_int},
+    ptr,
+};
+
 /// An sRGB colour with alpha (`0` transparent, `255` opaque).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SubtitleColor {
@@ -113,7 +119,7 @@ pub enum SubtitlePosition {
 ///
 /// Coordinates are fractions of the rendered picture in `0.0..=1.0`, with
 /// `(0.0, 0.0)` at the top-left of the coded frame. Hosts that apply
-/// [`Track::rotation`](crate::Track::rotation) during display should rotate
+/// [`VideoFormat::rotation`](videox_core::VideoFormat::rotation) during display should rotate
 /// these coordinates the same way.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubtitleBounds {
@@ -177,7 +183,58 @@ impl Default for SubtitleStyle {
     }
 }
 
+/// `value` clamped to a range, or `fallback` when it is not finite.
+fn clamped(value: f32, min: f32, max: f32, fallback: f32) -> f64 {
+    f64::from(if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    })
+}
+
 impl SubtitleStyle {
+    /// The requested font family as a C string, if it is usable.
+    pub(crate) fn font_name(&self) -> Option<CString> {
+        let name = self.font.as_deref()?.trim();
+        (!name.is_empty())
+            .then(|| CString::new(name).ok())
+            .flatten()
+    }
+
+    /// The native form of this style, which borrows `font`.
+    pub(crate) fn to_native(&self, font: Option<&CStr>) -> ffi::SubStyle {
+        let (v_anchor, v_margin) = match self.position {
+            None => (0, 0.0),
+            Some(SubtitlePosition::Bottom(m)) => (1, clamped(m, 0.0, 1.0, 0.0)),
+            Some(SubtitlePosition::Top(m)) => (2, clamped(m, 0.0, 1.0, 0.0)),
+        };
+        let (align, center) = match self.align {
+            SubtitleAlign::Left => (0, 0.5),
+            SubtitleAlign::Center => (1, 0.5),
+            SubtitleAlign::Right => (2, 0.5),
+            SubtitleAlign::CenterAt(c) => (3, clamped(c, 0.1, 0.9, 0.5)),
+        };
+        ffi::SubStyle {
+            enabled: 1,
+            scale: clamped(self.scale, 0.25, 4.0, 1.0),
+            text: self.text.to_rgba_u32(),
+            outline: self.edge_color.to_rgba_u32(),
+            back: self.background.to_rgba_u32(),
+            edge: match self.edge {
+                SubtitleEdge::None => 0,
+                SubtitleEdge::Outline => 1,
+                SubtitleEdge::Shadow => 2,
+            },
+            edge_width: clamped(self.edge_width, 0.0, 0.05, 0.005),
+            v_anchor,
+            v_margin,
+            font: font.map_or(ptr::null(), CStr::as_ptr),
+            bold: c_int::from(self.bold),
+            align,
+            center,
+        }
+    }
+
     /// Default viewer subtitle style. Equivalent to [`SubtitleStyle::default`].
     #[must_use]
     pub fn new() -> Self {
@@ -258,6 +315,31 @@ mod tests {
         assert_eq!(SubtitleColor::from([0x12, 0x34, 0x56, 0x78]), c);
         assert_eq!(SubtitleColor::rgb(1, 2, 3).a, 255);
         assert_eq!(SubtitleColor::TRANSPARENT.a, 0);
+    }
+
+    #[test]
+    fn native_style_clamps_and_replaces_nonfinite_values() {
+        let native = |s: SubtitleStyle| s.to_native(None);
+        let wild = native(
+            SubtitleStyle::new()
+                .with_scale(f32::INFINITY)
+                .with_edge_width(f32::NAN)
+                .with_position(Some(SubtitlePosition::Bottom(-5.0)))
+                .with_align(SubtitleAlign::CenterAt(0.0)),
+        );
+        assert_eq!(wild.scale, 1.0);
+        assert_eq!(wild.edge_width, f64::from(0.005_f32));
+        assert_eq!((wild.v_anchor, wild.v_margin), (1, 0.0));
+        assert_eq!((wild.align, wild.center), (3, f64::from(0.1_f32)));
+        assert_eq!(native(SubtitleStyle::new().with_scale(9.0)).scale, 4.0);
+    }
+
+    #[test]
+    fn unusable_font_names_keep_the_track_font() {
+        let font = |f: &str| SubtitleStyle::new().with_font(Some(f.into())).font_name();
+        assert_eq!(font(" DejaVu Sans ").unwrap().as_c_str(), c"DejaVu Sans");
+        assert_eq!(font("  "), None);
+        assert_eq!(font("a\0b"), None);
     }
 
     #[test]

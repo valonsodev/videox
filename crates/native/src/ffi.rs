@@ -61,6 +61,11 @@ pub(crate) struct RawInfo {
     pub range: c_int,
     pub sar_num: c_int,
     pub sar_den: c_int,
+    pub sample_rate: c_int,
+    pub channels: c_int,
+    pub subtitle_format: c_int,
+    pub is_default: c_int,
+    pub is_forced: c_int,
     pub rotation: f64,
     pub start: i64,
     pub duration: i64,
@@ -176,6 +181,7 @@ unsafe extern "C" {
     pub(crate) fn video_preroll(
         s: *mut NativeSource,
         d: *mut NativeDecoder,
+        video: c_int,
         sub: c_int,
         start: i64,
         stop: i64,
@@ -198,6 +204,8 @@ unsafe extern "C" {
         hw_failed: *mut c_int,
     ) -> *mut NativeDecoder;
     pub(crate) fn video_swap_picture(d: *mut NativeDecoder);
+    pub(crate) fn video_stash_picture(d: *mut NativeDecoder);
+    pub(crate) fn video_restore_picture(d: *mut NativeDecoder);
     pub(crate) fn video_decoder_flush(d: *mut NativeDecoder, flush_subs: c_int);
     pub(crate) fn video_decoder_free(d: *mut NativeDecoder);
     pub(crate) fn video_send(d: *mut NativeDecoder, p: *const AvPacket) -> c_int;
@@ -257,6 +265,7 @@ pub(crate) struct DecodeConfig {
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub(crate) struct SubStyle {
     pub scale: f64,
     pub text: u32,

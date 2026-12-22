@@ -8,6 +8,7 @@ description = "FFmpeg decoding, subtitle rendering and native GPU interop for vi
 
 [dependencies]
 anyhow.workspace = true
+videox-core.workspace = true
 
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 ash = { workspace = true, features = ["linked"] }

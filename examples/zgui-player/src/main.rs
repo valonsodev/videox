@@ -8,8 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 use videox::{
-    AudioTrackId, DecodePath, Event, Feedback, MediaInfoExt, PlaybackStats, Player,
-    PresentationTiming, Quality, Selection, SubtitleTrackId, Track,
+    AudioTrackId, DecodePath, Event, Feedback, PlaybackStats, Player, PresentationTiming, Quality,
+    Selection, SubtitleTrackId, Timestamp, Track, VideoFormat,
 };
 use videox_examples::{output, url};
 use videox_wgpu::wgpu30::{Output, wgpu as w};
@@ -106,18 +106,13 @@ impl Display {
 struct MediaMeta {
     format: String,
     video_codec: String,
-    video_width: u32,
-    video_height: u32,
-    video_depth: i32,
-    sar_num: i32,
-    sar_den: i32,
-    rotation: i32,
+    video: VideoFormat,
     duration: Option<f64>,
     seekable: bool,
     aspect: f32,
     audio_tracks: Vec<(AudioTrackId, String)>,
     subtitle_tracks: Vec<(SubtitleTrackId, String)>,
-    chapters: Vec<(usize, i64, String, String)>,
+    chapters: Vec<(usize, Timestamp, String, String)>,
     variants: Vec<(videox::VideoTrackId, String)>,
 }
 
@@ -125,31 +120,29 @@ impl MediaMeta {
     fn from_player(player: &Player) -> Self {
         let info = player.info();
         let selection = player.selection();
-        let video = info
-            .track(selection.video)
-            .or_else(|| info.video_tracks().next().map(|(_, t)| t));
-        let aspect = video.and_then(Track::display_aspect).unwrap_or(16.0 / 9.0);
+        let video = info.video_track(selection.video);
+        let format = video.map(|v| v.format).unwrap_or_default();
         let audio_tracks = info
-            .audio_tracks()
+            .audio
+            .iter()
             .enumerate()
-            .map(|(i, (id, t))| (id, track_label(t, i)))
+            .map(|(i, t)| (t.id, track_label(t, i)))
             .collect();
         let subtitle_tracks = info
-            .subtitle_tracks()
+            .subtitles
+            .iter()
             .enumerate()
-            .map(|(i, (id, t))| (id, track_label(t, i)))
+            .map(|(i, t)| (t.id, track_label(t, i)))
             .collect();
         let chapters = info
             .chapters
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let title = if c.title.trim().is_empty() {
-                    format!("Chapter {}", i + 1)
-                } else {
-                    c.title.clone()
-                };
-                (i, c.start, title, format_time(c.start.max(0) as f64 / 1e6))
+                let title = c.title.clone();
+                let title = title.unwrap_or_else(|| format!("Chapter {}", i + 1));
+                let start = c.start.max(Timestamp::ZERO);
+                (i, start, title, format_time(start.as_secs_f64()))
             })
             .collect();
         let variants = player
@@ -160,15 +153,10 @@ impl MediaMeta {
         Self {
             format: info.format.clone(),
             video_codec: video.map(|v| v.codec.clone()).unwrap_or_default(),
-            video_width: video.map(|v| v.width).unwrap_or(0),
-            video_height: video.map(|v| v.height).unwrap_or(0),
-            video_depth: video.map(|v| v.depth).unwrap_or(0),
-            sar_num: video.map(|v| v.sar_num).unwrap_or(1),
-            sar_den: video.map(|v| v.sar_den).unwrap_or(1),
-            rotation: video.map(|v| v.rotation).unwrap_or(0),
-            duration: info.duration.filter(|&d| d > 0).map(|d| d as f64 / 1e6),
+            video: format,
+            duration: info.duration.map(|d| d.as_secs_f64()),
             seekable: info.seekable,
-            aspect,
+            aspect: format.display_aspect().unwrap_or(16.0 / 9.0),
             audio_tracks,
             subtitle_tracks,
             chapters,
@@ -243,12 +231,12 @@ impl Controller {
             return;
         }
         let Some((is_playing, is_ended, pos)) = self.player.try_update_value(|p| {
-            if p.playing() {
+            if p.is_playing() {
                 p.pause();
             } else {
                 p.play();
             }
-            (p.playing(), p.ended(), p.position().as_secs_f64())
+            (p.is_playing(), p.is_ended(), p.position().as_secs_f64())
         }) else {
             return;
         };
@@ -301,7 +289,7 @@ impl Controller {
     fn step_forward(self) {
         let Some((is_playing, is_ended)) = self.player.try_update_value(|p| {
             p.step_forward();
-            (p.playing(), p.ended())
+            (p.is_playing(), p.is_ended())
         }) else {
             return;
         };
@@ -313,7 +301,7 @@ impl Controller {
     fn step_backward(self) {
         let Some((ok, is_playing, pos)) = self.player.try_update_value(|p| {
             let ok = p.step_backward().is_ok();
-            (ok, p.playing(), p.position().as_secs_f64())
+            (ok, p.is_playing(), p.position().as_secs_f64())
         }) else {
             return;
         };
@@ -332,7 +320,7 @@ impl Controller {
         let was_playing = self
             .player
             .try_update_value(|p| {
-                let playing = p.playing();
+                let playing = p.is_playing();
                 if playing {
                     p.pause();
                 }
@@ -436,13 +424,13 @@ impl Controller {
         self.scrub_tracker.set_value(ScrubTracker::default());
 
         let Some((is_playing, is_ended)) = self.player.try_update_value(|p| {
-            if needs_seek || (resume && !at_end && p.ended()) {
+            if needs_seek || (resume && !at_end && p.is_ended()) {
                 let _ = p.seek(Duration::from_secs_f64(target));
             }
             if resume && !at_end {
                 p.play();
             }
-            (p.playing(), p.ended())
+            (p.is_playing(), p.is_ended())
         }) else {
             return;
         };
@@ -463,7 +451,7 @@ impl Controller {
         if resume
             && let Some((is_playing, is_ended)) = self.player.try_update_value(|p| {
                 p.play();
-                (p.playing(), p.ended())
+                (p.is_playing(), p.is_ended())
             })
         {
             self.playing.set(is_playing);
@@ -474,7 +462,7 @@ impl Controller {
 
     fn set_volume(self, v: f32) {
         let v = v.clamp(0.0, 1.0);
-        self.player.with_value(|p| p.set_volume(v));
+        self.player.update_value(|p| p.set_volume(v));
         self.volume.set(v);
         if v > 0.01 {
             self.last_volume.set(v);
@@ -700,16 +688,16 @@ impl Controller {
 
     fn jump_chapter(self, index: usize) {
         let chapters = self.meta.get_untracked().chapters;
-        let Some((_, start_us, title, _)) = chapters.get(index).cloned() else {
+        let Some((_, start, title, _)) = chapters.get(index).cloned() else {
             return;
         };
         let ok = self
             .player
-            .try_update_value(|p| p.chapter(index).is_ok())
+            .try_update_value(|p| p.seek_to_chapter(index).is_ok())
             .unwrap_or(false);
         if ok {
             self.ended.set(false);
-            self.position.set(start_us.max(0) as f64 / 1e6);
+            self.position.set(start.as_secs_f64());
             self.menu_open.set(false);
             self.show_notice(title);
             self.wake();
@@ -721,14 +709,14 @@ impl Controller {
         if chapters.is_empty() {
             return;
         }
-        let pos_us = (self.position.get_untracked() * 1e6) as i64;
+        let position = timestamp(self.position.get_untracked());
         let current = chapters
             .iter()
-            .rposition(|(_, start, _, _)| *start <= pos_us)
+            .rposition(|(_, start, _, _)| *start <= position)
             .unwrap_or(0);
         let target = if dir < 0 {
             let cur_start = chapters[current].1;
-            if pos_us - cur_start > 1_500_000 || current == 0 {
+            if position.micros_since(cur_start) > 1_500_000 || current == 0 {
                 current
             } else {
                 current - 1
@@ -755,11 +743,11 @@ impl Controller {
 
     fn sync_from_player(self, p: &Player, frame_prepared: bool) {
         self.clear_expired_notice();
-        let is_playing = p.playing();
+        let is_playing = p.is_playing();
         if self.playing.get_untracked() != is_playing {
             self.playing.set(is_playing);
         }
-        let is_ended = p.ended();
+        let is_ended = p.is_ended();
         if self.ended.get_untracked() != is_ended {
             self.ended.set(is_ended);
         }
@@ -842,9 +830,13 @@ fn format_delay_ms(ms: i64) -> String {
     }
 }
 
-fn track_label(track: &Track, fallback_index: usize) -> String {
-    let title = track.title.trim();
-    let lang = track.language.trim();
+fn timestamp(seconds: f64) -> Timestamp {
+    Timestamp::from_micros((seconds * 1e6) as i64)
+}
+
+fn track_label<Id, Format>(track: &Track<Id, Format>, fallback_index: usize) -> String {
+    let title = track.title.as_deref().unwrap_or_default().trim();
+    let lang = track.language.as_deref().unwrap_or_default().trim();
     let codec = track.codec.trim();
     let mut parts = Vec::new();
     if !title.is_empty() {
@@ -955,7 +947,7 @@ fn video(
     });
     let device = output.native();
     let player_wake = wake.clone();
-    let player = Player::builder(source)
+    let mut player = Player::builder(source)
         .device(device.clone())
         .wake(move || player_wake())
         .open()?;
@@ -1070,7 +1062,7 @@ fn video(
                         st.dropped,
                         st.skipped_before_render,
                         p.speed(),
-                        frame.pts as f64 / 1e6,
+                        frame.pts.as_secs_f64(),
                         p.position().as_secs_f64(),
                         st.audio_clock,
                         timing.refresh.as_secs_f64() * 1000.0,
@@ -1096,7 +1088,7 @@ fn video(
                 }
                 eprintln!("{e:?}");
             }
-            if p.ended() {
+            if p.is_ended() {
                 if std::env::var_os("VIDEO_EXIT").is_some() {
                     if !quitting {
                         eprintln!("{:?}", p.stats());
@@ -1112,7 +1104,7 @@ fn video(
             }
             ctrl.preview.poll(p, &output);
             ctrl.sync_from_player(p, frame_prepared);
-            keep_polling = p.playing() && !quitting;
+            keep_polling = p.is_playing() && !quitting;
             Some(p.next_deadline(timing))
         });
         if quit {
@@ -1227,32 +1219,32 @@ fn PlayerView(handle: SurfaceHandle, ctrl: Controller) -> impl IntoView {
         meta.chapters
             .iter()
             .filter_map(|(i, start, _, _)| {
-                let s = *start as f64 / 1e6;
+                let s = start.as_secs_f64();
                 (s > 0.05 && s < dur - 0.05).then_some((*i, (s / dur) * 100.0))
             })
             .collect::<Vec<_>>()
     });
 
     let active_chapter = Memo::new(move |_| {
-        let pos_us = (displayed_pos() * 1e6) as i64;
+        let position = timestamp(displayed_pos());
         ctrl.meta
             .get()
             .chapters
             .iter()
             .rev()
-            .find(|(_, start, _, _)| *start <= pos_us)
+            .find(|(_, start, _, _)| *start <= position)
             .map(|(i, _, _, _)| *i)
     });
 
     let hover_label = Memo::new(move |_| {
         let (_, secs) = hover_timeline.get()?;
         let time = format_time(secs);
-        let pos_us = (secs * 1e6) as i64;
+        let position = timestamp(secs);
         let chapter = ctrl.meta.with(|meta| {
             meta.chapters
                 .iter()
                 .rev()
-                .find(|(_, start, _, _)| *start <= pos_us)
+                .find(|(_, start, _, _)| *start <= position)
                 .map(|(_, _, title, _)| title.clone())
         });
         Some(match chapter {
@@ -1475,17 +1467,17 @@ fn PlayerView(handle: SurfaceHandle, ctrl: Controller) -> impl IntoView {
                                 let mut s = format!(
                                     "{} {}×{}",
                                     m.video_codec.to_uppercase(),
-                                    m.video_width,
-                                    m.video_height
+                                    m.video.width,
+                                    m.video.height
                                 );
-                                if m.video_depth > 0 {
-                                    s.push_str(&format!(" {}-bit", m.video_depth));
+                                if m.video.color.depth > 0 {
+                                    s.push_str(&format!(" {}-bit", m.video.color.depth));
                                 }
-                                if m.sar_num != m.sar_den && m.sar_num > 0 && m.sar_den > 0 {
-                                    s.push_str(&format!(" SAR {}:{}", m.sar_num, m.sar_den));
+                                if m.video.pixel_aspect != 1.0 {
+                                    s.push_str(&format!(" SAR {:.3}", m.video.pixel_aspect));
                                 }
-                                if m.rotation != 0 {
-                                    s.push_str(&format!(" {}°", m.rotation));
+                                if m.video.rotation != 0 {
+                                    s.push_str(&format!(" {}°", m.video.rotation));
                                 }
                                 s
                             }}
@@ -1525,13 +1517,13 @@ fn PlayerView(handle: SurfaceHandle, ctrl: Controller) -> impl IntoView {
                             {move || {
                                 let st = ctrl.stats_snapshot.get();
                                 let avg = if st.frames > 0 {
-                                    st.gpu_pass_ns as f64 / st.frames as f64 / 1e6
+                                    st.cost.gpu_time.as_secs_f64() * 1e3 / st.frames as f64
                                 } else {
                                     0.0
                                 };
                                 format!(
                                     "{avg:.2} ms avg, {} up / {} down",
-                                    st.upload_bytes, st.download_bytes
+                                    st.cost.upload_bytes, st.cost.download_bytes
                                 )
                             }}
                         }
@@ -2018,7 +2010,7 @@ fn PlayerView(handle: SurfaceHandle, ctrl: Controller) -> impl IntoView {
                     if move || !ctrl.meta.get().chapters.is_empty() {
                         column(class = "menu-section") {
                             label(class = "menu-heading") {"Chapters"}
-                            for entry in move || ctrl.meta.get().chapters, key = |e: &(usize, i64, String, String)| e.0 {
+                            for entry in move || ctrl.meta.get().chapters, key = |e: &(usize, Timestamp, String, String)| e.0 {
                                 control(
                                     class = "menu-item",
                                     class:menu-active = move || active_chapter.get() == Some(entry.0),

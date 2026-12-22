@@ -1,17 +1,36 @@
-use super::*;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence,
+//! The default audio output and the playback clock it drives.
+
+use anyhow::{Context, Result};
+use cpal::{
+    Sample,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use crossbeam_channel::{Receiver, Sender, bounded};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence},
+    },
+    time::Instant,
+};
+use videox_core::delta;
 
 const SEGMENTS: usize = 64;
+/// Decoded blocks waiting for the device, about 1.4 s of 1024-sample AAC frames.
+const QUEUED_BLOCKS: usize = 64;
 
+/// Playback state shared between the player, the decoder and the real-time
+/// audio callback.
 pub(crate) struct Sound {
     pub playing: AtomicBool,
-    pub volume: AtomicU32,
-    pub speed: AtomicU32,
+    /// Identifies the current pipeline. Anything tagged with another one is stale.
     pub generation: AtomicU64,
-    pub epoch: Instant,
+    /// Set when the device was lost.
+    pub failed: AtomicBool,
+    volume: AtomicU32,
+    speed: AtomicU32,
+    epoch: Instant,
+    // A seqlock around the segments below, written only by the audio callback.
     clock_seq: AtomicU64,
     clock_valid: AtomicBool,
     clock_reset: AtomicBool,
@@ -21,7 +40,6 @@ pub(crate) struct Sound {
     seg_media: [AtomicI64; SEGMENTS],
     seg_speed: [AtomicU32; SEGMENTS],
     until: AtomicI64,
-    pub failed: AtomicBool,
 }
 impl Default for Sound {
     fn default() -> Self {
@@ -45,6 +63,20 @@ impl Default for Sound {
     }
 }
 impl Sound {
+    /// Output volume in `0.0..=1.0`.
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Relaxed))
+    }
+    pub fn set_volume(&self, volume: f32) {
+        self.volume.store(volume.to_bits(), Relaxed);
+    }
+    pub fn set_speed(&self, speed: f64) {
+        self.speed.store((speed as f32).to_bits(), Release);
+    }
+    fn speed(&self) -> f64 {
+        f64::from(f32::from_bits(self.speed.load(Relaxed))).clamp(0.25, 4.0)
+    }
+
     pub fn invalidate_clock(&self) {
         self.clock_reset.store(true, Release);
         self.clock_valid.store(false, SeqCst);
@@ -132,167 +164,251 @@ impl Sound {
         self.clock(t).map(|(media, _)| media)
     }
 }
+/// Decoded samples on their way to the device.
 pub(crate) struct Block {
     pub generation: u64,
+    /// Media time of the first sample in microseconds.
     pub pts: i64,
+    /// Interleaved samples.
     pub data: Vec<f32>,
 }
-pub(crate) struct Sink {
-    pub tx: Sender<Block>,
+
+/// The decoder's end of an open audio output.
+#[derive(Clone)]
+pub(crate) struct Feed {
     pub rate: u32,
     pub channels: u16,
+    pub blocks: Sender<Block>,
+    spent: Receiver<Vec<f32>>,
+}
+
+impl Feed {
+    /// A buffer to decode into, reusing one that already played.
+    pub fn buffer(&self) -> Vec<f32> {
+        self.spent.try_recv().unwrap_or_default()
+    }
+}
+
+/// An open output stream. Dropping it stops the sound.
+pub(crate) struct Sink {
+    pub feed: Feed,
     _stream: cpal::Stream,
 }
+
 impl Sink {
-    pub fn open(clock: Arc<Sound>) -> Result<Self> {
-        let dev = cpal::default_host()
+    pub fn open(sound: Arc<Sound>) -> Result<Self> {
+        let device = cpal::default_host()
             .default_output_device()
             .context("no audio output")?;
-        let default = dev.default_output_config()?;
-        let cfg = default.config();
+        let default = device.default_output_config()?;
+        let config = default.config();
         use cpal::SampleFormat;
         match default.sample_format() {
-            SampleFormat::F32 => Self::build::<f32>(dev, cfg, clock),
-            SampleFormat::F64 => Self::build::<f64>(dev, cfg, clock),
-            SampleFormat::I16 => Self::build::<i16>(dev, cfg, clock),
-            SampleFormat::I24 => Self::build::<cpal::I24>(dev, cfg, clock),
-            SampleFormat::I32 => Self::build::<i32>(dev, cfg, clock),
-            SampleFormat::U16 => Self::build::<u16>(dev, cfg, clock),
-            SampleFormat::U8 => Self::build::<u8>(dev, cfg, clock),
+            SampleFormat::F32 => Self::build::<f32>(device, config, sound),
+            SampleFormat::F64 => Self::build::<f64>(device, config, sound),
+            SampleFormat::I16 => Self::build::<i16>(device, config, sound),
+            SampleFormat::I24 => Self::build::<cpal::I24>(device, config, sound),
+            SampleFormat::I32 => Self::build::<i32>(device, config, sound),
+            SampleFormat::U16 => Self::build::<u16>(device, config, sound),
+            SampleFormat::U8 => Self::build::<u8>(device, config, sound),
             other => anyhow::bail!("unsupported audio output format {other}"),
         }
     }
 
     fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
-        dev: cpal::Device,
-        cfg: cpal::StreamConfig,
-        clock: Arc<Sound>,
+        device: cpal::Device,
+        config: cpal::StreamConfig,
+        sound: Arc<Sound>,
     ) -> Result<Self> {
-        let (rate, channels) = (cfg.sample_rate, cfg.channels);
-        let ch = channels.max(1) as usize;
-        let (tx, rx) = bounded::<Block>(64);
-        let mut current: Option<Block> = None;
-        let mut at_frame = 0.0_f64;
-        let error = clock.clone();
-        let stream = dev.build_output_stream(
-            cfg,
-            move |dst: &mut [T], info| {
-                let generation = clock.generation.load(Acquire);
-                if current.as_ref().is_some_and(|b| b.generation != generation) {
-                    current = None;
-                    at_frame = 0.0;
-                }
-                if !clock.playing.load(Acquire) {
-                    dst.fill(T::EQUILIBRIUM);
-                    // Drop blocks from before a seek so the new generation can
-                    // fill the queue while paused.
-                    while current.is_none() {
-                        let Ok(block) = rx.try_recv() else { break };
-                        if block.generation == generation {
-                            current = Some(block);
-                            at_frame = 0.0;
-                        }
-                    }
-                    return;
-                }
-                let ts = info.timestamp();
-                let start = clock.epoch.elapsed() + ts.playback.duration_since(ts.callback);
-                let start_us = start.as_micros() as i64;
-                let frame_micros = |f: f64| ((f * 1_000_000.0) / rate.max(1) as f64).round() as i64;
-                let volume = f32::from_bits(clock.volume.load(Relaxed));
-                let speed = f64::from(f32::from_bits(clock.speed.load(Relaxed))).clamp(0.25, 4.0);
-                let normal_speed = (speed - 1.0).abs() < 1e-4;
-                let dst_frames = dst.len() / ch;
-                let mut used_frames = 0;
-                let mut first_pts = None;
-                while used_frames < dst_frames {
-                    if current.is_none() {
-                        let Ok(block) = rx.try_recv() else { break };
-                        if block.generation != generation {
-                            continue;
-                        }
-                        if block.data.len() < ch {
-                            continue;
-                        }
-                        current = Some(block);
-                        if normal_speed {
-                            at_frame = 0.0;
-                        }
-                    }
-                    let b = current.as_ref().unwrap();
-                    let block_frames = b.data.len() / ch;
-                    if at_frame >= block_frames as f64 {
-                        at_frame -= block_frames as f64;
-                        current = None;
-                        continue;
-                    }
-                    if used_frames == 0 {
-                        first_pts = Some(b.pts.saturating_add(frame_micros(at_frame)));
-                    }
-                    if normal_speed {
-                        let idx = at_frame as usize;
-                        let take = (block_frames - idx).min(dst_frames - used_frames);
-                        let src_off = idx * ch;
-                        let dst_off = used_frames * ch;
-                        for (out, sample) in dst[dst_off..dst_off + take * ch]
-                            .iter_mut()
-                            .zip(&b.data[src_off..src_off + take * ch])
-                        {
-                            *out = T::from_sample((*sample * volume).clamp(-1., 1.));
-                        }
-                        at_frame = (idx + take) as f64;
-                        used_frames += take;
-                        if idx + take >= block_frames {
-                            current = None;
-                            at_frame = 0.0;
-                        }
-                    } else {
-                        let i0 = at_frame as usize;
-                        let i1 = (i0 + 1).min(block_frames - 1);
-                        let frac = (at_frame - i0 as f64) as f32;
-                        let dst_off = used_frames * ch;
-                        let s0 = i0 * ch;
-                        let s1 = i1 * ch;
-                        for c in 0..ch {
-                            let sample = b.data[s0 + c] * (1.0 - frac) + b.data[s1 + c] * frac;
-                            dst[dst_off + c] = T::from_sample((sample * volume).clamp(-1., 1.));
-                        }
-                        at_frame += speed;
-                        used_frames += 1;
-                        if at_frame >= block_frames as f64 {
-                            at_frame -= block_frames as f64;
-                            current = None;
-                        }
-                    }
-                }
-                dst[used_frames * ch..].fill(T::EQUILIBRIUM);
-                if let Some(pts) = first_pts {
-                    let until = start_us.saturating_add(frame_micros(used_frames as f64));
-                    if clock.generation.load(Acquire) == generation && clock.playing.load(Acquire) {
-                        clock.publish_clock(generation, pts, start_us, until, speed as f32);
-                        // A seek or pause between checking state and the store
-                        // above must not keep the old timeline. SeqCst pairs
-                        // with Player::restart and Player::pause.
-                        if clock.generation.load(SeqCst) != generation
-                            || !clock.playing.load(SeqCst)
-                        {
-                            clock.invalidate_clock();
-                        }
-                    }
-                }
+        let (rate, channels) = (config.sample_rate, config.channels);
+        let (mut mixer, feed) = Mixer::new(rate, channels);
+        let on_error = sound.clone();
+        let stream = device.build_output_stream(
+            config,
+            move |out: &mut [T], info| {
+                let time = info.timestamp();
+                let latency = time.playback.duration_since(time.callback);
+                let start = (sound.epoch.elapsed() + latency).as_micros() as i64;
+                play(&sound, &mut mixer, out, start);
             },
             move |e| match e.kind() {
                 cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied => (),
-                _ => error.failed.store(true, Release),
+                _ => on_error.failed.store(true, Release),
             },
             None,
         )?;
         stream.play()?;
         Ok(Self {
-            tx,
+            feed,
+            _stream: stream,
+        })
+    }
+}
+
+/// Fill one device buffer that becomes audible at `start` and move the clock.
+fn play<T: Sample + cpal::FromSample<f32>>(
+    sound: &Sound,
+    mixer: &mut Mixer,
+    out: &mut [T],
+    start: i64,
+) {
+    let generation = sound.generation.load(Acquire);
+    if !sound.playing.load(Acquire) {
+        out.fill(T::EQUILIBRIUM);
+        // Drop blocks from before a seek so the new generation can fill the
+        // queue while paused.
+        mixer.load(generation);
+        return;
+    }
+    let speed = sound.speed();
+    let Some(mixed) = mixer.fill(out, generation, speed, sound.volume()) else {
+        return;
+    };
+    if sound.generation.load(Acquire) == generation && sound.playing.load(Acquire) {
+        let until = start.saturating_add(mixed.micros);
+        sound.publish_clock(generation, mixed.pts, start, until, speed as f32);
+        // A seek or pause between checking state and the store above must not
+        // keep the old timeline. SeqCst pairs with Player::restart and pause.
+        if sound.generation.load(SeqCst) != generation || !sound.playing.load(SeqCst) {
+            sound.invalidate_clock();
+        }
+    }
+}
+
+/// Media time of the first sample written, and the wall time all of them take.
+#[derive(Debug, PartialEq)]
+struct Mixed {
+    pts: i64,
+    micros: i64,
+}
+
+/// Turns queued blocks into device buffers at any speed.
+///
+/// Runs on the real-time audio thread, so it never blocks and never touches the
+/// allocator. Spent buffers go back to the decoder.
+struct Mixer {
+    rate: f64,
+    channels: usize,
+    blocks: Receiver<Block>,
+    spent: Sender<Vec<f32>>,
+    current: Option<Block>,
+    /// Position inside the current block, in frames.
+    at: f64,
+}
+
+impl Mixer {
+    fn new(rate: u32, channels: u16) -> (Self, Feed) {
+        let (blocks, queued) = bounded(QUEUED_BLOCKS);
+        // Room for every queued block, the current one and one being decoded.
+        let (spent, reusable) = bounded(QUEUED_BLOCKS + 2);
+        let mixer = Self {
+            rate: f64::from(rate.max(1)),
+            channels: usize::from(channels.max(1)),
+            blocks: queued,
+            spent,
+            current: None,
+            at: 0.0,
+        };
+        let feed = Feed {
             rate,
             channels,
-            _stream: stream,
+            blocks,
+            spent: reusable,
+        };
+        (mixer, feed)
+    }
+
+    fn recycle(&self, block: Block) {
+        let _ = self.spent.try_send(block.data);
+    }
+
+    fn finish_block(&mut self) {
+        if let Some(block) = self.current.take() {
+            self.recycle(block);
+        }
+    }
+
+    /// Make sure a block of this generation is current, discarding stale ones.
+    /// Returns its length in frames, or `None` when the queue ran dry.
+    fn load(&mut self, generation: u64) -> Option<usize> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|b| b.generation != generation)
+        {
+            self.finish_block();
+            self.at = 0.0;
+        }
+        while self.current.is_none() {
+            let block = self.blocks.try_recv().ok()?;
+            if block.generation == generation && block.data.len() >= self.channels {
+                self.current = Some(block);
+            } else {
+                self.recycle(block);
+            }
+        }
+        self.current.as_ref().map(|b| b.data.len() / self.channels)
+    }
+
+    fn micros(&self, frames: f64) -> i64 {
+        (frames * 1_000_000.0 / self.rate).round() as i64
+    }
+
+    /// Fill `out`, padding with silence when the queue runs dry. Returns `None`
+    /// if there was nothing to play.
+    fn fill<T: Sample + cpal::FromSample<f32>>(
+        &mut self,
+        out: &mut [T],
+        generation: u64,
+        speed: f64,
+        volume: f32,
+    ) -> Option<Mixed> {
+        let channels = self.channels;
+        let normal_speed = (speed - 1.0).abs() < 1e-4;
+        let gain = |sample: f32| T::from_sample((sample * volume).clamp(-1., 1.));
+        let wanted = out.len() / channels;
+        let mut written = 0;
+        let mut first = None;
+        while written < wanted {
+            let Some(frames) = self.load(generation) else {
+                break;
+            };
+            if normal_speed {
+                // Drop the fraction left over from another speed.
+                self.at = self.at.trunc();
+            }
+            if self.at >= frames as f64 {
+                self.at -= frames as f64;
+                self.finish_block();
+                continue;
+            }
+            let Some(block) = &self.current else { break };
+            first.get_or_insert_with(|| block.pts.saturating_add(self.micros(self.at)));
+            let from = self.at as usize;
+            if normal_speed {
+                let take = (frames - from).min(wanted - written);
+                let source = &block.data[from * channels..][..take * channels];
+                for (out, &sample) in out[written * channels..].iter_mut().zip(source) {
+                    *out = gain(sample);
+                }
+                self.at += take as f64;
+                written += take;
+            } else {
+                let next = (from + 1).min(frames - 1);
+                let blend = (self.at - from as f64) as f32;
+                let out = &mut out[written * channels..][..channels];
+                for (c, out) in out.iter_mut().enumerate() {
+                    let [a, b] = [from, next].map(|frame| block.data[frame * channels + c]);
+                    *out = gain(a * (1.0 - blend) + b * blend);
+                }
+                self.at += speed;
+                written += 1;
+            }
+        }
+        out[written * channels..].fill(T::EQUILIBRIUM);
+        Some(Mixed {
+            pts: first?,
+            micros: self.micros(written as f64),
         })
     }
 }
@@ -300,6 +416,83 @@ impl Sink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// 1 kHz mono, so a frame lasts one millisecond.
+    fn mixer() -> (Mixer, Feed) {
+        Mixer::new(1_000, 1)
+    }
+    fn send(feed: &Feed, generation: u64, pts: i64, data: &[f32]) {
+        let mut buffer = feed.buffer();
+        buffer.clear();
+        buffer.extend_from_slice(data);
+        let block = Block {
+            generation,
+            pts,
+            data: buffer,
+        };
+        assert!(feed.blocks.try_send(block).is_ok());
+    }
+
+    #[test]
+    fn mixer_joins_blocks_and_pads_with_silence() {
+        let (mut mixer, feed) = mixer();
+        send(&feed, 1, 5_000, &[0.1, 0.2]);
+        send(&feed, 1, 7_000, &[0.3]);
+        let mut out = [9.0_f32; 5];
+        let mixed = mixer.fill(&mut out, 1, 1.0, 1.0);
+        assert_eq!(out, [0.1, 0.2, 0.3, 0.0, 0.0]);
+        // Silence is not media, so it does not extend the clock.
+        assert_eq!(
+            mixed,
+            Some(Mixed {
+                pts: 5_000,
+                micros: 3_000
+            })
+        );
+        assert_eq!(mixer.fill(&mut out, 1, 1.0, 1.0), None);
+        assert_eq!(out, [0.0; 5]);
+    }
+
+    #[test]
+    fn mixer_resumes_inside_a_block() {
+        let (mut mixer, feed) = mixer();
+        send(&feed, 1, 0, &[0.1, 0.2, 0.3]);
+        let mut out = [0.0_f32; 2];
+        mixer.fill(&mut out, 1, 1.0, 0.5);
+        assert_eq!(out, [0.05, 0.1]);
+        let mixed = mixer.fill(&mut out, 1, 1.0, 1.0).unwrap();
+        assert_eq!((out, mixed.pts, mixed.micros), ([0.3, 0.0], 2_000, 1_000));
+    }
+
+    #[test]
+    fn mixer_changes_speed() {
+        let (mut mixer, feed) = mixer();
+        send(&feed, 1, 0, &[0.0, 0.1, 0.2, 0.3]);
+        send(&feed, 1, 4_000, &[0.4, 0.5, 0.6, 0.7]);
+        let mut out = [0.0_f32; 3];
+        mixer.fill(&mut out, 1, 2.0, 1.0);
+        assert_eq!(out, [0.0, 0.2, 0.4]);
+        let mixed = mixer.fill(&mut out[..2], 1, 0.5, 1.0).unwrap();
+        assert_eq!(mixed.pts, 6_000);
+        assert_eq!(out[0], 0.6);
+        assert!((out[1] - 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mixer_discards_other_generations_and_reuses_buffers() {
+        let (mut mixer, feed) = mixer();
+        send(&feed, 1, 0, &[0.1; 4]);
+        let mut out = [0.0_f32; 2];
+        mixer.fill(&mut out, 1, 1.0, 1.0);
+        send(&feed, 1, 4_000, &[0.2; 4]);
+        send(&feed, 2, 9_000, &[]);
+        send(&feed, 2, 9_000, &[0.3; 4]);
+        let mixed = mixer.fill(&mut out, 2, 1.0, 1.0).unwrap();
+        assert_eq!((out, mixed.pts), ([0.3; 2], 9_000));
+        let reused = std::iter::from_fn(|| feed.spent.try_recv().ok());
+        assert_eq!(reused.filter(|b| b.capacity() >= 4).count(), 2);
+    }
 
     #[test]
     fn clock_is_continuous_across_speed_segments() {

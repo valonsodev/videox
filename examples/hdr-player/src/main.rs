@@ -116,7 +116,7 @@ impl Host {
         while let Some(event) = self.player.event() {
             eprintln!("{event:?}")
         }
-        if self.player.ended() && std::env::var_os("VIDEO_EXIT").is_some() {
+        if self.player.is_ended() && std::env::var_os("VIDEO_EXIT").is_some() {
             eprintln!("{:?}", self.player.stats());
             el.exit();
             return Ok(());

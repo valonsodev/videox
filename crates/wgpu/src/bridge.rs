@@ -5,7 +5,7 @@ use super::{import, wgpu};
 use crate::vulkan;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
-use videox::{Device as Native, FrameLease, Pixels};
+use videox::{Device as Native, Frame, Pixels};
 
 /// How long importing a frame waits for its render before giving up on it.
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -181,12 +181,12 @@ impl Output {
         })
     }
 
-    /// Import a [`FrameLease`] as a read-only sampled `wgpu::Texture`, or upload
+    /// Import a [`Frame`] as a read-only sampled `wgpu::Texture`, or upload
     /// packed CPU RGBA bytes when `frame.pixels` is [`Pixels::Rgba`]. Cloning the
     /// texture or retaining a bind group extends the underlying lease lifetime,
     /// including across seeks. Release replaced views so GPU slots can return to
     /// the decoder pool.
-    pub fn texture(&self, frame: FrameLease) -> Result<wgpu::Texture> {
+    pub fn texture(&self, frame: Frame) -> Result<wgpu::Texture> {
         validate_frame_extent(
             frame.width,
             frame.height,

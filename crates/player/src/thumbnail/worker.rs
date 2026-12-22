@@ -1,16 +1,18 @@
-use super::{FrameLease, Precision, ThumbnailRequest};
+use super::{Precision, ThumbnailRequest};
 use crate::Error;
 use std::{
     fmt,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
-use videox_native::Interrupt;
+use videox_native::{Frame, Interrupt};
 
-/// Called on the worker thread after publication. Enqueue a redraw and return.
-pub type Wake = Arc<dyn Fn() + Send + Sync>;
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // No provider or host code runs under these locks, so the data is intact.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Monotonic within a worker. Superseded IDs need not produce a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -19,7 +21,7 @@ pub struct RequestId(u64);
 /// A completed request, successful or not.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct ThumbnailResult<T = FrameLease, E = Error> {
+pub struct ThumbnailResult<T = Frame, E = Error> {
     /// The ID returned by [`ThumbnailWorker::request`].
     pub id: RequestId,
     /// The request as submitted.
@@ -59,20 +61,20 @@ impl Cancellation {
     }
 
     pub(super) fn register(&self, interrupt: Interrupt) {
-        let mut slot = self.interrupt.lock().unwrap();
+        let mut slot = lock(&self.interrupt);
         interrupt.set(self.is_cancelled());
         *slot = Some(interrupt);
     }
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(interrupt) = self.interrupt.lock().unwrap().as_ref() {
+        if let Some(interrupt) = lock(&self.interrupt).as_ref() {
             interrupt.set(true);
         }
     }
 
     fn reset(&self) {
-        let mut slot = self.interrupt.lock().unwrap();
+        let mut slot = lock(&self.interrupt);
         self.cancelled.store(false, Ordering::Release);
         *slot = None;
     }
@@ -96,7 +98,7 @@ struct Shared<T, E> {
 /// Fast work runs to completion so continuous pointer motion cannot starve
 /// previews. New positions replace pending work and cancel accurate work.
 /// Dropping the handle requests shutdown without joining the provider thread.
-pub struct ThumbnailWorker<T = FrameLease, E = Error> {
+pub struct ThumbnailWorker<T = Frame, E = Error> {
     shared: Arc<Shared<T, E>>,
     thread: std::thread::JoinHandle<()>,
     sequence: u64,
@@ -115,8 +117,10 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
     /// Run a caller-defined source such as an atlas lookup or image service.
     /// Check cancellation between expensive operations. An uncooperative
     /// provider can delay subsequent requests and outlive the worker handle.
-    pub fn with_provider(
-        wake: Wake,
+    /// `wake` runs on the worker thread after each result. Request a redraw and
+    /// return.
+    pub fn spawn(
+        wake: impl Fn() + Send + 'static,
         mut provider: impl FnMut(ThumbnailRequest, &Cancellation) -> Result<T, E> + Send + 'static,
     ) -> Result<Self, Error> {
         let shared = Arc::new(Shared {
@@ -132,7 +136,7 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
         struct ExitGuard<T, E>(Arc<Shared<T, E>>);
         impl<T, E> Drop for ExitGuard<T, E> {
             fn drop(&mut self) {
-                let mut mailbox = self.0.mailbox.lock().unwrap();
+                let mut mailbox = lock(&self.0.mailbox);
                 mailbox.closed = true;
                 mailbox.active = None;
                 mailbox.pending = None;
@@ -145,20 +149,25 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
                 let _guard = ExitGuard(state.clone());
                 loop {
                     let (id, request) = {
-                        let mut mailbox = state.mailbox.lock().unwrap();
-                        while mailbox.pending.is_none() && !mailbox.closed {
-                            mailbox = state.available.wait(mailbox).unwrap();
-                        }
-                        if mailbox.closed {
-                            return;
-                        }
-                        let job = mailbox.pending.take().unwrap();
+                        let mut mailbox = lock(&state.mailbox);
+                        let job = loop {
+                            if mailbox.closed {
+                                return;
+                            }
+                            if let Some(job) = mailbox.pending.take() {
+                                break job;
+                            }
+                            mailbox = state
+                                .available
+                                .wait(mailbox)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        };
                         mailbox.active = Some(job);
                         state.cancel.reset();
                         job
                     };
                     let result = provider(request, &state.cancel);
-                    let mut mailbox = state.mailbox.lock().unwrap();
+                    let mut mailbox = lock(&state.mailbox);
                     mailbox.active = None;
                     if state.cancel.is_cancelled() || mailbox.closed {
                         drop(mailbox);
@@ -187,7 +196,7 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
     /// position also removes a now-obsolete pending position.
     pub fn request(&mut self, request: ThumbnailRequest) -> Result<RequestId, Error> {
         request.size.validate()?;
-        let mut mailbox = self.shared.mailbox.lock().unwrap();
+        let mut mailbox = lock(&self.shared.mailbox);
         if mailbox.closed || self.thread.is_finished() {
             return Err(Error::WorkerStopped);
         }
@@ -216,12 +225,12 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
 
     /// Take the newest completion, including errors, without waiting.
     pub fn poll(&mut self) -> Option<ThumbnailResult<T, E>> {
-        self.shared.mailbox.lock().unwrap().ready.take()
+        lock(&self.shared.mailbox).ready.take()
     }
 
     /// Discard pending and unread work and suppress any active completion.
     pub fn cancel(&mut self) {
-        let mut mailbox = self.shared.mailbox.lock().unwrap();
+        let mut mailbox = lock(&self.shared.mailbox);
         mailbox.pending = None;
         if mailbox.active.is_some() {
             self.shared.cancel.cancel();
@@ -233,7 +242,7 @@ impl<T: Send + 'static, E: Send + 'static> ThumbnailWorker<T, E> {
 }
 impl<T, E> Drop for ThumbnailWorker<T, E> {
     fn drop(&mut self) {
-        let mut mailbox = self.shared.mailbox.lock().unwrap();
+        let mut mailbox = lock(&self.shared.mailbox);
         mailbox.closed = true;
         mailbox.pending = None;
         let old = mailbox.ready.take();

@@ -62,7 +62,7 @@ impl Drop for AvPacket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Origin {
     pub(crate) source: u64,
-    pub(crate) stream: i32,
+    pub(crate) stream: u32,
 }
 
 /// Demuxed compressed packet with source-relative presentation metadata.
@@ -102,7 +102,7 @@ impl Packet {
             pos: meta.pos,
             origin: Origin {
                 source,
-                stream: meta.stream,
+                stream: meta.stream.unsigned_abs(),
             },
             size: usize::try_from(meta.size).unwrap_or(0),
             duration: meta.duration,
@@ -121,7 +121,7 @@ impl Packet {
 
     /// Index of the stream this packet came from.
     #[must_use]
-    pub fn stream(&self) -> i32 {
+    pub fn stream(&self) -> u32 {
         self.origin.stream
     }
 

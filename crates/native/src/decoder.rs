@@ -41,9 +41,9 @@
 //!
 //! Video and thumbnail decoders never yield audio samples.
 //!
-//! ```compile_fail,E0308
-//! fn samples(video: &mut videox_native::VideoDecoder) {
-//!     let _: Option<(i64, Vec<f32>)> = video.receive().unwrap();
+//! ```compile_fail,E0061
+//! fn samples(video: &mut videox_native::VideoDecoder, samples: &mut Vec<f32>) {
+//!     let _ = video.receive(samples);
 //! }
 //! ```
 //!
@@ -59,31 +59,30 @@
 //! }
 //! ```
 //!
-//! Constructors return the typed decoder for their media kind.
+//! Constructors take the typed ID of their media kind.
 //!
 //! ```compile_fail,E0308
-//! fn open(source: &videox_native::Source) {
-//!     let _: videox_native::VideoDecoder = source.audio(1, 48_000, 2).unwrap();
-//! }
-//! ```
-//!
-//! ```compile_fail,E0308
-//! fn open(source: &videox_native::Source) {
-//!     let _: videox_native::AudioDecoder = source.video(0, -1, None).unwrap();
+//! fn open(source: &videox_native::Source, video: videox_core::VideoTrackId) {
+//!     let _ = source.audio(video, 48_000, 2);
 //! }
 //! ```
 
 use crate::ffi::{self, NativeDecoder, Output};
-use crate::metadata::{self, DecoderKind, Kind, SourceColor};
+use crate::metadata::{self, DecoderKind};
 use crate::packet::{AvPacket, Origin, Packet};
 use crate::platform::{SlotPool, SlotSpec, validate_output_extent};
-use crate::{Device, Source, check, validate_size};
+use crate::{Device, Source, SubtitleBounds, SubtitleStyle, check, stream_index, validate_size};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::c_int,
+    ops::AddAssign,
+    path::Path,
     ptr::{self, NonNull},
     sync::{Arc, Weak},
+    thread::available_parallelism,
+    time::Duration,
 };
+use videox_core::{AudioTrackId, SourceColor, SubtitleTrackId, Timestamp, TrackKind, VideoTrackId};
 
 struct Slot {
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -184,38 +183,103 @@ pub enum Pixels {
     Rgba(Vec<u8>),
 }
 
-/// Rendered video frame. PTS and duration use microseconds relative to stream start.
+/// Where decoding and color conversion ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecodePath {
+    /// Hardware decode, converted on the GPU.
+    Hardware,
+    /// Software decode, uploaded and converted on the GPU.
+    SoftwareGpu,
+    /// Hardware decode, downloaded for CPU conversion.
+    HardwareDownload,
+    /// Software decode and CPU conversion.
+    Software,
+}
+
+/// GPU time and bus traffic spent on rendering, for one frame or summed over several.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RenderCost {
+    /// GPU color conversion time.
+    pub gpu_time: Duration,
+    /// Subtitle mask bytes uploaded.
+    pub mask_bytes: u64,
+    /// Pixel bytes to upload to the GPU, by the decoder or later by the host.
+    pub upload_bytes: u64,
+    /// Pixel bytes downloaded from hardware decoder memory.
+    pub download_bytes: u64,
+}
+
+impl AddAssign for RenderCost {
+    fn add_assign(&mut self, rhs: Self) {
+        self.gpu_time += rhs.gpu_time;
+        self.mask_bytes += rhs.mask_bytes;
+        self.upload_bytes += rhs.upload_bytes;
+        self.download_bytes += rhs.download_bytes;
+    }
+}
+
+/// A rendered video frame.
 pub struct Frame {
-    /// Hardware or software decoder that produced this frame.
-    pub decoder: DecoderKind,
-    /// Original bit depth and FFmpeg color metadata before conversion.
-    pub source_color: SourceColor,
-    /// Presentation timestamp in microseconds.
-    pub pts: i64,
-    /// Frame duration in microseconds, when known.
-    pub duration: i64,
+    /// Presentation time relative to the start of the source.
+    pub pts: Timestamp,
+    /// How long the frame shows, or zero when unknown.
+    pub duration: Duration,
     /// Rendered width in pixels.
     pub width: u32,
     /// Rendered height in pixels.
     pub height: u32,
-    /// Whether decoding ran on hardware.
-    pub hardware: bool,
     /// GPU texture lease or packed CPU RGBA bytes.
     pub pixels: Pixels,
-    /// GPU color-conversion pass time in nanoseconds.
-    pub pass_ns: u64,
-    /// Subtitle mask bytes uploaded for this frame.
-    pub mask_bytes: u64,
-    /// Pixel bytes uploaded to the GPU for this frame.
-    pub upload_bytes: u64,
-    /// Pixel bytes downloaded from hardware memory for this frame.
-    pub download_bytes: u64,
-    /// Normalized bounding box of rendered text subtitles in coded frame
-    /// orientation, or `None` when this frame shows no text subtitles.
-    pub subtitle_bounds: Option<crate::SubtitleBounds>,
+    /// Decoder that produced this frame.
+    pub decoder: DecoderKind,
+    /// Bit depth and color identifiers before conversion.
+    pub source_color: SourceColor,
+    /// Where text subtitles are, in coded frame orientation, or `None` when
+    /// this frame shows no text subtitles.
+    pub subtitle_bounds: Option<SubtitleBounds>,
+    /// What rendering this frame cost.
+    pub cost: RenderCost,
+}
+
+impl Frame {
+    /// Where this frame was decoded and converted.
+    #[must_use]
+    pub fn path(&self) -> DecodePath {
+        match (self.decoder.is_hardware(), &self.pixels) {
+            (true, Pixels::Gpu(_)) => DecodePath::Hardware,
+            (true, Pixels::Rgba(_)) => DecodePath::HardwareDownload,
+            (false, Pixels::Gpu(_)) => DecodePath::SoftwareGpu,
+            (false, Pixels::Rgba(_)) => DecodePath::Software,
+        }
+    }
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("pts", &self.pts)
+            .field("size", &(self.width, self.height))
+            .field("path", &self.path())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Threads for software decoding and color conversion. Four keep up with
+/// 1080p. Larger pictures gain from more, at the price of memory per thread.
+fn playback_threads(width: u32, height: u32) -> c_int {
+    let wanted = if u64::from(width) * u64::from(height) > 1920 * 1200 {
+        8
+    } else {
+        4
+    };
+    let cores = available_parallelism().map_or(wanted, |n| c_int::try_from(n.get()).unwrap_or(8));
+    cores.min(wanted)
 }
 
 /// Media kind fixed when a `Codec` is opened, selecting the native output mode.
+#[derive(Clone, Copy)]
 enum Media {
     Video,
     Audio { rate: u32, channels: u16 },
@@ -293,33 +357,35 @@ fn open_with_fallback<T>(
 impl Codec {
     fn open(
         source: &Source,
-        id: i32,
+        id: u32,
         media: Media,
-        subtitle: i32,
+        subtitle: Option<SubtitleTrackId>,
         sidecar: Option<&Source>,
         device: Option<Arc<Device>>,
         thumbnail_threads: u16,
     ) -> Result<Self> {
         let (kind, rate, channels) = match media {
-            Media::Video => (Kind::Video, 0, 0),
+            Media::Video => (TrackKind::Video, 0, 0),
             Media::Audio { rate, channels } => {
                 ensure!(rate > 0 && channels > 0, "invalid output format");
                 let rate = c_int::try_from(rate).context("audio sample rate out of range")?;
-                (Kind::Audio, rate, c_int::from(channels))
+                (TrackKind::Audio, rate, c_int::from(channels))
             }
         };
-        let (codec_name, rotation) = metadata::track_codec(source, id, kind)
-            .with_context(|| format!("invalid {kind:?} track {id}"))?;
+        let info = metadata::codec_info(source, id, kind)
+            .with_context(|| format!("invalid {kind} track {id}"))?;
         ensure!(
-            subtitle < 0
-                || metadata::has_track(sidecar.unwrap_or(source), subtitle, Kind::Subtitle),
+            subtitle.is_none_or(|track| {
+                let source = sidecar.unwrap_or(source);
+                metadata::has_track(source, track.index(), TrackKind::Subtitle)
+            }),
             "invalid subtitle track"
         );
         #[cfg(not(any(windows, target_os = "macos")))]
         let (backend, cuda) = {
             let mut backend = device
                 .as_deref()
-                .map_or(0, |d| d.select_decode_backend(&codec_name));
+                .map_or(0, |d| d.select_decode_backend(&info.name));
             let mut cuda = None;
             if backend == crate::vulkan::VulkanDecodeBackend::Nvdec.as_native() {
                 cuda = device
@@ -334,15 +400,15 @@ impl Codec {
         #[cfg(not(any(windows, target_os = "macos")))]
         let ordinal = cuda.as_ref().map_or(-1, |a| a.ordinal);
         #[cfg(any(windows, target_os = "macos"))]
-        let (backend, ordinal) = {
-            let _ = codec_name;
-            (i32::from(device.is_some()), -1)
-        };
+        let (backend, ordinal) = (i32::from(device.is_some()), -1);
         let config = ffi::DecodeConfig {
             backend,
             ordinal,
-            rotation,
-            threads: if kind == Kind::Video { 4 } else { 1 },
+            rotation: info.turns.into(),
+            threads: match media {
+                Media::Video => playback_threads(info.width, info.height),
+                Media::Audio { .. } => 1,
+            },
             thumbnail: i32::from(thumbnail_threads != 0),
         };
         let raw = open_with_fallback(config, thumbnail_threads, |config, failed| {
@@ -351,8 +417,8 @@ impl Codec {
             NonNull::new(unsafe {
                 ffi::video_decoder(
                     source.raw.as_ptr(),
-                    id,
-                    subtitle,
+                    stream_index(Some(id)),
+                    stream_index(subtitle.map(SubtitleTrackId::index)),
                     device.as_ref().map_or(ptr::null_mut(), |d| d.raw.as_ptr()),
                     rate,
                     channels,
@@ -426,16 +492,17 @@ impl Codec {
         Ok(self.valid.then_some(self.out.pts))
     }
 
-    /// Convert the received frame of an audio codec to interleaved `f32` samples.
-    fn samples(&mut self) -> Result<(i64, Vec<f32>)> {
+    /// Replace `data` with the interleaved samples of the received audio frame
+    /// and return their presentation time.
+    fn samples(&mut self, data: &mut Vec<f32>) -> Result<i64> {
+        data.clear();
         ensure!(self.valid, "no audio frame");
         self.valid = false;
         let mut delay = 0;
         // SAFETY: The codec holds a fresh audio frame. Preparing the resampler
         // returns an upper bound in interleaved samples for this exact input.
         let capacity = check(unsafe { ffi::video_audio_size(self.raw.as_ptr(), &mut delay) })?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(capacity.max(1) as usize)?;
+        data.try_reserve(capacity.max(1) as usize)?;
         // SAFETY: Exclusive access keeps the prepared frame and converter stable.
         // swr_convert writes at most capacity floats and retains no pointer.
         let count =
@@ -443,7 +510,7 @@ impl Codec {
         ensure!(count <= capacity, "invalid audio sample count");
         // SAFETY: On success the converter initialized exactly count samples.
         unsafe { data.set_len(count as usize) };
-        Ok((self.out.pts.saturating_sub(delay), data))
+        Ok(self.out.pts.saturating_sub(delay))
     }
 
     /// Render the received frame of a video codec.
@@ -465,7 +532,7 @@ impl Codec {
         let spec = SlotSpec::new(width, height, hdr);
         let decoder = DecoderKind::from_native(o.decoder);
         let source_color = SourceColor {
-            depth: o.depth,
+            depth: u8::try_from(o.depth).unwrap_or(0),
             primaries: o.primaries,
             transfer: o.transfer,
             matrix: o.matrix,
@@ -474,17 +541,13 @@ impl Codec {
         let mut out = Frame {
             decoder,
             source_color,
-            pts: o.pts,
-            duration: o.duration,
+            pts: Timestamp::from_micros(o.pts),
+            duration: Duration::from_micros(u64::try_from(o.duration).unwrap_or(0)),
             width,
             height,
-            hardware: o.hardware != 0,
             pixels: Pixels::Rgba(Vec::new()),
-            pass_ns: 0,
-            mask_bytes: 0,
-            upload_bytes: 0,
-            download_bytes: 0,
             subtitle_bounds: None,
+            cost: RenderCost::default(),
         };
         if let Some(gpu) = &self.gpu {
             let mut slot = gpu
@@ -531,9 +594,12 @@ impl Codec {
                     sem: o.sem,
                     value: o.value,
                 });
-                out.pass_ns = o.pass_ns;
-                out.mask_bytes = o.mask_bytes;
-                out.upload_bytes = o.upload_bytes;
+                out.cost = RenderCost {
+                    gpu_time: Duration::from_nanos(o.pass_ns),
+                    mask_bytes: o.mask_bytes,
+                    upload_bytes: o.upload_bytes,
+                    download_bytes: 0,
+                };
                 out.subtitle_bounds = self.subtitle_bounds();
                 return Ok(out);
             }
@@ -570,8 +636,8 @@ impl Codec {
                 layer.blend(&mut rgba, (width as usize, height as usize), coded);
             }
         }
-        out.download_bytes = o.download_bytes;
-        out.upload_bytes = len as u64;
+        out.cost.download_bytes = o.download_bytes;
+        out.cost.upload_bytes = len as u64;
         out.pixels = Pixels::Rgba(rgba);
         out.subtitle_bounds = if turns == 0 {
             self.subtitle_bounds()
@@ -581,12 +647,12 @@ impl Codec {
         Ok(out)
     }
 
-    fn subtitle_bounds(&mut self) -> Option<crate::SubtitleBounds> {
+    fn subtitle_bounds(&mut self) -> Option<SubtitleBounds> {
         let mut out = [0f64; 4];
         // SAFETY: `self.raw` is borrowed exclusively and `out` has the four
         // doubles `video_sub_bounds` writes.
         let found = unsafe { ffi::video_sub_bounds(self.raw.as_ptr(), out.as_mut_ptr()) };
-        (found != 0).then(|| crate::SubtitleBounds {
+        (found != 0).then(|| SubtitleBounds {
             x: out[0] as f32,
             y: out[1] as f32,
             width: out[2] as f32,
@@ -617,18 +683,33 @@ enum Subtitles {
 pub struct VideoDecoder {
     codec: Codec,
     subtitles: Subtitles,
+    style: Option<SubtitleStyle>,
+    stashed: Option<Output>,
 }
 impl VideoDecoder {
+    fn new(codec: Codec, subtitles: Subtitles) -> Self {
+        Self {
+            codec,
+            subtitles,
+            style: None,
+            stashed: None,
+        }
+    }
     /// Discard decoded pictures. Embedded subtitle cues are also discarded,
     /// while cues loaded from a sidecar file stay available because they cannot
     /// be re-read from the stream.
     pub fn flush(&mut self) {
         let flush_subs = !matches!(self.subtitles, Subtitles::Sidecar);
+        self.stashed = None;
         self.codec.flush(flush_subs);
     }
     /// Send a video packet from this decoder's track, or `None` to drain at EOF.
     pub fn send(&mut self, packet: Option<&Packet>) -> Result<()> {
         self.codec.send(packet)
+    }
+    /// Whether this decoder wants the packets of an embedded subtitle track.
+    pub fn reads_subtitles(&self) -> bool {
+        matches!(self.subtitles, Subtitles::Embedded(_))
     }
     /// Whether `packet` is from this decoder's embedded subtitle track.
     pub fn is_subtitle(&self, packet: &Packet) -> bool {
@@ -652,98 +733,41 @@ impl VideoDecoder {
         Ok(())
     }
     /// Restyle this decoder's plain text subtitles for later pictures, or
-    /// restore the track's own style with `None`. Returns whether the track
-    /// accepted the override: ASS, SSA and picture subtitles keep their own
-    /// look, and so does a decoder without subtitles.
-    pub fn set_subtitle_style(&mut self, style: Option<&crate::SubtitleStyle>) -> bool {
-        let font = style
-            .and_then(|s| s.font.as_deref())
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .and_then(|f| std::ffi::CString::new(f).ok());
-        let raw = match style {
-            Some(s) => {
-                let scale = if s.scale.is_finite() {
-                    s.scale.clamp(0.25, 4.0)
-                } else {
-                    1.0
-                };
-                let edge_width = if s.edge_width.is_finite() {
-                    s.edge_width.clamp(0.0, 0.05)
-                } else {
-                    0.005
-                };
-                let (v_anchor, v_margin) = match s.position {
-                    None => (0, 0.0),
-                    Some(crate::SubtitlePosition::Bottom(m)) => (
-                        1,
-                        if m.is_finite() {
-                            f64::from(m.clamp(0.0, 1.0))
-                        } else {
-                            0.0
-                        },
-                    ),
-                    Some(crate::SubtitlePosition::Top(m)) => (
-                        2,
-                        if m.is_finite() {
-                            f64::from(m.clamp(0.0, 1.0))
-                        } else {
-                            0.0
-                        },
-                    ),
-                };
-                let (align, center) = match s.align {
-                    crate::SubtitleAlign::Left => (0, 0.5),
-                    crate::SubtitleAlign::Center => (1, 0.5),
-                    crate::SubtitleAlign::Right => (2, 0.5),
-                    crate::SubtitleAlign::CenterAt(c) => (
-                        3,
-                        if c.is_finite() {
-                            f64::from(c.clamp(0.1, 0.9))
-                        } else {
-                            0.5
-                        },
-                    ),
-                };
-                ffi::SubStyle {
-                    scale: f64::from(scale),
-                    text: s.text.to_rgba_u32(),
-                    outline: s.edge_color.to_rgba_u32(),
-                    back: s.background.to_rgba_u32(),
-                    edge: match s.edge {
-                        crate::SubtitleEdge::None => 0,
-                        crate::SubtitleEdge::Outline => 1,
-                        crate::SubtitleEdge::Shadow => 2,
-                    },
-                    v_anchor,
-                    v_margin,
-                    font: font.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
-                    enabled: 1,
-                    edge_width: f64::from(edge_width),
-                    bold: c_int::from(s.bold),
-                    align,
-                    center,
-                }
-            }
-            None => ffi::SubStyle {
-                scale: 1.0,
-                text: 0,
-                outline: 0,
-                back: 0,
-                edge: 0,
-                v_anchor: 0,
-                v_margin: 0.0,
-                font: std::ptr::null(),
-                enabled: 0,
-                edge_width: 0.0,
-                bold: 0,
-                align: 1,
-                center: 0.5,
-            },
-        };
+    /// restore the track's own style with `None`. ASS, SSA and picture
+    /// subtitles keep their own look. Setting the current style again is free.
+    pub fn set_subtitle_style(&mut self, style: Option<&SubtitleStyle>) {
+        if self.style.as_ref() == style {
+            return;
+        }
+        let font = style.and_then(SubtitleStyle::font_name);
+        let raw = style.map_or_else(ffi::SubStyle::default, |s| s.to_native(font.as_deref()));
         // SAFETY: `self.codec.raw` is borrowed exclusively, and `raw` with the
         // font string it points to outlives the call, which copies what it keeps.
-        unsafe { ffi::video_sub_style(self.codec.raw.as_ptr(), &raw) != 0 }
+        unsafe { ffi::video_sub_style(self.codec.raw.as_ptr(), &raw) };
+        self.style = style.cloned();
+    }
+    /// Set the received picture aside instead of rendering it. Only the latest
+    /// one is kept, without copying pixels.
+    pub fn stash(&mut self) -> Result<()> {
+        ensure!(self.codec.valid, "no decoded picture");
+        self.codec.valid = false;
+        self.stashed = Some(self.codec.out);
+        // SAFETY: `self.codec.raw` is a live `NativeDecoder` borrowed exclusively.
+        unsafe { ffi::video_stash_picture(self.codec.raw.as_ptr()) };
+        Ok(())
+    }
+    /// Receive the stashed picture again, for example because no later one
+    /// exists. Returns whether there was one to render.
+    pub fn unstash(&mut self) -> bool {
+        let Some(out) = self.stashed.take() else {
+            return false;
+        };
+        self.codec.out = out;
+        self.codec.valid = true;
+        // SAFETY: `self.codec.raw` is a live `NativeDecoder` borrowed exclusively,
+        // and its spare picture belongs to `out`.
+        unsafe { ffi::video_restore_picture(self.codec.raw.as_ptr()) };
+        true
     }
     /// Receive the next picture's presentation time in microseconds. Render it
     /// before calling `receive` again.
@@ -755,7 +779,8 @@ impl VideoDecoder {
         self.codec.out.duration
     }
     /// Render the last received picture at coded resolution and coded orientation.
-    /// The host applies [`Track::rotation`](crate::Track::rotation) during display.
+    /// The host applies [`VideoFormat::rotation`](videox_core::VideoFormat::rotation)
+    /// during display.
     pub fn render(&mut self, hdr: bool, delay: i64) -> Result<Frame> {
         self.codec.render_at(hdr, delay, None)
     }
@@ -787,12 +812,14 @@ impl AudioDecoder {
     pub fn send(&mut self, packet: Option<&Packet>) -> Result<()> {
         self.codec.send(packet)
     }
-    /// Receive the next block as its presentation time and interleaved samples.
-    pub fn receive(&mut self) -> Result<Option<(i64, Vec<f32>)>> {
+    /// Replace the contents of `samples` with the next interleaved block and
+    /// return its presentation time. Reuse the buffer to avoid allocating.
+    pub fn receive(&mut self, samples: &mut Vec<f32>) -> Result<Option<i64>> {
         if self.codec.receive()?.is_none() {
+            samples.clear();
             return Ok(None);
         }
-        self.codec.samples().map(Some)
+        self.codec.samples(samples).map(Some)
     }
 }
 
@@ -872,32 +899,29 @@ impl ThumbnailVideo {
 }
 
 impl Source {
-    /// Video decoder for track `id`. A `subtitle` track index of this source
-    /// (or `-1` for none) is composited onto rendered pictures.
+    /// Video decoder for `track`. An embedded `subtitle` track of this source
+    /// is composited onto rendered pictures.
     pub fn video(
         &self,
-        id: i32,
-        subtitle: i32,
+        track: VideoTrackId,
+        subtitle: Option<SubtitleTrackId>,
         device: Option<Arc<Device>>,
     ) -> Result<VideoDecoder> {
-        let subtitle = if subtitle >= 0 { subtitle } else { -1 };
-        let codec = Codec::open(self, id, Media::Video, subtitle, None, device, 0)?;
-        let subtitles = if subtitle >= 0 {
+        let codec = Codec::open(self, track.index(), Media::Video, subtitle, None, device, 0)?;
+        let subtitles = subtitle.map_or(Subtitles::None, |track| {
             Subtitles::Embedded(Origin {
                 source: self.id,
-                stream: subtitle,
+                stream: track.index(),
             })
-        } else {
-            Subtitles::None
-        };
-        Ok(VideoDecoder { codec, subtitles })
+        });
+        Ok(VideoDecoder::new(codec, subtitles))
     }
     /// Video decoder compositing every cue of the first subtitle track in the
     /// local file `path`, loaded up front.
-    pub fn with_subtitles(
+    pub fn video_with_sidecar(
         &self,
-        id: i32,
-        path: &str,
+        track: VideoTrackId,
+        path: &Path,
         device: Option<Arc<Device>>,
     ) -> Result<VideoDecoder> {
         let metadata = std::fs::metadata(path)?;
@@ -905,43 +929,52 @@ impl Source {
             metadata.is_file() && metadata.len() <= 32 * 1024 * 1024,
             "expected a local subtitle file up to 32 MiB"
         );
-        let mut subs = Self::open(path)?;
-        let track = subs
+        let mut subs = Self::open_file(path)?;
+        let cues = subs
             .info()
-            .first(Kind::Subtitle)
-            .context("no subtitle stream")?;
-        subs.select(-1, -1, track);
-        let codec = Codec::open(self, id, Media::Video, track, Some(&subs), device, 0)?;
+            .subtitles
+            .first()
+            .context("no subtitle stream")?
+            .id;
+        subs.select(None, None, Some(cues));
+        let codec = Codec::open(
+            self,
+            track.index(),
+            Media::Video,
+            Some(cues),
+            Some(&subs),
+            device,
+            0,
+        )?;
         let mut raw = AvPacket::alloc()?;
         while let Some(meta) = subs.read_into(&mut raw)? {
-            if meta.stream == track {
+            if meta.stream == stream_index(Some(cues.index())) {
                 // SAFETY: `codec.raw` is an exclusively owned `NativeDecoder` and `raw` is a
                 // valid populated `AVPacket` borrowed immutably by `video_sub`.
                 unsafe { ffi::video_sub(codec.raw.as_ptr(), raw.as_ptr(), &codec.subtitle_ops()) };
             }
             raw.unref();
         }
-        Ok(VideoDecoder {
-            codec,
-            subtitles: Subtitles::Sidecar,
-        })
+        Ok(VideoDecoder::new(codec, Subtitles::Sidecar))
     }
     /// Video-only decoder with a spare picture for presentation-time lookahead.
     pub fn thumbnail_video(
         &self,
-        id: i32,
+        track: VideoTrackId,
         device: Option<Arc<Device>>,
         threads: u16,
     ) -> Result<ThumbnailVideo> {
         ensure!(threads > 0, "thumbnail decoder needs at least one thread");
+        let track = track.index();
         Ok(ThumbnailVideo {
-            decoder: Codec::open(self, id, Media::Video, -1, None, device, threads)?,
+            decoder: Codec::open(self, track, Media::Video, None, None, device, threads)?,
             held: None,
         })
     }
-    /// Audio decoder for track `id`, resampling to `rate` Hz and `channels`.
-    pub fn audio(&self, id: i32, rate: u32, channels: u16) -> Result<AudioDecoder> {
-        let codec = Codec::open(self, id, Media::Audio { rate, channels }, -1, None, None, 0)?;
+    /// Audio decoder for `track`, resampling to `rate` Hz and `channels`.
+    pub fn audio(&self, track: AudioTrackId, rate: u32, channels: u16) -> Result<AudioDecoder> {
+        let media = Media::Audio { rate, channels };
+        let codec = Codec::open(self, track.index(), media, None, None, None, 0)?;
         Ok(AudioDecoder { codec })
     }
     /// Seek with a freshly initialized video decoder of this source. Restore
@@ -961,7 +994,8 @@ impl Source {
                 ffi::video_preroll(
                     self.raw.as_ptr(),
                     decoder.codec.raw.as_ptr(),
-                    subtitle.stream,
+                    stream_index(Some(decoder.codec.input.stream)),
+                    stream_index(Some(subtitle.stream)),
                     self.origin.saturating_add((us - 30_000_000).max(0)),
                     self.origin.saturating_add(us),
                     &decoder.codec.subtitle_ops(),

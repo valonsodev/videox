@@ -1,5 +1,5 @@
-use crate::{Kind, VideoTrackId};
 use std::{fmt, path::PathBuf};
+use videox_core::{TrackKind, VideoTrackId};
 
 /// Errors returned by [`Player`](crate::Player) and the [`thumbnail`](crate::thumbnail) APIs.
 ///
@@ -18,21 +18,11 @@ pub enum Error {
     #[error("input is not seekable")]
     NotSeekable,
     /// No track of this kind has this index.
-    #[error("unknown {kind:?} track {index}")]
+    #[error("unknown {kind} track {index}")]
     UnknownTrack {
         /// The kind of track that was requested.
-        kind: Kind,
+        kind: TrackKind,
         /// The stream index that was requested.
-        index: u32,
-    },
-    /// A track of another kind was converted to a typed track ID.
-    #[error("track {index} is a {found:?} track, expected {expected:?}")]
-    TrackKind {
-        /// Kind required by the typed ID.
-        expected: Kind,
-        /// Kind reported by the container.
-        found: Kind,
-        /// Stream index of the track.
         index: u32,
     },
     /// The chapter index is out of range.
@@ -101,7 +91,7 @@ impl MediaError {
     /// Whether FFmpeg rejected damaged media data.
     #[must_use]
     pub fn is_invalid_data(&self) -> bool {
-        self.0.chain().any(|e| e.is::<videox_native::InvalidData>())
+        crate::worker::is_invalid_data(&self.0)
     }
 }
 

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use videox_native::{Kind, Pixels, Source};
+use videox_core::{AudioTrackId, SubtitleFormat, VideoTrackId};
+use videox_native::{Pixels, Source};
 
 fn fixture(name: &str) -> String {
     PathBuf::from("../../fixtures")
@@ -40,60 +41,56 @@ fn metadata_hdr_main10_rotated_embedded_hls() {
     let info = src.info();
     assert!(info.seekable);
     assert!(info.duration.is_some());
-    let vid = info.tracks.iter().find(|t| t.kind == Kind::Video).unwrap();
-    assert_eq!(vid.depth, 10);
-    assert!(vid.width > 0 && vid.height > 0);
-    assert!(vid.display_aspect().unwrap() > 0.0);
-    assert!(info.first(Kind::Audio).is_some());
-    assert!(info.first(Kind::Subtitle).is_some());
-    assert!(
-        info.tracks
-            .iter()
-            .any(|t| t.kind == Kind::Attachment && t.codec == "ttf")
+    let video = &info.video[0];
+    assert_eq!(video.format.color.depth, 10);
+    assert!(video.format.width > 0 && video.format.height > 0);
+    assert!(video.format.display_aspect().unwrap() > 0.0);
+
+    let audio = &info.audio[0];
+    assert!(audio.format.sample_rate > 0 && audio.format.channels > 0);
+    assert_eq!(info.subtitles[0].format, SubtitleFormat::Styled);
+    // The font attachment is not a selectable track.
+    assert_eq!(
+        info.video.len() + info.audio.len() + info.subtitles.len(),
+        3
     );
-    assert_eq!(info.chapters.len(), 2);
-    assert_eq!(info.chapters[0].title, "Intro");
-    assert_eq!(info.chapters[1].title, "Details");
+    let titles: Vec<_> = info.chapters.iter().map(|c| c.title.as_deref()).collect();
+    assert_eq!(titles, [Some("Intro"), Some("Details")]);
+    assert!(info.chapters.iter().all(|c| c.start < c.end));
+    assert_eq!(info.chapters[0].end, info.chapters[1].start);
+
+    // Default flags, and which subtitles take a viewer style
+    let multi = Source::open(&fixture("formats/multitrack.mkv"))
+        .unwrap()
+        .info();
+    let defaults: Vec<_> = multi.audio.iter().map(|t| t.is_default).collect();
+    assert_eq!(defaults, [true, false]);
+    let formats: Vec<_> = multi.subtitles.iter().map(|t| t.format).collect();
+    assert_eq!(formats, [SubtitleFormat::Styled, SubtitleFormat::Text]);
 
     // HDR10 color metadata
-    let hdr = Source::open(&fixture("hdr.mkv")).unwrap();
-    let hdr_info = hdr.info();
-    let hdr_vid = hdr_info
-        .tracks
-        .iter()
-        .find(|t| t.kind == Kind::Video)
-        .unwrap();
-    assert_eq!(hdr_vid.depth, 10);
-    assert!(hdr_vid.transfer > 0, "expected HDR transfer characteristic");
-    assert!(hdr_vid.primaries > 0, "expected HDR color primaries");
+    let hdr = Source::open(&fixture("hdr.mkv")).unwrap().info();
+    let color = hdr.video[0].format.color;
+    assert_eq!(color.depth, 10);
+    assert!(color.is_hdr(), "expected an HDR transfer characteristic");
+    assert!(color.primaries > 0, "expected HDR color primaries");
 
     // Rotated MP4 display matrix + non-square SAR (160x120, SAR 4:3 -> 16:9 -> rotated 9:16)
-    let rot = Source::open(&fixture("thumbnail-rotated.mp4")).unwrap();
-    let rot_info = rot.info();
-    let rot_vid = rot_info
-        .tracks
-        .iter()
-        .find(|t| t.kind == Kind::Video)
-        .unwrap();
-    assert_eq!((rot_vid.width, rot_vid.height), (160, 120));
-    assert_eq!((rot_vid.sar_num, rot_vid.sar_den), (4, 3));
-    assert_ne!(rot_vid.rotation % 180, 0, "expected 90/270 rotation");
-    let disp = rot_vid.display_aspect().unwrap();
-    assert!(
-        (disp - 9.0 / 16.0).abs() < 1e-4,
-        "unexpected display_aspect {disp}"
-    );
+    let rot = Source::open(&fixture("thumbnail-rotated.mp4"))
+        .unwrap()
+        .info();
+    let format = rot.video[0].format;
+    assert_eq!((format.width, format.height), (160, 120));
+    assert!((format.pixel_aspect - 4.0 / 3.0).abs() < 1e-9);
+    assert!(format.is_sideways(), "expected 90/270 rotation");
+    assert!((format.display_aspect().unwrap() - 9.0 / 16.0).abs() < 1e-4);
 
     // Multi-track preview MKV (h264 + mjpeg)
-    let emb = Source::open(&fixture("thumbnail-embedded.mkv")).unwrap();
-    let emb_info = emb.info();
-    let emb_videos: Vec<_> = emb_info
-        .tracks
-        .iter()
-        .filter(|t| t.kind == Kind::Video)
-        .collect();
-    assert_eq!(emb_videos.len(), 2);
-    assert!(emb_videos.iter().any(|t| t.codec == "mjpeg"));
+    let embedded = Source::open(&fixture("thumbnail-embedded.mkv"))
+        .unwrap()
+        .info();
+    assert_eq!(embedded.video.len(), 2);
+    assert!(embedded.video.iter().any(|t| t.codec == "mjpeg"));
 
     // HLS master playlist: seekability + variant_bitrate parsing + select/enable
     let hls_path = fixture("hls/master.m3u8");
@@ -102,18 +99,11 @@ fn metadata_hdr_main10_rotated_embedded_hls() {
         let hls_info = hls.info();
         assert_eq!(hls_info.format, "hls");
         assert!(hls_info.seekable, "HLS VOD should be seekable via duration");
-        let variants: Vec<_> = hls_info
-            .tracks
-            .iter()
-            .filter(|t| t.kind == Kind::Video)
-            .collect();
+        let variants: Vec<_> = hls_info.variants().collect();
         assert!(variants.len() >= 2, "expected >=2 HLS video variants");
-        assert!(
-            variants.iter().any(|v| v.bitrate > 0),
-            "expected parsed variant_bitrate > 0"
-        );
-        hls.select(variants[0].id, -1, -1);
-        hls.enable(variants[1].id);
+        assert!(variants.iter().all(|v| v.bitrate > 0));
+        hls.select(Some(variants[0].track), None, None);
+        hls.enable(variants[1].track);
         let pkt = hls.read().unwrap().expect("expected HLS packet");
         assert!(pkt.size > 0);
     }
@@ -124,12 +114,12 @@ fn metadata_hdr_main10_rotated_embedded_hls() {
 fn packet_clone_send_decode_and_sidecar_subtitles() {
     let mut src = Source::open(&fixture("main10.mkv")).unwrap();
     let info = src.info();
-    let v_id = info.first(Kind::Video).unwrap();
-    src.select(v_id, -1, -1);
+    let v_id = info.video[0].id;
+    src.select(Some(v_id), None, None);
 
-    // Decode with sidecar ASS subtitles (exercises reusable AvPacket loop in with_subtitles).
+    // Decode with sidecar ASS subtitles (exercises reusable AvPacket loop in video_with_sidecar).
     let mut dec = src
-        .with_subtitles(v_id, &fixture("test.ass"), None)
+        .video_with_sidecar(v_id, fixture("test.ass").as_ref(), None)
         .unwrap();
 
     // Read packets, clone them, drop originals, decode the clones on a worker.
@@ -138,7 +128,7 @@ fn packet_clone_send_decode_and_sidecar_subtitles() {
         let Some(pkt) = src.read().unwrap() else {
             break;
         };
-        if pkt.stream() != v_id {
+        if pkt.stream() != v_id.index() {
             continue;
         }
         let copy = pkt.try_clone().expect("av_packet_clone succeeded");
@@ -197,20 +187,21 @@ fn audio_decode_and_thumbnail_hold_render() {
     // Verify audio rate overflow rejection and safe f32 audio decoding.
     let mut src = Source::open(&fixture("main10.mkv")).unwrap();
     let info = src.info();
-    let a_id = info.first(Kind::Audio).unwrap();
+    let a_id = info.audio[0].id;
     assert!(src.audio(a_id, 0, 2).is_err());
     assert!(src.audio(a_id, 48_000, 0).is_err());
     assert!(src.audio(a_id, u32::MAX, 2).is_err());
 
-    src.select(-1, a_id, -1);
+    src.select(None, Some(a_id), None);
     let mut adec = src.audio(a_id, 48_000, 2).unwrap();
     let mut got_audio = false;
+    let mut samples = Vec::new();
     while let Some(pkt) = src.read().unwrap() {
-        if pkt.stream() != a_id {
+        if pkt.stream() != a_id.index() {
             continue;
         }
         adec.send(Some(&pkt)).unwrap();
-        if let Some((_pts, samples)) = adec.receive().unwrap() {
+        if adec.receive(&mut samples).unwrap().is_some() {
             assert!(!samples.is_empty());
             assert_eq!(samples.len() % 2, 0);
             got_audio = true;
@@ -221,13 +212,13 @@ fn audio_decode_and_thumbnail_hold_render() {
 
     // Verify ThumbnailVideo hold + rotated RGBA render + SwapGuard restoration.
     let mut rot = Source::open(&fixture("thumbnail-rotated.mp4")).unwrap();
-    let v_id = rot.info().first(Kind::Video).unwrap();
-    rot.select(v_id, -1, -1);
+    let v_id = rot.info().video[0].id;
+    rot.select(Some(v_id), None, None);
     assert!(rot.thumbnail_video(v_id, None, 0).is_err());
     let mut thumb = rot.thumbnail_video(v_id, None, 1).unwrap();
     let mut held = false;
     while let Some(pkt) = rot.read().unwrap() {
-        if pkt.stream() != v_id {
+        if pkt.stream() != v_id.index() {
             continue;
         }
         thumb.send(Some(&pkt)).unwrap();
@@ -264,11 +255,11 @@ fn audio_decode_and_thumbnail_hold_render() {
 fn typed_decoders_reject_mismatched_and_foreign_packets() {
     let mut src = Source::open(&fixture("main10.mkv")).unwrap();
     let info = src.info();
-    let v_id = info.first(Kind::Video).unwrap();
-    let a_id = info.first(Kind::Audio).unwrap();
-    let s_id = info.first(Kind::Subtitle).unwrap();
-    src.select(v_id, a_id, s_id);
-    let mut video = src.video(v_id, s_id, None).unwrap();
+    let v_id = info.video[0].id;
+    let a_id = info.audio[0].id;
+    let s_id = info.subtitles[0].id;
+    src.select(Some(v_id), Some(a_id), Some(s_id));
+    let mut video = src.video(v_id, Some(s_id), None).unwrap();
     let mut audio = src.audio(a_id, 48_000, 2).unwrap();
     let mut thumb = src.thumbnail_video(v_id, None, 1).unwrap();
 
@@ -280,9 +271,9 @@ fn typed_decoders_reject_mismatched_and_foreign_packets() {
             .expect("expected video, audio and subtitle packets");
         by_stream.entry(pkt.stream()).or_insert(pkt);
     }
-    let v_pkt = by_stream.remove(&v_id).unwrap();
-    let a_pkt = by_stream.remove(&a_id).unwrap();
-    let s_pkt = by_stream.remove(&s_id).unwrap();
+    let v_pkt = by_stream.remove(&v_id.index()).unwrap();
+    let a_pkt = by_stream.remove(&a_id.index()).unwrap();
+    let s_pkt = by_stream.remove(&s_id.index()).unwrap();
 
     assert!(video.is_subtitle(&s_pkt));
     assert!(!video.is_subtitle(&v_pkt));
@@ -292,7 +283,7 @@ fn typed_decoders_reject_mismatched_and_foreign_packets() {
     assert!(thumb.send(Some(&a_pkt)).is_err());
     assert!(thumb.send(Some(&s_pkt)).is_err());
     let cloned = v_pkt.try_clone().unwrap();
-    assert_eq!(cloned.stream(), v_id);
+    assert_eq!(cloned.stream(), v_id.index());
     assert!(audio.send(Some(&cloned)).is_err());
     video.send(Some(&cloned)).unwrap();
     thumb.send(Some(&cloned)).unwrap();
@@ -301,8 +292,8 @@ fn typed_decoders_reject_mismatched_and_foreign_packets() {
 
     // Packets and decoders of another source with the same layout are foreign.
     let mut other = Source::open(&fixture("main10.mkv")).unwrap();
-    other.select(v_id, a_id, s_id);
-    let mut foreign_video = other.video(v_id, s_id, None).unwrap();
+    other.select(Some(v_id), Some(a_id), Some(s_id));
+    let mut foreign_video = other.video(v_id, Some(s_id), None).unwrap();
     let mut foreign_audio = other.audio(a_id, 48_000, 2).unwrap();
     let mut foreign_thumb = other.thumbnail_video(v_id, None, 1).unwrap();
     let foreign_pkt = v_pkt.try_clone().unwrap();
@@ -328,22 +319,22 @@ fn typed_decoders_reject_mismatched_and_foreign_packets() {
 fn sidecar_subtitles_reject_embedded_packets_and_survive_flush() {
     let mut src = Source::open(&fixture("main10.mkv")).unwrap();
     let info = src.info();
-    let v_id = info.first(Kind::Video).unwrap();
-    let s_id = info.first(Kind::Subtitle).unwrap();
-    src.select(v_id, -1, s_id);
+    let v_id = info.video[0].id;
+    let s_id = info.subtitles[0].id;
+    src.select(Some(v_id), None, Some(s_id));
     let mut dec = src
-        .with_subtitles(v_id, &fixture("test.ass"), None)
+        .video_with_sidecar(v_id, fixture("test.ass").as_ref(), None)
         .unwrap();
     let mut rendered = false;
     loop {
         let pkt = src.read().unwrap();
         match pkt.as_ref() {
-            Some(p) if p.stream() == s_id => {
+            Some(p) if p.stream() == s_id.index() => {
                 assert!(!dec.is_subtitle(p));
                 assert!(dec.send_subtitle(p).is_err());
                 continue;
             }
-            Some(p) if p.stream() != v_id => continue,
+            Some(p) if p.stream() != v_id.index() => continue,
             p => dec.send(p).unwrap(),
         }
         if dec.receive().unwrap().is_some() {
@@ -365,15 +356,15 @@ fn sidecar_subtitles_reject_embedded_packets_and_survive_flush() {
 #[ignore = "generate test media as described in docs/build.md"]
 fn invalid_render_size_preserves_decoded_frame_and_flush_clears_duration() {
     let mut src = Source::open(&fixture("hdr.mkv")).unwrap();
-    let v_id = src.info().first(Kind::Video).unwrap();
-    src.select(v_id, -1, -1);
-    let mut dec = src.video(v_id, -1, None).unwrap();
+    let v_id = src.info().video[0].id;
+    src.select(Some(v_id), None, None);
+    let mut dec = src.video(v_id, None, None).unwrap();
 
     let mut received = false;
     loop {
         let pkt = src.read().unwrap();
         match pkt.as_ref() {
-            Some(p) if p.stream() != v_id => continue,
+            Some(p) if p.stream() != v_id.index() => continue,
             p => dec.send(p).unwrap(),
         }
         if dec.receive().unwrap().is_some() {
@@ -405,4 +396,51 @@ fn invalid_render_size_preserves_decoded_frame_and_flush_clears_duration() {
     // Flushing resets cached frame duration metadata.
     dec.flush();
     assert_eq!(dec.frame_duration(), 0);
+}
+
+#[test]
+#[ignore = "generate test media as described in docs/build.md"]
+fn decoders_reject_ids_of_other_kinds() {
+    let source = Source::open(&fixture("main10.mkv")).unwrap();
+    let info = source.info();
+    let (video, audio) = (info.video[0].id, info.audio[0].id);
+    for index in [audio.index(), 99, u32::MAX] {
+        let id = VideoTrackId::from_index(index);
+        assert!(source.video(id, None, None).is_err(), "{id:?}");
+    }
+    let wrong = AudioTrackId::from_index(video.index());
+    assert!(source.audio(wrong, 48_000, 2).is_err());
+    let wrong = videox_core::SubtitleTrackId::from_index(audio.index());
+    assert!(source.video(video, Some(wrong), None).is_err());
+}
+
+#[test]
+#[ignore = "generate test media as described in docs/build.md"]
+fn stash_keeps_the_latest_skipped_picture() {
+    let mut source = Source::open(&fixture("hdr.mkv")).unwrap();
+    let id = source.info().video[0].id;
+    source.select(Some(id), None, None);
+    let mut decoder = source.video(id, None, None).unwrap();
+    assert!(!decoder.unstash());
+    assert!(decoder.stash().is_err(), "nothing received yet");
+    let mut last = None;
+    loop {
+        let packet = source.read().unwrap();
+        decoder.send(packet.as_ref()).unwrap();
+        while let Some(pts) = decoder.receive().unwrap() {
+            decoder.stash().unwrap();
+            last = Some(pts);
+        }
+        if packet.is_none() {
+            break;
+        }
+    }
+    assert!(decoder.unstash());
+    let frame = decoder.render(false, 0).unwrap();
+    assert_eq!(Some(frame.pts.as_micros()), last);
+    assert!(!decoder.unstash(), "taken once");
+    // A flush forgets it.
+    source.seek(0).unwrap();
+    decoder.flush();
+    assert!(!decoder.unstash());
 }

@@ -1,19 +1,39 @@
 //! Independent, video-only seek previews. Use [`ThumbnailDecoder`] on your own
 //! thread for filmstrips or [`ThumbnailWorker`] for coalesced hover requests.
-//! Cache completed images or imported textures in the host, scoped to a source
-//! and track. Neither API changes the playback position. Every backend bakes
-//! stream rotation into the rendered thumbnail pixels.
+//! A [`ThumbnailCache`] keeps finished images or imported textures for the host.
+//! Nothing here changes the playback position. Every backend bakes stream
+//! rotation into the rendered thumbnail pixels.
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use videox::{Frame, thumbnail::*};
+//! # struct Texture;
+//! # fn upload(_: Frame) -> Result<std::sync::Arc<Texture>, videox::Error> { todo!() }
+//! # fn redraw() {}
+//!
+//! # fn main() -> Result<(), videox::Error> {
+//! // One worker decodes. Hovering the same keyframe again skips the decoder.
+//! let cache = ThumbnailCache::new(64);
+//! let mut worker = ThumbnailDecoder::new("movie.mkv").into_cached_worker(&cache, redraw)?;
+//! worker.request(ThumbnailRequest::at(Duration::from_secs(90)))?;
+//! // On redraw, import a new image where the GPU queue lives.
+//! if let Some(done) = worker.poll() {
+//!     let texture = done.result?.import(&cache, upload)?;
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
+mod cache;
 mod worker;
-pub use worker::{Cancellation, RequestId, ThumbnailResult, ThumbnailWorker, Wake};
+pub use cache::{Thumbnail, ThumbnailCache};
+pub use worker::{Cancellation, RequestId, ThumbnailResult, ThumbnailWorker};
 
-use crate::{
-    Device, Error, FrameLease, Headers, Kind, Location, MediaInfo, Source, Timestamp, Track,
-    VideoTrackId, worker::Recovery,
-};
+use crate::{Error, Headers, Location, worker::Recovery};
 use anyhow::{Context, Result, ensure};
 use std::{fmt, num::NonZeroU16, sync::Arc};
-use videox_native::{Packet, ThumbnailVideo};
+use videox_core::{MediaInfo, Timestamp, TrackKind, VideoFormat, VideoTrackId};
+use videox_native::{Device, Frame, Packet, Source, ThumbnailVideo};
 
 /// How closely a thumbnail must match the requested position.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,30 +69,18 @@ impl Size {
             Self::Original => Ok(()),
         }
     }
-    fn dimensions(self, track: &Track) -> Result<(u32, u32)> {
+    fn dimensions(self, video: &VideoFormat) -> Result<(u32, u32)> {
         let size = match self {
             Self::Exact(w, h) => (w, h),
             Self::Fit(w, h) => {
-                let aspect = track.display_aspect().context("missing video dimensions")?;
+                let aspect = video.display_aspect().context("missing video dimensions")?;
                 if w as f32 / h as f32 > aspect {
                     ((h as f32 * aspect).round().clamp(1., w as f32) as u32, h)
                 } else {
                     (w, (w as f32 / aspect).round().clamp(1., h as f32) as u32)
                 }
             }
-            Self::Original => {
-                let sar = if track.sar_num > 0 && track.sar_den > 0 {
-                    track.sar_num as f64 / track.sar_den as f64
-                } else {
-                    1.
-                };
-                let w = (track.width as f64 * sar).round() as u32;
-                if track.rotation % 180 == 0 {
-                    (w, track.height)
-                } else {
-                    (track.height, w)
-                }
-            }
+            Self::Original => video.display_size(),
         };
         Error::size(size.0, size.1)?;
         Ok(size)
@@ -265,21 +273,38 @@ impl PreparedThumbnail<'_> {
     pub fn key(&self) -> Option<ThumbnailKey> {
         let p = self.first.as_ref().filter(|p| p.key)?;
         Some(ThumbnailKey {
-            video: VideoTrackId::from_raw(p.stream())?,
+            video: VideoTrackId::from_index(p.stream()),
             pts: Timestamp::from_micros(p.pts?),
             offset: p.position()?,
             size: self.size,
         })
     }
 
+    /// Take the image from `cache`, or render it. Give the result to
+    /// [`Thumbnail::import`] where the host creates its images.
+    pub fn cached<T: Clone>(self, cache: &ThumbnailCache<T>) -> Result<Thumbnail<T>, Error> {
+        let key = self.key();
+        match key.and_then(|key| cache.get(key)) {
+            Some(image) => Ok(Thumbnail::Cached(image)),
+            None => Ok(Thumbnail::Rendered {
+                key,
+                frame: self.render()?,
+            }),
+        }
+    }
+
     /// Return an independently owned frame. A repeated key packet reuses the
     /// held picture even when the caller requests a different output size.
-    pub fn render(self) -> Result<FrameLease, Error> {
-        let cancel = Cancellation::default();
-        let cancel = self.cancel.unwrap_or(&cancel);
+    pub fn render(self) -> Result<Frame, Error> {
+        let never = Cancellation::default();
+        let cancel = self.cancel.unwrap_or(&never);
         cancel.check()?;
         let key = self.key().map(|k| (k.pts.as_micros(), k.offset));
-        let session = self.input.session.as_mut().unwrap();
+        let session = self
+            .input
+            .session
+            .as_mut()
+            .expect("`prepare` opened the input");
         let result = session.extract(self.request, self.size, self.first, key, cancel, self.stats);
         result.map_err(|error| {
             self.input.recover(&error);
@@ -306,12 +331,13 @@ impl Input {
     }
 
     fn open(&mut self, cancel: &Cancellation) -> Result<&mut Session> {
-        if let Some(session) = &self.session {
-            cancel.register(session.source.interrupt());
-        } else {
-            self.session = Some(Session::open(&self.options, cancel)?);
+        match &mut self.session {
+            Some(session) => {
+                cancel.register(session.source.interrupt());
+                Ok(session)
+            }
+            none => Ok(none.insert(Session::open(&self.options, cancel)?)),
         }
-        Ok(self.session.as_mut().unwrap())
     }
 
     fn recover(&mut self, error: &anyhow::Error) {
@@ -320,9 +346,10 @@ impl Input {
             .is_some_and(Error::is_cancelled)
         {
             // Cancellation between packets leaves the transport usable.
-            let session = self.session.as_mut().unwrap();
-            session.held = None;
-            session.held_key = None;
+            if let Some(session) = &mut self.session {
+                session.held = None;
+                session.held_key = None;
+            }
         } else {
             // An interrupted transport may no longer be usable even after a seek.
             self.session = None;
@@ -383,37 +410,27 @@ impl ThumbnailDecoder {
         self.stats
     }
 
-    /// Initialize the fast path, including the first decode, scale and GPU
-    /// render, on a loader thread. Use the intended hover size and position.
-    /// Use [`extract`](Self::extract) instead to retain the first image.
-    pub fn prewarm(&mut self, position: impl Into<Timestamp>, size: Size) -> Result<(), Error> {
-        self.extract(ThumbnailRequest::at(position).size(size))
-            .map(drop)
+    /// Block until a thumbnail is available. Its presentation time can differ
+    /// from the requested position.
+    ///
+    /// The first call opens the source and warms up the decoder and renderer,
+    /// so make it on a loader thread.
+    pub fn extract(&mut self, request: ThumbnailRequest) -> Result<Frame, Error> {
+        self.prepare(request, None)?.render()
     }
 
-    /// Resolve a fast request for a host cache lookup before decoding. This
-    /// can perform I/O. Use a loader thread or a custom worker provider.
-    pub fn prepare(&mut self, request: ThumbnailRequest) -> Result<PreparedThumbnail<'_>, Error> {
-        self.prepare_inner(request, None)
-    }
-
-    /// Cancellable form of [`prepare`](Self::prepare) for custom workers.
-    pub fn prepare_with_cancel<'a>(
+    /// Seek for a fast request without decoding yet, so that the host can look
+    /// up [`PreparedThumbnail::key`] in a cache first. This can perform I/O.
+    /// Call it on a loader thread with `None`, or in a [`ThumbnailWorker::spawn`]
+    /// provider with the token it gets.
+    pub fn prepare<'a>(
         &'a mut self,
         request: ThumbnailRequest,
-        cancel: &'a Cancellation,
+        cancel: impl Into<Option<&'a Cancellation>>,
     ) -> Result<PreparedThumbnail<'a>, Error> {
-        self.prepare_inner(request, Some(cancel))
-    }
-
-    fn prepare_inner<'a>(
-        &'a mut self,
-        request: ThumbnailRequest,
-        token: Option<&'a Cancellation>,
-    ) -> Result<PreparedThumbnail<'a>, Error> {
+        let (token, never) = (cancel.into(), Cancellation::default());
+        let cancel = token.unwrap_or(&never);
         request.size.validate()?;
-        let cancel = Cancellation::default();
-        let cancel = token.unwrap_or(&cancel);
         cancel.check()?;
         let input = match request.precision {
             Precision::Fast => self.preview.as_deref_mut().unwrap_or(&mut self.main),
@@ -422,7 +439,7 @@ impl ThumbnailDecoder {
         let session = input.open(cancel).map_err(Error::from_internal)?;
         let size = request
             .size
-            .dimensions(&session.info.tracks[session.track])
+            .dimensions(&session.format)
             .map_err(Error::from_internal)?;
         let first = if request.precision == Precision::Fast {
             match session.seek_first(request.target(), cancel, &mut self.stats) {
@@ -449,26 +466,27 @@ impl ThumbnailDecoder {
         })
     }
 
-    /// Block until a thumbnail is available. The returned PTS is in microseconds
-    /// relative to the source origin and can differ from the requested position.
-    pub fn extract(&mut self, request: ThumbnailRequest) -> Result<FrameLease, Error> {
-        self.prepare(request)?.render()
+    /// Move this decoder, including anything it warmed up, onto its own thread.
+    /// `wake` runs there after each result. Request a redraw and return.
+    pub fn into_worker(
+        mut self,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<ThumbnailWorker, Error> {
+        ThumbnailWorker::spawn(wake, move |request, cancel| {
+            self.prepare(request, cancel)?.render()
+        })
     }
 
-    /// Use the worker's cancellation token when wrapping this decoder in a
-    /// custom provider, for example to encode the image before publication.
-    pub fn extract_with_cancel(
-        &mut self,
-        request: ThumbnailRequest,
-        cancel: &Cancellation,
-    ) -> Result<FrameLease, Error> {
-        self.prepare_with_cancel(request, cancel)?.render()
-    }
-
-    /// Move this extractor (including any warmed decoder) onto a dedicated thread.
-    pub fn into_worker(mut self, wake: Wake) -> Result<ThumbnailWorker, Error> {
-        ThumbnailWorker::with_provider(wake, move |request, cancel| {
-            self.extract_with_cancel(request, cancel)
+    /// Like [`into_worker`](Self::into_worker), but answer requests for a
+    /// keyframe in `cache` without decoding it again.
+    pub fn into_cached_worker<T: Clone + Send + 'static>(
+        mut self,
+        cache: &ThumbnailCache<T>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<ThumbnailWorker<Thumbnail<T>>, Error> {
+        let cache = cache.clone();
+        ThumbnailWorker::spawn(wake, move |request, cancel| {
+            self.prepare(request, cancel)?.cached(&cache)
         })
     }
 }
@@ -476,7 +494,8 @@ impl ThumbnailDecoder {
 struct Session {
     source: Source,
     info: MediaInfo,
-    track: usize,
+    track: VideoTrackId,
+    format: VideoFormat,
     video: ThumbnailVideo,
     held: Option<i64>,
     held_key: Option<(i64, u64)>,
@@ -500,25 +519,16 @@ impl Session {
         cancel.check()?;
         let info = source.info();
         ensure!(info.seekable, Error::NotSeekable);
-        let track = info
-            .tracks
-            .iter()
-            .position(|t| {
-                t.kind == Kind::Video
-                    && options
-                        .video
-                        .is_none_or(|id| u32::try_from(t.id).ok() == Some(id.index()))
-            })
-            .ok_or(match options.video {
-                Some(id) => Error::UnknownTrack {
-                    kind: Kind::Video,
-                    index: id.index(),
-                },
-                None => Error::NoVideo,
-            })?;
-        let id = info.tracks[track].id;
+        let track = match options.video {
+            Some(id) => info.video_track(id).ok_or(Error::UnknownTrack {
+                kind: TrackKind::Video,
+                index: id.index(),
+            }),
+            None => info.video.first().ok_or(Error::NoVideo),
+        }?;
+        let (id, format) = (track.id, track.format);
         let threads = options.threads.get();
-        source.select(id, -1, -1);
+        source.select(Some(id), None, None);
         let video = match source.thumbnail_video(id, options.device.clone(), threads) {
             Err(_) if options.device.is_some() => source.thumbnail_video(id, None, threads)?,
             result => result?,
@@ -526,7 +536,8 @@ impl Session {
         Ok(Self {
             source,
             info,
-            track,
+            track: id,
+            format,
             video,
             held: None,
             held_key: None,
@@ -538,9 +549,10 @@ impl Session {
     fn seek_point(&self, target: i64) -> i64 {
         // A container's reported duration can precede delayed final pictures.
         // Clamp the seek point, not the presentation target.
-        self.info
-            .duration
-            .map_or(target, |d| target.min(d.saturating_sub(1).max(0)))
+        self.info.duration.map_or(target, |duration| {
+            let last = Timestamp::from(duration).as_micros() - 1;
+            target.min(last.max(0))
+        })
     }
 
     fn seek_first(
@@ -569,7 +581,7 @@ impl Session {
         loop {
             cancel.check()?;
             match self.source.read() {
-                Ok(Some(p)) if p.stream() != self.info.tracks[self.track].id => continue,
+                Ok(Some(p)) if p.stream() != self.track.index() => continue,
                 Ok(packet) => return Ok(packet),
                 Err(e) => {
                     errors.reject(e)?;
@@ -632,7 +644,7 @@ impl Session {
         key: Option<(i64, u64)>,
         cancel: &Cancellation,
         stats: &mut ThumbnailStats,
-    ) -> Result<FrameLease> {
+    ) -> Result<Frame> {
         let target = request.target();
         let precision = request.precision;
         let reuse = key.is_some() && self.held_key == key;

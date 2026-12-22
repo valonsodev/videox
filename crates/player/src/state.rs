@@ -2,8 +2,8 @@
 //!
 //! [`State`] tracks three independent concerns that used to be loose flags:
 //! what the user asked for ([`Transport`]), what the presentation clock is
-//! anchored to ([`Presentation`]), and how far the decode pipeline of the
-//! current generation has got ([`Stream`]). [`Clock`] maps wall time to media
+//! anchored to ([`Presentation`]), and how far the video of the current
+//! pipeline generation has got ([`Stream`]). [`Clock`] maps wall time to media
 //! time. Everything here is pure so transitions can be tested without decoders.
 
 use std::time::Instant;
@@ -33,12 +33,12 @@ pub(crate) enum Presentation {
     Stepped,
 }
 
-/// Progress of the current pipeline generation's input.
+/// Progress of the current pipeline generation's video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Stream {
     #[default]
     Decoding,
-    /// The worker reported the end of input; queued frames may remain.
+    /// The worker sent the last frame, which may still be queued.
     Exhausted,
     /// The last frame was presented and [`crate::Event::Ended`] was emitted.
     Ended,
@@ -82,6 +82,10 @@ impl State {
     /// Whether media time advances with the audio or wall clock.
     pub fn advancing(&self) -> bool {
         self.running() && self.ready()
+    }
+    /// Whether every frame of this generation was queued.
+    pub fn exhausted(&self) -> bool {
+        self.stream != Stream::Decoding
     }
     pub fn ended(&self) -> bool {
         self.stream == Stream::Ended
@@ -138,21 +142,26 @@ impl State {
         self.transport = Transport::Paused;
         self.presentation = Presentation::Stepped;
     }
-    pub fn end_of_input(&mut self) {
+    /// Every frame of this generation was queued.
+    pub fn end_of_video(&mut self) {
         if self.stream == Stream::Decoding {
             self.stream = Stream::Exhausted;
         }
     }
-    /// Decide what an empty frame queue means. `at_end` is whether the clock
-    /// has passed the last presented frame, `draining` whether a live
-    /// reconfiguration is waiting for the old decoders to empty.
-    pub fn finish(&self, idle: bool, at_end: bool, draining: bool) -> Finish {
-        if self.stream != Stream::Exhausted || !idle || !(at_end || self.step_pending()) {
+    /// Decide what an empty frame queue means. `video_over` and `audio_over`
+    /// tell whether the clock has passed the last picture and the last sample,
+    /// `handover` whether a live reconfiguration waits for the old decoders to
+    /// empty. Only the video matters then, because the next pipeline continues
+    /// the audio.
+    pub fn finish(&self, idle: bool, video_over: bool, audio_over: bool, handover: bool) -> Finish {
+        if self.stream != Stream::Exhausted || !idle {
             Finish::No
-        } else if draining {
+        } else if handover && (video_over || self.step_pending()) {
             Finish::Drain
-        } else {
+        } else if (video_over && audio_over) || self.step_pending() {
             Finish::End
+        } else {
+            Finish::No
         }
     }
     pub fn end(&mut self) {
@@ -253,7 +262,7 @@ mod tests {
     fn restart_keeps_transport_but_drops_step() {
         let mut s = ready_paused();
         s.play();
-        s.end_of_input();
+        s.end_of_video();
         s.restart();
         assert_eq!(
             s,
@@ -304,39 +313,39 @@ mod tests {
     }
 
     #[test]
-    fn end_of_input_waits_for_queue_and_clock() {
+    fn the_end_waits_for_the_queue_the_clock_and_the_audio() {
         let mut s = ready_paused();
         s.play();
-        assert_eq!(s.finish(true, true, false), Finish::No, "still decoding");
-        s.end_of_input();
-        assert_eq!(s.finish(false, true, false), Finish::No, "frames queued");
-        assert_eq!(
-            s.finish(true, false, false),
-            Finish::No,
-            "last frame showing"
-        );
-        assert_eq!(s.finish(true, true, true), Finish::Drain);
-        assert_eq!(s.finish(true, true, false), Finish::End);
+        let finish = |s: &State, idle, video, audio| s.finish(idle, video, audio, false);
+        assert_eq!(finish(&s, true, true, true), Finish::No, "still decoding");
+        s.end_of_video();
+        assert_eq!(finish(&s, false, true, true), Finish::No, "frames queued");
+        assert_eq!(finish(&s, true, false, true), Finish::No, "last frame");
+        assert_eq!(finish(&s, true, true, false), Finish::No, "audio tail");
+        assert_eq!(finish(&s, true, true, true), Finish::End);
+        // The next live pipeline continues the audio.
+        assert_eq!(s.finish(true, true, false, true), Finish::Drain);
+        assert_eq!(s.finish(true, false, false, true), Finish::No);
         s.end();
         assert!(s.ended() && !s.running());
-        assert_eq!(s.finish(true, true, false), Finish::No, "ends once");
+        assert_eq!(finish(&s, true, true, true), Finish::No, "ends once");
     }
 
     #[test]
-    fn pending_step_ends_without_waiting_for_clock() {
+    fn a_pending_step_ends_without_waiting_for_the_clock() {
         let mut s = ready_paused();
-        s.end_of_input();
-        assert_eq!(s.finish(true, false, false), Finish::No);
+        s.end_of_video();
+        assert_eq!(s.finish(true, false, false, false), Finish::No);
         s.step();
-        assert_eq!(s.finish(true, false, false), Finish::End);
+        assert_eq!(s.finish(true, false, false, false), Finish::End);
     }
 
     #[test]
     fn ended_is_sticky_until_restart() {
         let mut s = ready_paused();
-        s.end_of_input();
+        s.end_of_video();
         s.end();
-        s.end_of_input();
+        s.end_of_video();
         assert!(s.ended());
         assert!(!s.step());
         assert_eq!(s.resume(true), Some(Resume::Rewind));
@@ -351,17 +360,17 @@ mod tests {
         let mut s = ready_paused();
         s.step();
         s.stepped();
-        s.end_of_input();
+        s.end_of_video();
         s.end();
         assert_eq!(s.resume(true), Some(Resume::Rewind));
         assert_eq!(s.resume(false), None);
     }
 
     #[test]
-    fn end_of_input_before_first_frame() {
+    fn end_of_video_before_the_first_frame() {
         let mut s = State::default();
-        s.end_of_input();
-        assert_eq!(s.finish(true, true, false), Finish::End);
+        s.end_of_video();
+        assert_eq!(s.finish(true, true, true, false), Finish::End);
         s.end();
         assert!(!s.ready() && s.ended());
     }
