@@ -89,6 +89,7 @@ pub fn all(o: Options) -> Result<()> {
     formats()?;
     hdr()?;
     hls()?;
+    edge_cases()?;
     eprintln!("fixtures written to fixtures/");
     Ok(())
 }
@@ -269,4 +270,28 @@ fn hls() -> Result<()> {
     f.seek(SeekFrom::Start(pos))?;
     f.write_all(&vec![0; size])?;
     Ok(())
+}
+
+/// Files that need particular handling at one point of the timeline.
+fn edge_cases() -> Result<()> {
+    // About 9 MB per second, so 64 MiB span less than the time before the cue.
+    std::fs::write(
+        "fixtures/late-cue.srt",
+        "1\n00:00:07,900 --> 00:00:09,500\nVisible across a keyframe\n",
+    )?;
+    ffmpeg(
+        "fixtures",
+        words(
+            "-f lavfi -i testsrc2=s=480x270:r=50:d=10,format=yuv420p -i late-cue.srt \
+             -c:v rawvideo -c:s srt high-bitrate.mkv",
+        ),
+    )?;
+    // The sound outlasts the picture by more than a second.
+    ffmpeg(
+        "fixtures",
+        words(
+            "-f lavfi -i testsrc2=s=320x180:r=24:d=0.75 -f lavfi -i sine=d=2 \
+             -c:v libx264 -preset ultrafast -c:a aac audio-tail.mkv",
+        ),
+    )
 }

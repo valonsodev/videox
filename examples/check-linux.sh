@@ -11,7 +11,7 @@ trial() {
     grep -q ", frames: $frames, dropped: 0," "$file"
     grep -q "path: Some($path)" "$file"
     if [[ $path = Hardware ]]; then
-        grep -q 'upload_bytes: 0, download_bytes: 0,' "$file"
+        grep -q 'upload_bytes: 0, download_bytes: 0 }' "$file"
     fi
     if grep -Eq '^ERROR:|VK_ERROR_' "$file"; then exit 1; fi
 }

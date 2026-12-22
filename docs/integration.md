@@ -48,15 +48,15 @@ async fn open(
 
 ## Drive the event loop
 
-1. On resize, pass the video area in physical pixels to `player.set_output_size(Some((width, height)))?`. Exclude letterboxing. Each dimension must be in `1..=16384`. Pass `None` for source resolution. The change applies to new frames and ASS subtitles. Queued frames keep their old size.
+1. On resize, pass the video area in physical pixels to `player.set_output_size(Some((width, height)))?`. Exclude letterboxing. Each dimension must be in `1..=16384`. Pass `None` for source resolution. The change applies to new frames and their subtitles. Queued frames keep their old size. A paused picture is drawn again at the new size.
 2. On redraw, call `player.prepare_frame(timing)`. Include the refresh interval and predicted presentation `Instant` in `PresentationTiming` when available.
-3. For `Some((id, lease))`, call `output.texture(lease)?`. Sample the texture view or draw it with `bridge::Blitter`. For `None`, keep displaying the last texture.
+3. For `Some((id, frame))`, call `output.texture(frame)?`. Sample the texture view or draw it with `bridge::Blitter`. For `None`, keep displaying the last texture.
 4. If the platform reports presentation times, pair `id` with the first surface commit that displays the frame. Call `player.report_presented(Feedback { id, presented })` with the actual time on the same monotonic clock as the prediction. Otherwise, skip this step.
 5. Schedule the next redraw at `player.next_deadline(timing)`. Drain `player.event()` on every update to handle errors, warnings, changes in quality or decode path, and the end of playback.
 
 ## Orientation and aspect ratio
 
-For playback, read `Track::rotation` (0, 90, 180, or 270 degrees) and `Track::display_aspect()` from the active video track in `player.info()`. Apply both in your layout or shader. `bridge::Blitter` uses linear sampling and leaves the frame in its original orientation.
+For playback, look up the active track with `player.info().video_track(player.selection().video)`. Its `format` has the `rotation` (0, 90, 180, or 270 degrees) and `display_aspect()` to apply in your layout or shader. `bridge::Blitter` uses linear sampling and leaves the frame in its original orientation.
 
 Thumbnails already include rotation. Draw them as returned.
 
@@ -66,7 +66,7 @@ On Linux, `Output::negotiate` needs Vulkan 1.3 or later. It prefers two queues i
 
 A stream can switch between hardware and software decoding during playback. Watch `Event::DecodePath` to see [where frames are decoded and converted](playback.md#diagnostics-and-fallbacks).
 
-Drop old textures, bind groups, and frame leases when you replace them. Submit work regularly or call `device.poll(...)` so the decoder can reuse textures after GPU reads finish. Each decoder keeps up to eight slots for matching dimensions and SDR or HDR format. On Windows, `wgpu30` lacks a texture retirement callback, so each frame gets a fresh shared texture.
+Drop old textures, bind groups, and frames when you replace them. Submit work regularly or call `device.poll(...)` so the decoder can reuse textures after GPU reads finish. Each decoder keeps up to eight slots for matching dimensions and SDR or HDR format. On Windows, `wgpu30` lacks a texture retirement callback, so each frame gets a fresh shared texture.
 
 ## Native rendering without wgpu
 

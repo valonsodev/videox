@@ -2,16 +2,18 @@
 
 ## Controls and timing
 
-Use `play` and `pause` to control playback, `chapter` to jump between chapters, and `set_volume` to adjust the volume.
+Use `play` and `pause` to control playback, `seek_to_chapter` to jump between chapters, and `set_volume` to adjust the volume.
 
 | Method | Values |
 | --- | --- |
-| `seek` | `Duration` or signed `Timestamp`, clamped to the container duration |
+| `seek` | `Duration` or signed `Timestamp`, clamped to the container duration. Past the last picture, that picture is shown. |
 | `position()` | A nonnegative `Timestamp` |
 | `set_subtitle_delay` | Signed `SubtitleDelay`, limited to 24 hours in either direction |
 | `set_speed` | Finite rates clamped to 0.25–4.0. Nonfinite values are ignored. |
 
-`FrameLease.pts` and chapter start times use `i64` microseconds.
+Frames and chapters use the same `Timestamp`. Call `as_secs_f64()` or `as_micros()` on it when your UI needs a number.
+
+`Event::Ended` arrives when both the last frame and the last audio sample have played, so sound that outlasts the picture is not cut off.
 
 Both stepping methods pause playback. `step_forward` advances by one decoded video frame. Calling `play()` or restarting playback cancels a pending step. `step_backward` seeks back by an estimated frame duration, so it needs a seekable source and can miss the previous frame on variable-rate streams.
 
@@ -21,29 +23,32 @@ Use `PlayerBuilder::audio(false)` to start without opening an audio device. Late
 
 ## Tracks and subtitles
 
-Import `MediaInfoExt` to list tracks by kind. Each iterator yields `(TypedId, &Track)` in container order.
+`player.info()` lists the `video`, `audio` and `subtitles` tracks in container order. Each kind has its own ID type, so you can't select an audio track as video.
 
 ```rust
-use videox::MediaInfoExt;
-
-let second = player.info().audio_tracks().nth(1).map(|(id, _)| id);
-if let Some(id) = second {
+let info = player.info();
+let english = info.audio.iter().find(|t| t.language.as_deref() == Some("eng"));
+if let Some(id) = english.map(|t| t.id) {
     player.select_audio(Some(id))?;
 }
 player.select_subtitle(None)?;
 ```
 
+The kind-specific fields are in `track.format`, such as `width` for video or `channels` for audio. A new player starts with the tracks marked as default, or the first of each kind.
+
 Pass `None` to `select_audio` for silent playback or to `select_subtitle` to turn off embedded subtitles. To update multiple tracks in one reconfiguration, edit the `Selection` returned by `selection()` and pass it to `select`.
 
-The video decoder composites bitmap subtitles and uses `libass` with embedded fonts for styled text. `set_subtitle_delay` and `set_subtitle_style` affect newly rendered frames. Frames already in the queue keep their original timing and style. `SubtitleStyle` applies to plain text tracks (SRT, WebVTT and similar) and can also be configured on `PlayerBuilder::subtitle_style` before the first frame decodes; ASS and SSA tracks keep their author's styles. Each `FrameLease` reports normalized text subtitle bounds in `subtitle_bounds` (coded orientation).
+The video decoder composites bitmap subtitles and uses `libass` with embedded fonts for styled text. During playback, `set_subtitle_delay` and `set_subtitle_style` affect newly rendered frames, and up to four queued frames keep their old timing and style. `SubtitleStyle` applies to tracks whose `format` is `SubtitleFormat::Text` (SRT, WebVTT and similar). ASS and SSA tracks keep their author's styles. To style the first frame too, use `PlayerBuilder::subtitle_style`. Each `Frame` reports normalized text subtitle bounds in `subtitle_bounds` (coded orientation).
 
-Call `set_external_subtitles` with a local file up to 32 MiB. This clears the embedded subtitle selection. Call `clear_external_subtitles` to remove the file. Changing the subtitle track or file reconfigures the video decoder.
+While paused on a seekable source, changing the subtitle delay, the subtitle style or the output size draws the current picture again. Pick up the new frame with `prepare_frame` as usual. You can call these setters on every step of a slider or window resize, because only one redraw runs at a time. Each redraw decodes from the previous keyframe, which means another request for network sources.
 
-When you seek in a local Matroska file, the player looks back up to 30 seconds for active cues. It stops after 64 MiB or 8,192 packets, whichever comes first. Cues that began earlier may be missing.
+Call `set_external_subtitles` with a local file up to 32 MiB. This clears the embedded subtitle selection. Set the same path again to reload a changed file, or call `clear_external_subtitles` to remove it. Changing the subtitle track or file reconfigures the video decoder.
+
+When you seek in a local Matroska file, the player looks back up to 30 seconds for active cues, or less if that part of the file is larger than 64 MiB. Cues that began earlier may be missing.
 
 ## Orientation
 
-Apply the selected track's `Track::rotation` and `Track::display_aspect()` in your renderer. [Thumbnails](thumbnails.md#precision-sizing-and-rotation) already include rotation.
+Apply `rotation` and `display_aspect()` from the selected video track's `format` in your renderer. [Thumbnails](thumbnails.md#precision-sizing-and-rotation) already include rotation.
 
 ## HTTP and HLS
 
@@ -84,7 +89,7 @@ Drain `player.event()` after each `prepare_frame` call. `Event::Warning` reports
 | `HardwareDownload` | GPU | CPU | Download |
 | `Software` | CPU | CPU | RGBA output |
 
-Use `stats()` to check the active `DecoderKind` and `DecodePath`, audio clock status, frame counts, bytes transferred, and presentation timing error. The `dropped` count includes `skipped_before_render`, the late frames discarded before color conversion and subtitle composition.
+Use `stats()` to check the active `DecoderKind` and `DecodePath`, audio clock status, frame counts, render cost, and presentation timing error. `Frame::path()` and `Frame::cost` report the same for a single frame. The `dropped` count includes `skipped_before_render`, the late frames discarded before color conversion and subtitle composition.
 
 `Event::Error(PlaybackError)` pauses playback. To restart, seek on a seekable source or reopen the player. Calling `play()` or `step_forward()` alone has no effect.
 

@@ -1,31 +1,16 @@
 //! Headless seek-bar thumbnail example covering filmstrips, hover coalescing,
-//! idle accurate refinement, and host-owned caching.
+//! idle accurate refinement, and caching.
 use anyhow::{Context, Result};
 use std::{
-    collections::HashMap,
     path::PathBuf,
     sync::{Arc, mpsc},
     time::Duration,
 };
-use videox::{FrameLease, thumbnail::*};
+use videox::{Error, Frame, thumbnail::*};
 
-// This CPU host owns the images. A GPU host could cache imported textures.
-fn cached(
-    prepared: PreparedThumbnail<'_>,
-    cache: &mut HashMap<ThumbnailKey, Arc<FrameLease>>,
-) -> Result<Arc<FrameLease>> {
-    let Some(key) = prepared.key() else {
-        return Ok(Arc::new(prepared.render()?));
-    };
-    if let Some(frame) = cache.get(&key) {
-        return Ok(frame.clone());
-    }
-    let frame = Arc::new(prepared.render()?);
-    if cache.len() == 32 {
-        cache.clear();
-    }
-    cache.insert(key, frame.clone());
-    Ok(frame)
+/// This CPU host keeps the frames. A GPU host would import a texture here.
+fn import(frame: Frame) -> Result<Arc<Frame>, Error> {
+    Ok(Arc::new(frame))
 }
 
 fn main() -> Result<()> {
@@ -38,28 +23,26 @@ fn main() -> Result<()> {
         builder = builder.preview_track(ThumbnailDecoder::builder(PathBuf::from(preview)));
     }
     let mut decoder = builder.build();
+    let cache = ThumbnailCache::new(32);
     // On a loader thread, build a small host-owned filmstrip. Skip this step
-    // and call into_worker directly to defer all opening and probing.
-    let duration = decoder.open()?.duration.context("unknown duration")? as u64;
-    let mut cache = HashMap::new();
+    // and call into_cached_worker directly to defer all opening and probing.
+    let duration = decoder.open()?.duration.context("unknown duration")?;
     let mut strip = vec![];
     for i in 0..6 {
-        let request = ThumbnailRequest::at(Duration::from_micros(duration / 6 * i));
-        strip.push(cached(decoder.prepare(request)?, &mut cache)?);
+        let request = ThumbnailRequest::at(duration / 6 * i);
+        let prepared = decoder.prepare(request, None)?;
+        strip.push(prepared.cached(&cache)?.import(&cache, import)?);
     }
     println!("{} filmstrip positions, {:?}", strip.len(), decoder.stats());
 
     // A real host would wake its event loop here and call poll() on redraw.
     let (tx, rx) = mpsc::sync_channel(1);
-    let wake: Wake = Arc::new(move || {
+    let mut previews = decoder.into_cached_worker(&cache, move || {
         let _ = tx.try_send(());
-    });
-    let mut previews = ThumbnailWorker::with_provider(wake, move |request, cancel| {
-        cached(decoder.prepare_with_cancel(request, cancel)?, &mut cache)
     })?;
     let mut hover = ThumbnailRequest::default();
     for i in 1..=50 {
-        hover.position = Duration::from_micros(duration / 100 * i).into();
+        hover.position = (duration / 100 * i).into();
         previews.request(hover)?;
     }
     for precision in [Precision::Fast, Precision::Accurate] {
@@ -68,16 +51,16 @@ fn main() -> Result<()> {
         loop {
             rx.recv_timeout(Duration::from_secs(30))?;
             if let Some(done) = previews.poll() {
-                let frame = done.result?;
+                let frame = done.result?.import(&cache, import)?;
                 println!(
-                    "{:?} {:?} -> {} us, {}x{}",
+                    "{:?} {:?} -> {}, {}x{}",
                     done.request.precision,
                     done.request.position,
                     frame.pts,
                     frame.width,
                     frame.height
                 );
-                // Replace a single displayed image, or retain it in a bounded host cache.
+                // Replace the displayed image. The cache keeps earlier ones.
                 if done.id == wanted {
                     break;
                 }

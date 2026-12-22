@@ -1,7 +1,8 @@
 use super::bridge;
 use anyhow::{Context, Result, ensure};
 use bridge::wgpu as w;
-use videox::{Kind, Pixels, Source};
+use videox::{DecodePath, Pixels, RenderCost, Timestamp};
+use videox_native::Source;
 
 struct Log;
 impl log::Log for Log {
@@ -45,9 +46,8 @@ pub fn run() -> Result<()> {
             .audio(false)
             .device(output.native())
             .open()?;
-        let mut previews = player.thumbnail_decoder();
+        let mut previews = player.thumbnails().build();
         drop(player);
-        previews.prewarm(Duration::ZERO, Default::default())?;
         let mut retained = None;
         for (index, ms) in [0, 497, 2700, 501, 3110, 1450].into_iter().enumerate() {
             let frame = previews.extract(
@@ -58,10 +58,9 @@ pub fn run() -> Result<()> {
                 }),
             )?;
             ensure!(
-                frame.hardware
-                    && frame.download_bytes == 0
-                    && frame.upload_bytes == 0
-                    && matches!(frame.pixels, Pixels::Gpu(_))
+                frame.path() == DecodePath::Hardware
+                    && frame.cost.download_bytes == 0
+                    && frame.cost.upload_bytes == 0
             );
             ensure!(frame.width <= 240 && frame.height <= 135);
             let texture = output.texture(frame)?;
@@ -79,9 +78,9 @@ pub fn run() -> Result<()> {
     let (device, queue) = (output.device(), output.queue());
     let mut source = Source::open(&url)?;
     let info = source.info();
-    let v = info.first(Kind::Video).context("no video")?;
-    let sub = info.first(Kind::Subtitle).unwrap_or(-1);
-    source.select(v, -1, sub);
+    let tracks = info.default_selection().context("no video")?;
+    let (v, sub) = (tracks.video, tracks.subtitle);
+    source.select(Some(v), None, sub);
     let mut decoder = source.video(v, sub, output.native())?;
     // Diagnostic only. Read a four-byte aggregate at startup and during
     // drain. Decoded and converted video pixels stay on the GPU.
@@ -118,13 +117,13 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
     let sum = buffer(w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC);
     let result = buffer(w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST);
     let mut count = 0u64;
-    let (mut gpu, mut masks, mut downloads, mut uploads) = (0, 0, 0, 0);
+    let mut cost = RenderCost::default();
     let start = std::time::Instant::now();
     loop {
         let pkt = source.read()?;
         if pkt
             .as_ref()
-            .is_some_and(|p| p.stream() != v && p.stream() != sub)
+            .is_some_and(|p| p.stream() != v.index() && !decoder.is_subtitle(p))
         {
             continue;
         }
@@ -135,11 +134,9 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
         while decoder.receive()?.is_some() {
             let frame = decoder.render(hdr, 0)?;
             ensure!(
-                frame.hardware && matches!(frame.pixels, Pixels::Gpu(_)),
-                "unexpected software path: hardware={}, downloads={}, uploads={}",
-                frame.hardware,
-                frame.download_bytes,
-                frame.upload_bytes
+                frame.path() == DecodePath::Hardware,
+                "unexpected software path: {frame:?}, {:?}",
+                frame.cost
             );
             if count == 0 {
                 eprintln!(
@@ -147,10 +144,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
                     frame.decoder, frame.source_color
                 );
             }
-            gpu += frame.pass_ns;
-            masks += frame.mask_bytes;
-            downloads += frame.download_bytes;
-            uploads += frame.upload_bytes;
+            cost += frame.cost;
             let texture = output.texture(frame)?;
             if count == 0 {
                 held = Some(texture.clone())
@@ -203,11 +197,14 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
         }
     }
     device.poll(w::PollType::wait_indefinitely())?;
-    ensure!(count > 0 && downloads == 0 && uploads == 0);
+    ensure!(count > 0 && cost.download_bytes == 0 && cost.upload_bytes == 0);
     println!(
-        "frames={count} elapsed_ms={:.2} gpu_pass_ms/frame={:.4} subtitle_bytes={masks} decoded_download={downloads} decoded_upload={uploads}",
+        "frames={count} elapsed_ms={:.2} gpu_pass_ms/frame={:.4} subtitle_bytes={} decoded_download={} decoded_upload={}",
         start.elapsed().as_secs_f64() * 1000.,
-        gpu as f64 / count as f64 / 1e6
+        cost.gpu_time.as_secs_f64() * 1000. / count as f64,
+        cost.mask_bytes,
+        cost.download_bytes,
+        cost.upload_bytes
     );
     Ok(())
 }
@@ -248,10 +245,10 @@ fn stress(output: &bridge::Output, url: &str) -> Result<()> {
                 waits += 1;
                 if let Some((_, f)) = player.prepare_frame(Default::default()) {
                     ensure!(
-                        (f.pts - ms as i64 * 1000).abs() < 50000,
+                        f.pts.micros_since(Timestamp::from_millis(ms as i64)).abs() < 50_000,
                         "wrong seek target"
                     );
-                    ensure!(f.hardware && matches!(f.pixels, Pixels::Gpu(_)));
+                    ensure!(matches!(f.pixels, Pixels::Gpu(_)) && f.decoder.is_hardware());
                     views.push(output.texture(f)?.create_view(&Default::default()));
                     break;
                 }

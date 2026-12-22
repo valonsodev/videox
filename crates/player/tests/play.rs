@@ -1,7 +1,27 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use videox::*;
+use videox_native::Source;
 
-fn frame(p: &mut Player) -> FrameLease {
+const MAIN: &str = "../../fixtures/main10.mkv";
+/// Small enough to decode well within [`QUIET`].
+const SMALL: &str = "../../fixtures/formats/multitrack.mkv";
+const QUIET: Duration = Duration::from_millis(500);
+
+fn silent(path: &str) -> Player {
+    Player::builder(path).audio(false).open().unwrap()
+}
+
+fn rgba(frame: Frame) -> Vec<u8> {
+    let Pixels::Rgba(bytes) = frame.pixels else {
+        panic!("expected CPU pixels")
+    };
+    bytes
+}
+
+fn frame(p: &mut Player) -> Frame {
     let end = Instant::now() + Duration::from_secs(8);
     loop {
         if let Some((_, f)) = p.prepare_frame(Default::default()) {
@@ -19,35 +39,38 @@ fn frame(p: &mut Player) -> FrameLease {
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn playback() {
-    let path = std::path::Path::new("../../fixtures/main10.mkv");
+    let path = Path::new("../../fixtures/main10.mkv");
     let mut p = Player::builder(path).audio(false).open().unwrap();
     assert_eq!(p.location().as_path(), Some(path));
     assert!(p.duration().unwrap().abs_diff(Duration::from_secs(6)) < Duration::from_millis(100));
     assert_eq!(p.info().chapters.len(), 2);
-    assert_eq!(p.info().tracks[0].depth, 10);
-    assert!(p.info().first(Kind::Attachment).is_some());
+    assert_eq!(p.info().video[0].format.color.depth, 10);
     let first = frame(&mut p);
     assert!(matches!(first.pixels, Pixels::Rgba(_)));
     assert!(p.prepare_frame(Default::default()).is_none());
     p.play();
-    assert!(frame(&mut p).pts > first.pts);
+    assert!(frame(&mut p).pts.as_micros() > first.pts.as_micros());
     p.pause();
     for pos in (0..50).map(|i| i % 5).chain([1, 3, 2]) {
         p.seek(Duration::from_secs(pos)).unwrap()
     }
     let f = frame(&mut p);
-    assert!((1_999_000..2_100_000).contains(&f.pts), "{}", f.pts);
+    assert!(
+        (1_999_000..2_100_000).contains(&f.pts.as_micros()),
+        "{}",
+        f.pts.as_micros()
+    );
     p.select_subtitle(None).unwrap();
     let clean = frame(&mut p);
-    assert_eq!(clean.pts, f.pts);
+    assert_eq!(clean.pts.as_micros(), f.pts.as_micros());
     if let (Pixels::Rgba(a), Pixels::Rgba(b)) = (f.pixels, clean.pixels) {
         assert_ne!(
             a.iter().map(|&x| x as u64).sum::<u64>(),
             b.iter().map(|&x| x as u64).sum::<u64>()
         )
     }
-    p.chapter(0).unwrap();
-    assert!(frame(&mut p).pts < 100000);
+    p.seek_to_chapter(0).unwrap();
+    assert!(frame(&mut p).pts.as_micros() < 100000);
 }
 #[test]
 fn bad_input() {
@@ -56,13 +79,13 @@ fn bad_input() {
         Err(Error::Open(_))
     ));
     assert!(matches!(
-        Player::open(std::path::Path::new("missing/http:file.mkv")),
+        Player::open(Path::new("missing/http:file.mkv")),
         Err(Error::Open(_))
     ));
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"missing/\xff.mkv"));
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"missing/\xff.mkv"));
         assert!(matches!(Player::open(path), Err(Error::InvalidPath(_))));
     }
 }
@@ -82,19 +105,24 @@ fn hls() {
     let first = frame(&mut p);
     assert_eq!(first.width, 320);
     // Local playlists opened as paths resolve their segments as files too.
-    let mut local = Player::builder(std::path::Path::new("../../fixtures/hls/master.m3u8"))
+    let mut local = Player::builder(Path::new("../../fixtures/hls/master.m3u8"))
         .audio(false)
         .open()
         .unwrap();
     assert_eq!(local.variants(), variants);
     assert_eq!(frame(&mut local).width, 320);
     p.seek(Duration::from_secs(3)).unwrap();
-    let pos = frame(&mut p).pts;
+    let pos = frame(&mut p).pts.as_micros();
     assert!(variants[0].bitrate < variants[1].bitrate);
     p.set_quality(Quality::Fixed(variants[1].track)).unwrap();
     let next = frame(&mut p);
     assert_eq!(next.width, 640);
-    assert!((next.pts - pos).abs() < 50000, "{} -> {}", pos, next.pts);
+    assert!(
+        (next.pts.as_micros() - pos).abs() < 50000,
+        "{} -> {}",
+        pos,
+        next.pts.as_micros()
+    );
     p.set_quality(Quality::Fixed(variants[0].track)).unwrap();
     assert_eq!(frame(&mut p).width, 320);
 }
@@ -102,11 +130,8 @@ fn hls() {
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn hdr_sdr_fallback() {
-    let mut p = Player::builder("../../fixtures/hdr.mkv")
-        .audio(false)
-        .open()
-        .unwrap();
-    assert_eq!(p.info().tracks[0].transfer, 16);
+    let mut p = silent("../../fixtures/hdr.mkv");
+    assert!(p.info().video[0].format.color.is_hdr());
     let Pixels::Rgba(bytes) = frame(&mut p).pixels else {
         panic!("expected CPU conversion")
     };
@@ -122,20 +147,17 @@ fn hdr_sdr_fallback() {
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn external_subtitles() {
-    let mut p = Player::builder("../../fixtures/main10.mkv")
-        .audio(false)
-        .open()
-        .unwrap();
+    let mut p = silent(MAIN);
     p.select_subtitle(None).unwrap();
     p.seek(Duration::from_secs(1)).unwrap();
     let no = frame(&mut p);
     p.set_external_subtitles("../../fixtures/test.ass").unwrap();
     assert_eq!(
         p.external_subtitles(),
-        Some(std::path::Path::new("../../fixtures/test.ass"))
+        Some(Path::new("../../fixtures/test.ass"))
     );
     let sub = frame(&mut p);
-    assert_eq!(sub.pts, no.pts);
+    assert_eq!(sub.pts.as_micros(), no.pts.as_micros());
     match (no.pixels, sub.pixels) {
         (Pixels::Rgba(a), Pixels::Rgba(b)) => assert!(a != b),
         _ => panic!(),
@@ -173,29 +195,29 @@ fn live_window() {
     while Instant::now() < until {
         frame(&mut p);
     }
-    let previous = frame(&mut p).pts;
+    let previous = frame(&mut p).pts.as_micros();
     p.set_output(None, true);
     let resumed = frame(&mut p);
     assert!(
-        (1..125_000).contains(&(resumed.pts - previous)),
+        (1..125_000).contains(&(resumed.pts.as_micros() - previous)),
         "live output gap {previous} -> {}",
-        resumed.pts
+        resumed.pts.as_micros()
     );
     let before = p.position();
     p.set_quality(Quality::Fixed(list[1].track)).unwrap();
     // Already queued frames must play through the next keyframe.
     let first = frame(&mut p);
-    assert!(first.pts - before.as_micros() < 120_000);
+    assert!(first.pts.as_micros() - before.as_micros() < 120_000);
     let deadline = Instant::now() + Duration::from_secs(6);
-    let mut previous = first.pts;
+    let mut previous = first.pts.as_micros();
     loop {
         let next = frame(&mut p);
         assert!(
-            (1..125_000).contains(&(next.pts - previous)),
+            (1..125_000).contains(&(next.pts.as_micros() - previous)),
             "live switch gap {previous} -> {}",
-            next.pts
+            next.pts.as_micros()
         );
-        previous = next.pts;
+        previous = next.pts.as_micros();
         if next.width == 640 {
             break;
         }
@@ -206,35 +228,22 @@ fn live_window() {
 
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
-fn decoder_rejects_invalid_stream_ids() {
-    let source = Source::open("../../fixtures/main10.mkv").unwrap();
-    let info = source.info();
-    let video = info.first(Kind::Video).unwrap();
-    let audio = info.first(Kind::Audio).unwrap();
-    for id in [-1, audio, info.tracks.len() as i32, i32::MAX] {
-        assert!(source.video(id, -1, None).is_err());
-    }
-    assert!(source.video(video, audio, None).is_err());
-    assert!(source.audio(video, 48000, 2).is_err());
-}
-
-#[test]
-#[ignore = "run `cargo xtask fixtures` first"]
 fn resampled_audio() {
     let mut source = Source::open("../../fixtures/main10.mkv").unwrap();
-    let audio = source.info().first(Kind::Audio).unwrap();
-    source.select(-1, audio, -1);
+    let audio = source.info().audio[0].id;
+    source.select(None, Some(audio), None);
     let mut decoder = source.audio(audio, 48000, 2).unwrap();
     let mut previous = None;
     let mut samples = 0;
     let mut peak = 0.0f32;
+    let mut data = Vec::new();
     loop {
         let packet = source.read().unwrap();
-        if packet.as_ref().is_some_and(|p| p.stream() != audio) {
+        if packet.as_ref().is_some_and(|p| p.stream() != audio.index()) {
             continue;
         }
         decoder.send(packet.as_ref()).unwrap();
-        while let Some((pts, data)) = decoder.receive().unwrap() {
+        while let Some(pts) = decoder.receive(&mut data).unwrap() {
             assert!(previous.is_none_or(|last| pts > last));
             previous = Some(pts);
             assert!(data.len().is_multiple_of(2));
@@ -255,23 +264,23 @@ fn resampled_audio() {
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn replay_and_stale_feedback() {
-    let mut p = Player::builder("../../fixtures/hdr.mkv")
-        .audio(false)
-        .open()
-        .unwrap();
+    let mut p = silent("../../fixtures/hdr.mkv");
     let first = frame(&mut p);
     let id = p.stats().frames;
     let previous = p.selection();
     assert!(matches!(
         p.select_video(VideoTrackId::from_index(999)),
         Err(Error::UnknownTrack {
-            kind: Kind::Video,
+            kind: TrackKind::Video,
             index: 999
         })
     ));
     assert!(p.select_audio(Some(AudioTrackId::from_index(0))).is_err());
     assert_eq!(p.selection(), previous);
-    assert!(matches!(p.chapter(999), Err(Error::UnknownChapter(999))));
+    assert!(matches!(
+        p.seek_to_chapter(999),
+        Err(Error::UnknownChapter(999))
+    ));
     assert!(
         p.set_quality(Quality::Fixed(VideoTrackId::from_index(999)))
             .is_err()
@@ -287,16 +296,16 @@ fn replay_and_stale_feedback() {
         presented: Instant::now(),
     });
     assert_eq!(p.stats().feedback_count, 0);
-    assert!(frame(&mut p).pts >= 749000);
+    assert!(frame(&mut p).pts.as_micros() >= 749000);
     assert!(p.next_deadline(Default::default()).is_none());
     p.play();
     let end = Instant::now() + Duration::from_secs(3);
-    while !p.ended() {
+    while !p.is_ended() {
         p.prepare_frame(Default::default());
         assert!(Instant::now() < end);
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(!p.playing());
+    assert!(!p.is_playing());
     assert_eq!(
         std::iter::from_fn(|| p.event())
             .filter(|e| matches!(e, Event::Ended))
@@ -304,23 +313,20 @@ fn replay_and_stale_feedback() {
         1
     );
     p.play();
-    assert_eq!(frame(&mut p).pts, first.pts);
-    assert!(!p.ended());
+    assert_eq!(frame(&mut p).pts.as_micros(), first.pts.as_micros());
+    assert!(!p.is_ended());
 }
 
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn subtitles_survive_seek_across_keyframe() {
-    let mut p = Player::builder("../../fixtures/main10.mkv")
-        .audio(false)
-        .open()
-        .unwrap();
+    let mut p = silent(MAIN);
     // The second line starts at 2 s and continues past the next keyframe at 4 s.
     p.seek(Duration::from_millis(4500)).unwrap();
     let styled = frame(&mut p);
     p.select_subtitle(None).unwrap();
     let plain = frame(&mut p);
-    assert_eq!(styled.pts, plain.pts);
+    assert_eq!(styled.pts.as_micros(), plain.pts.as_micros());
     match (styled.pixels, plain.pixels) {
         (Pixels::Rgba(a), Pixels::Rgba(b)) => assert!(a != b, "active dialogue missing after seek"),
         _ => panic!(),
@@ -330,10 +336,7 @@ fn subtitles_survive_seek_across_keyframe() {
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn host_output_size_and_delay() {
-    let mut p = Player::builder("../../fixtures/main10.mkv")
-        .audio(false)
-        .open()
-        .unwrap();
+    let mut p = silent(MAIN);
     assert!(matches!(
         p.set_output_size(Some((0, 100))),
         Err(Error::InvalidSize {
@@ -346,11 +349,12 @@ fn host_output_size_and_delay() {
     p.seek(Duration::from_secs(1)).unwrap();
     let f = frame(&mut p);
     assert_eq!((f.width, f.height), (480, 270));
+    let upload = f.cost.upload_bytes;
     let Pixels::Rgba(styled) = f.pixels else {
         panic!()
     };
     assert_eq!(styled.len(), 480 * 270 * 4);
-    assert_eq!(f.upload_bytes, styled.len() as u64);
+    assert_eq!(upload, styled.len() as u64);
     p.set_subtitle_delay(Duration::from_secs(5));
     assert_eq!(p.subtitle_delay(), SubtitleDelay::from_millis(5000));
     assert!(p.prepare_frame(Default::default()).is_none());
@@ -361,8 +365,8 @@ fn host_output_size_and_delay() {
     assert!(styled != delayed);
     p.set_output_size(None).unwrap();
     assert_eq!(p.output_size(), None);
-    p.chapter(0).unwrap();
-    assert_eq!(frame(&mut p).width, p.info().tracks[0].width);
+    p.seek_to_chapter(0).unwrap();
+    assert_eq!(frame(&mut p).width, p.info().video[0].format.width);
 }
 
 #[test]
@@ -382,8 +386,8 @@ fn no_range() {
     p.play();
     let first = frame(&mut p);
     p.set_subtitle_delay(SubtitleDelay::from_micros(1_000_000));
-    let mut previous = frame(&mut p).pts;
-    assert!(previous > first.pts);
+    let mut previous = frame(&mut p).pts.as_micros();
+    assert!(previous > first.pts.as_micros());
     // Rebuilding the output must resume from the playhead even though
     // the demuxer has read ahead on a non-seekable connection.
     for hdr in [true, false] {
@@ -391,21 +395,21 @@ fn no_range() {
         p.set_output(None, hdr);
         let next = frame(&mut p);
         assert!(
-            (1..125_000).contains(&(next.pts - previous)),
+            (1..125_000).contains(&(next.pts.as_micros() - previous)),
             "output switch gap {previous} -> {}",
-            next.pts
+            next.pts.as_micros()
         );
-        previous = next.pts;
+        previous = next.pts.as_micros();
     }
     // Continue across the boundary between cached packets and new reads.
     while previous < 2_500_000 {
         let next = frame(&mut p);
         assert!(
-            (1..125_000).contains(&(next.pts - previous)),
+            (1..125_000).contains(&(next.pts.as_micros() - previous)),
             "replay gap {previous} -> {}",
-            next.pts
+            next.pts.as_micros()
         );
-        previous = next.pts;
+        previous = next.pts.as_micros();
     }
 }
 
@@ -439,9 +443,9 @@ fn damaged_packet_does_not_end_playback() {
     let mut last = 0;
     let end = Instant::now() + Duration::from_secs(5);
     p.play();
-    while !p.ended() {
+    while !p.is_ended() {
         if let Some((_, f)) = p.prepare_frame(Default::default()) {
-            last = f.pts;
+            last = f.pts.as_micros();
         }
         while let Some(event) = p.event() {
             match event {
@@ -459,10 +463,7 @@ fn damaged_packet_does_not_end_playback() {
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn rapid_seeks_still_play_to_eof() {
-    let mut p = Player::builder("../../fixtures/main10.mkv")
-        .audio(false)
-        .open()
-        .unwrap();
+    let mut p = silent(MAIN);
     p.play();
     frame(&mut p);
     // Interrupt active demux reads repeatedly, then play all the way to EOF.
@@ -480,9 +481,9 @@ fn rapid_seeks_still_play_to_eof() {
     p.seek(Duration::from_secs(4)).unwrap();
     let mut last_pts = 0;
     let deadline = Instant::now() + Duration::from_secs(6);
-    while !p.ended() {
+    while !p.is_ended() {
         if let Some((_, f)) = p.prepare_frame(Default::default()) {
-            last_pts = f.pts;
+            last_pts = f.pts.as_micros();
         }
         while let Some(e) = p.event() {
             if let Event::Error(msg) = e {
@@ -501,7 +502,7 @@ fn rapid_seeks_still_play_to_eof() {
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn format_matrix() {
-    let dir = std::path::Path::new("../../fixtures/formats");
+    let dir = Path::new("../../fixtures/formats");
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -524,7 +525,7 @@ fn format_matrix() {
         let first = frame(&mut p);
         assert!(first.width > 0 && first.height > 0, "{label}: zero size");
         // Seek to ~40% of duration (or 1.5s) and verify a frame arrives near target.
-        let dur_us = p.info().duration.unwrap_or(3_000_000);
+        let dur_us = p.duration().map_or(3_000_000, |d| d.as_micros() as i64);
         let target_us = (dur_us * 2 / 5)
             .max(500_000)
             .min(dur_us.saturating_sub(500_000));
@@ -533,9 +534,9 @@ fn format_matrix() {
                 .unwrap_or_else(|e| panic!("{label}: seek failed: {e:#}"));
             let s = frame(&mut p);
             assert!(
-                (s.pts - target_us).abs() < 350_000,
+                (s.pts.as_micros() - target_us).abs() < 350_000,
                 "{label}: seek target={target_us}, got={}",
-                s.pts
+                s.pts.as_micros()
             );
         }
         // Seek near end and play cleanly to EOF with zero errors.
@@ -546,7 +547,7 @@ fn format_matrix() {
         p.play();
         let deadline = Instant::now() + Duration::from_secs(6);
         let mut played = 0u32;
-        while !p.ended() {
+        while !p.is_ended() {
             if p.prepare_frame(Default::default()).is_some() {
                 played += 1;
             }
@@ -566,7 +567,7 @@ fn format_matrix() {
         eprintln!(
             "OK {label}: format={} tracks={} chapters={} dur={:?} frames_tail={played}",
             p.info().format,
-            p.info().tracks.len(),
+            p.info().video.len() + p.info().audio.len() + p.info().subtitles.len(),
             p.info().chapters.len(),
             p.info().duration
         );
@@ -577,27 +578,16 @@ fn format_matrix() {
 #[ignore = "run `cargo xtask fixtures` first"]
 fn controls_and_metadata() {
     // 1. Anamorphic SAR and rotation metadata display_aspect.
-    let anamorphic = Source::open("../../fixtures/formats/anamorphic-16x9.mp4").unwrap();
-    let vt = anamorphic
-        .info()
-        .tracks
-        .iter()
-        .find(|t| t.kind == Kind::Video)
-        .unwrap()
-        .clone();
-    assert_eq!((vt.sar_num, vt.sar_den), (32, 27));
-    assert!((vt.display_aspect().unwrap() - (16.0 / 9.0)).abs() < 0.01);
-
-    let rotated = Source::open("../../fixtures/formats/rotated90.mp4").unwrap();
-    let rt = rotated
-        .info()
-        .tracks
-        .iter()
-        .find(|t| t.kind == Kind::Video)
-        .unwrap()
-        .clone();
-    assert_ne!(rt.rotation % 180, 0, "expected 90/270 rotation: {rt:?}");
-    assert!((rt.display_aspect().unwrap() - (9.0 / 16.0)).abs() < 0.01);
+    let format = |path| Source::open(path).unwrap().info().video[0].format;
+    let anamorphic = format("../../fixtures/formats/anamorphic-16x9.mp4");
+    assert!((anamorphic.pixel_aspect - 32.0 / 27.0).abs() < 1e-9);
+    assert!((anamorphic.display_aspect().unwrap() - (16.0 / 9.0)).abs() < 0.01);
+    let rotated = format("../../fixtures/formats/rotated90.mp4");
+    assert!(
+        rotated.is_sideways(),
+        "expected 90/270 rotation: {rotated:?}"
+    );
+    assert!((rotated.display_aspect().unwrap() - (9.0 / 16.0)).abs() < 0.01);
 
     // 2. Multi-track audio + subtitle switching, chapters, frame stepping, and 2x speed.
     let mut p = Player::builder("../../fixtures/formats/multitrack.mkv")
@@ -606,8 +596,8 @@ fn controls_and_metadata() {
         .unwrap();
     p.set_volume(0.0);
     assert_eq!(p.info().chapters.len(), 3);
-    let audios: Vec<_> = p.info().audio_tracks().map(|(id, _)| id).collect();
-    let subs: Vec<_> = p.info().subtitle_tracks().map(|(id, _)| id).collect();
+    let audios: Vec<_> = p.info().audio.iter().map(|t| t.id).collect();
+    let subs: Vec<_> = p.info().subtitles.iter().map(|t| t.id).collect();
     assert_eq!(audios.len(), 2);
     assert_eq!(subs.len(), 2);
 
@@ -615,14 +605,29 @@ fn controls_and_metadata() {
     // Frame step forward twice while paused.
     p.step_forward();
     let f1 = frame(&mut p);
-    assert!(f1.pts > f0.pts, "step_forward: {} <= {}", f1.pts, f0.pts);
+    assert!(
+        f1.pts.as_micros() > f0.pts.as_micros(),
+        "step_forward: {} <= {}",
+        f1.pts.as_micros(),
+        f0.pts.as_micros()
+    );
     p.step_forward();
     let f2 = frame(&mut p);
-    assert!(f2.pts > f1.pts, "step_forward 2: {} <= {}", f2.pts, f1.pts);
+    assert!(
+        f2.pts.as_micros() > f1.pts.as_micros(),
+        "step_forward 2: {} <= {}",
+        f2.pts.as_micros(),
+        f1.pts.as_micros()
+    );
     // Frame step backward.
     p.step_backward().unwrap();
     let fb = frame(&mut p);
-    assert!(fb.pts < f2.pts, "step_backward: {} >= {}", fb.pts, f2.pts);
+    assert!(
+        fb.pts.as_micros() < f2.pts.as_micros(),
+        "step_backward: {} >= {}",
+        fb.pts.as_micros(),
+        f2.pts.as_micros()
+    );
 
     // Switch audio track (5.1 AC3 -> stereo Opus) and subtitle track (ASS -> SRT -> Off).
     p.select(
@@ -635,10 +640,10 @@ fn controls_and_metadata() {
     let _ = frame(&mut p);
     p.set_subtitle_delay(SubtitleDelay::from_millis(200));
     // Jump to chapter 2 ("Finale", 4.0s) and play to EOF at 2.0x speed.
-    p.chapter(2).unwrap();
+    p.seek_to_chapter(2).unwrap();
     let chap_frame = frame(&mut p);
     assert!(
-        chap_frame.pts >= 3_900_000,
+        chap_frame.pts >= Timestamp::from_millis(3_900),
         "chapter 2 pts={}",
         chap_frame.pts
     );
@@ -647,7 +652,7 @@ fn controls_and_metadata() {
     let started = Instant::now();
     p.play();
     let deadline = Instant::now() + Duration::from_secs(4);
-    while !p.ended() {
+    while !p.is_ended() {
         p.prepare_frame(Default::default());
         while let Some(e) = p.event() {
             if let Event::Error(msg) = e {
@@ -710,7 +715,7 @@ fn speed_changes_drop_no_frames() {
         let start_t = Instant::now();
         let mut prev_dropped = 0u64;
         let deadline = Instant::now() + Duration::from_secs(12);
-        while !p.ended() && idx < speeds.len() {
+        while !p.is_ended() && idx < speeds.len() {
             let now = Instant::now();
             if now >= next_change {
                 eprintln!(
@@ -743,7 +748,7 @@ fn speed_changes_drop_no_frames() {
                         now.duration_since(start_t).as_secs_f64() * 1000.0,
                         p.stats().dropped,
                         p.stats().skipped_before_render,
-                        f.pts as f64 / 1e6,
+                        f.pts.as_micros() as f64 / 1e6,
                         p.position().as_secs_f64(),
                         p.speed(),
                         p.stats().audio_clock
@@ -796,8 +801,8 @@ fn speed_changes_drop_no_frames() {
         let mut next_click = start_t + Duration::from_millis(140);
         let mut replayed = false;
         let deadline = Instant::now() + Duration::from_secs(14);
-        while !p.ended() || !replayed {
-            if p.ended() {
+        while !p.is_ended() || !replayed {
+            if p.is_ended() {
                 replayed = true;
                 p.set_speed(2.0);
                 p.play();
@@ -866,10 +871,7 @@ fn speed_changes_drop_no_frames() {
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn step_backward_mid_frame_and_extreme_refresh() {
-    let mut p = Player::builder("../../fixtures/main10.mkv")
-        .audio(false)
-        .open()
-        .unwrap();
+    let mut p = silent(MAIN);
     // Clearing nonexistent external subtitles should be a no-op.
     p.clear_external_subtitles();
     // Extreme refresh duration must never panic in Predictor or prepare_frame.
@@ -880,7 +882,7 @@ fn step_backward_mid_frame_and_extreme_refresh() {
     p.seek(Duration::from_secs(1)).unwrap();
     p.play();
     let mut current = frame(&mut p);
-    while current.pts < 1_200_000 {
+    while current.pts.as_micros() < 1_200_000 {
         current = frame(&mut p);
     }
     // Wait past the middle of the current frame, then step backward while playing.
@@ -888,32 +890,26 @@ fn step_backward_mid_frame_and_extreme_refresh() {
     p.step_backward().unwrap();
     let prev = frame(&mut p);
     assert!(
-        prev.pts < current.pts,
+        prev.pts.as_micros() < current.pts.as_micros(),
         "step_backward while mid-frame must step backward: {} >= {}",
-        prev.pts,
-        current.pts
+        prev.pts.as_micros(),
+        current.pts.as_micros()
     );
     // Repeated step_backward from paused state must continue moving backward.
     p.step_backward().unwrap();
     let prev2 = frame(&mut p);
     assert!(
-        prev2.pts < prev.pts,
+        prev2.pts.as_micros() < prev.pts.as_micros(),
         "second step_backward must step backward: {} >= {}",
-        prev2.pts,
-        prev.pts
+        prev2.pts.as_micros(),
+        prev.pts.as_micros()
     );
 }
 
 #[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn subtitle_style_and_bounds_on_srt_and_ass() {
-    let srt_path =
-        std::env::temp_dir().join(format!("videox-sub-style-{}.srt", std::process::id()));
-    std::fs::write(
-        &srt_path,
-        "1\n00:00:00,000 --> 00:00:05,000\nHello draggable subtitles\n",
-    )
-    .unwrap();
+    let srt_path = temp_subtitles("style", "Hello draggable subtitles");
 
     // 1. ASS track in main10.mkv must ignore SubtitleStyle overrides.
     let mut ass_default = Player::builder("../../fixtures/main10.mkv")
@@ -946,10 +942,7 @@ fn subtitle_style_and_bounds_on_srt_and_ass() {
     }
 
     // 2. Plain text SRT sidecar respects builder style, position, CenterAt, bounds, and reset.
-    let mut p = Player::builder("../../fixtures/main10.mkv")
-        .audio(false)
-        .open()
-        .unwrap();
+    let mut p = silent(MAIN);
     p.set_external_subtitles(&srt_path).unwrap();
     p.seek(Duration::from_secs(1)).unwrap();
     let f_default = frame(&mut p);
@@ -1024,4 +1017,159 @@ fn subtitle_style_and_bounds_on_srt_and_ass() {
     assert_eq!(f_none.subtitle_bounds, None);
 
     let _ = std::fs::remove_file(&srt_path);
+}
+
+/// Poll a paused player until it is idle, returning the last new frame.
+fn settle(p: &mut Player) -> Option<Frame> {
+    let mut last = None;
+    let mut quiet = Instant::now();
+    while quiet.elapsed() < QUIET {
+        if let Some((_, f)) = p.prepare_frame(Default::default()) {
+            last = Some(f);
+            quiet = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    last
+}
+
+fn ends(p: &mut Player) -> usize {
+    std::iter::from_fn(|| p.event())
+        .filter(|e| matches!(e, Event::Ended))
+        .count()
+}
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn seeking_to_the_end_shows_the_last_picture() {
+    let mut p = silent(SMALL);
+    p.select_subtitle(None).unwrap();
+    frame(&mut p);
+    let duration = p.duration().unwrap();
+    p.seek(duration).unwrap();
+    let last = settle(&mut p).expect("a picture at the end");
+    let gap = duration.as_micros() as i64 - last.pts.as_micros();
+    assert!(
+        (0..100_000).contains(&gap),
+        "{:?} at {duration:?}",
+        last.pts
+    );
+    // The playhead stays where the host put it, and playback is over.
+    assert_eq!(p.position(), Timestamp::from(duration));
+    assert!(p.is_ended() && !p.is_playing());
+    assert_eq!(ends(&mut p), 1);
+    // Changing how the last picture looks does not end playback again.
+    p.set_output_size(Some((320, 180))).unwrap();
+    let resized = settle(&mut p).expect("a redraw at the end");
+    assert_eq!((resized.pts, resized.width), (last.pts, 320));
+    assert!(p.is_ended());
+    assert_eq!(ends(&mut p), 0);
+    p.play();
+    assert_eq!(frame(&mut p).pts, Timestamp::ZERO);
+}
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn paused_track_changes_keep_the_picture() {
+    let mut p = silent(SMALL);
+    let subtitle = p.selection().subtitle;
+    for i in 0..6 {
+        p.seek(Duration::from_millis(500 + 300 * i)).unwrap();
+        p.play();
+        let shown = frame(&mut p);
+        // Pause somewhere inside the picture.
+        std::thread::sleep(Duration::from_millis(20));
+        p.pause();
+        let track = subtitle.filter(|_| p.selection().subtitle.is_none());
+        p.select_subtitle(track).unwrap();
+        assert_eq!(frame(&mut p).pts, shown.pts);
+    }
+}
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn paused_pictures_follow_the_render_settings() {
+    let mut p = silent(SMALL);
+    p.seek(Duration::from_secs(1)).unwrap();
+    let before = settle(&mut p).unwrap();
+    assert_ne!(before.width, 320);
+    // Only the latest of a burst of changes has to be drawn.
+    for width in (300..=320).rev().step_by(2).chain([320]) {
+        p.set_output_size(Some((width, 180))).unwrap();
+        p.prepare_frame(Default::default());
+    }
+    let resized = settle(&mut p).expect("a redraw at the new size");
+    assert_eq!((resized.width, resized.height), (320, 180));
+    assert_eq!(resized.pts, before.pts);
+    let subtitled = rgba(resized);
+    p.set_subtitle_delay(Duration::from_secs(5));
+    let delayed = settle(&mut p).expect("a redraw without the delayed cue");
+    assert_eq!(delayed.pts, before.pts);
+    assert!(rgba(delayed) != subtitled);
+    // Nothing changed, so there is nothing to draw.
+    p.set_subtitle_delay(Duration::from_secs(5));
+    p.set_output_size(Some((320, 180))).unwrap();
+    assert!(settle(&mut p).is_none());
+    assert!(!p.is_playing());
+}
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn cues_survive_seeking_at_a_high_bitrate() {
+    // The 30 seconds before the target hold more than the 64 MiB that the
+    // player is willing to scan, so it has to favor the cues nearest to it.
+    let mut p = silent("../../fixtures/high-bitrate.mkv");
+    p.seek(Duration::from_millis(8_500)).unwrap();
+    let f = frame(&mut p);
+    assert!(f.subtitle_bounds.is_some(), "cue missing at {:?}", f.pts);
+}
+
+#[test]
+#[ignore = "requires an active audio output and `cargo xtask fixtures`"]
+fn audio_after_the_last_picture_plays_out() {
+    let mut p = Player::open("../../fixtures/audio-tail.mkv").unwrap();
+    p.set_volume(0.0);
+    p.play();
+    let start = Instant::now();
+    while !p.is_ended() {
+        p.prepare_frame(Default::default());
+        assert!(start.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if p.stats().audio_clock_frames == 0 {
+        eprintln!("skipped, no audio output");
+        return;
+    }
+    let position = p.position().as_secs_f64();
+    assert!((1.9..2.3).contains(&position), "ended at {position}");
+}
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn external_subtitles_survive_seeks_and_reload() {
+    let path = temp_subtitles("reload", "First version");
+    let mut p = silent(SMALL);
+    p.set_external_subtitles(&path).unwrap();
+    p.seek(Duration::from_secs(1)).unwrap();
+    let first = frame(&mut p).subtitle_bounds.expect("cue");
+    p.seek(Duration::from_secs(3)).unwrap();
+    assert_eq!(frame(&mut p).subtitle_bounds, Some(first));
+    // Setting the same path again picks up a changed file.
+    std::fs::write(&path, cue("A second and much longer version")).unwrap();
+    p.set_external_subtitles(&path).unwrap();
+    let second = frame(&mut p).subtitle_bounds.expect("reloaded cue");
+    assert!(second.width > first.width, "{second:?} vs {first:?}");
+    std::fs::remove_file(&path).unwrap();
+}
+
+fn cue(text: &str) -> String {
+    format!("1\n00:00:00,000 --> 00:00:05,000\n{text}\n")
+}
+
+fn temp_subtitles(name: &str, text: &str) -> PathBuf {
+    // A colon must not make FFmpeg mistake the path for a URL.
+    let name = format!("videox:{name}-{}.srt", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, cue(text)).unwrap();
+    path
 }

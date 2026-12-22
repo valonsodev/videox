@@ -12,7 +12,7 @@ static int tone_map(Decoder *d, AVFrame **frame) {
         AVFilterGraph *g = d->graph = avfilter_graph_alloc();
         if (!g)
             return AVERROR(ENOMEM);
-        g->nb_threads = 4;
+        g->nb_threads = FFMAX(d->threads, 1);
         char options[256];
         snprintf(options, sizeof(options),
                  "video_size=%dx%d:pix_fmt=%d:time_base=1/1000000:pixel_aspect=1/1"

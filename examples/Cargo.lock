@@ -4582,6 +4582,7 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal 0.3.2",
  "pkg-config",
+ "videox-core",
  "windows",
 ]
 
