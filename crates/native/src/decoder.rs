@@ -210,6 +210,9 @@ pub struct Frame {
     pub upload_bytes: u64,
     /// Pixel bytes downloaded from hardware memory for this frame.
     pub download_bytes: u64,
+    /// Normalized bounding box of rendered text subtitles in coded frame
+    /// orientation, or `None` when this frame shows no text subtitles.
+    pub subtitle_bounds: Option<crate::SubtitleBounds>,
 }
 
 /// Media kind fixed when a `Codec` is opened, selecting the native output mode.
@@ -481,6 +484,7 @@ impl Codec {
             mask_bytes: 0,
             upload_bytes: 0,
             download_bytes: 0,
+            subtitle_bounds: None,
         };
         if let Some(gpu) = &self.gpu {
             let mut slot = gpu
@@ -530,6 +534,7 @@ impl Codec {
                 out.pass_ns = o.pass_ns;
                 out.mask_bytes = o.mask_bytes;
                 out.upload_bytes = o.upload_bytes;
+                out.subtitle_bounds = self.subtitle_bounds();
                 return Ok(out);
             }
             // On failure `slot` drops here (freeing any native allocation)
@@ -568,7 +573,25 @@ impl Codec {
         out.download_bytes = o.download_bytes;
         out.upload_bytes = len as u64;
         out.pixels = Pixels::Rgba(rgba);
+        out.subtitle_bounds = if turns == 0 {
+            self.subtitle_bounds()
+        } else {
+            None
+        };
         Ok(out)
+    }
+
+    fn subtitle_bounds(&mut self) -> Option<crate::SubtitleBounds> {
+        let mut out = [0f64; 4];
+        // SAFETY: `self.raw` is borrowed exclusively and `out` has the four
+        // doubles `video_sub_bounds` writes.
+        let found = unsafe { ffi::video_sub_bounds(self.raw.as_ptr(), out.as_mut_ptr()) };
+        (found != 0).then(|| crate::SubtitleBounds {
+            x: out[0] as f32,
+            y: out[1] as f32,
+            width: out[2] as f32,
+            height: out[3] as f32,
+        })
     }
 }
 
@@ -628,64 +651,99 @@ impl VideoDecoder {
         };
         Ok(())
     }
-    /// Restyle this decoder's text subtitles for later pictures, or restore
-    /// the track's own style with `None`. Returns whether the track took it:
-    /// ASS, SSA and picture subtitles keep their look, and so does a decoder
-    /// without subtitles.
+    /// Restyle this decoder's plain text subtitles for later pictures, or
+    /// restore the track's own style with `None`. Returns whether the track
+    /// accepted the override: ASS, SSA and picture subtitles keep their own
+    /// look, and so does a decoder without subtitles.
     pub fn set_subtitle_style(&mut self, style: Option<&crate::SubtitleStyle>) -> bool {
         let font = style
             .and_then(|s| s.font.as_deref())
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
             .and_then(|f| std::ffi::CString::new(f).ok());
         let raw = match style {
-            Some(s) => ffi::SubStyle {
-                scale: f64::from(s.scale),
-                text: s.text,
-                outline: s.edge_color,
-                back: s.background,
-                edge: match s.edge {
-                    crate::SubtitleEdge::None => 0,
-                    crate::SubtitleEdge::Outline => 1,
-                    crate::SubtitleEdge::Shadow => 2,
-                },
-                bottom: s.bottom.map_or(-1.0, f64::from),
-                font: font.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
-                enabled: 1,
-                edge_width: f64::from(s.edge_width.max(0.0)),
-                bold: c_int::from(s.bold),
-                align: match s.align {
-                    crate::SubtitleAlign::Left => 0,
-                    crate::SubtitleAlign::Center => 1,
-                    crate::SubtitleAlign::Right => 2,
-                },
-                center: s.center.map_or(-1.0, |c| f64::from(c.clamp(0.0, 1.0))),
-            },
+            Some(s) => {
+                let scale = if s.scale.is_finite() {
+                    s.scale.clamp(0.25, 4.0)
+                } else {
+                    1.0
+                };
+                let edge_width = if s.edge_width.is_finite() {
+                    s.edge_width.clamp(0.0, 0.05)
+                } else {
+                    0.005
+                };
+                let (v_anchor, v_margin) = match s.position {
+                    None => (0, 0.0),
+                    Some(crate::SubtitlePosition::Bottom(m)) => (
+                        1,
+                        if m.is_finite() {
+                            f64::from(m.clamp(0.0, 1.0))
+                        } else {
+                            0.0
+                        },
+                    ),
+                    Some(crate::SubtitlePosition::Top(m)) => (
+                        2,
+                        if m.is_finite() {
+                            f64::from(m.clamp(0.0, 1.0))
+                        } else {
+                            0.0
+                        },
+                    ),
+                };
+                let (align, center) = match s.align {
+                    crate::SubtitleAlign::Left => (0, 0.5),
+                    crate::SubtitleAlign::Center => (1, 0.5),
+                    crate::SubtitleAlign::Right => (2, 0.5),
+                    crate::SubtitleAlign::CenterAt(c) => (
+                        3,
+                        if c.is_finite() {
+                            f64::from(c.clamp(0.1, 0.9))
+                        } else {
+                            0.5
+                        },
+                    ),
+                };
+                ffi::SubStyle {
+                    scale: f64::from(scale),
+                    text: s.text.to_rgba_u32(),
+                    outline: s.edge_color.to_rgba_u32(),
+                    back: s.background.to_rgba_u32(),
+                    edge: match s.edge {
+                        crate::SubtitleEdge::None => 0,
+                        crate::SubtitleEdge::Outline => 1,
+                        crate::SubtitleEdge::Shadow => 2,
+                    },
+                    v_anchor,
+                    v_margin,
+                    font: font.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+                    enabled: 1,
+                    edge_width: f64::from(edge_width),
+                    bold: c_int::from(s.bold),
+                    align,
+                    center,
+                }
+            }
             None => ffi::SubStyle {
                 scale: 1.0,
                 text: 0,
                 outline: 0,
                 back: 0,
                 edge: 0,
-                bottom: -1.0,
+                v_anchor: 0,
+                v_margin: 0.0,
                 font: std::ptr::null(),
                 enabled: 0,
                 edge_width: 0.0,
                 bold: 0,
                 align: 1,
-                center: -1.0,
+                center: 0.5,
             },
         };
         // SAFETY: `self.codec.raw` is borrowed exclusively, and `raw` with the
         // font string it points to outlives the call, which copies what it keeps.
         unsafe { ffi::video_sub_style(self.codec.raw.as_ptr(), &raw) != 0 }
-    }
-    /// Where text subtitles were drawn on the last rendered picture, as `[x, y,
-    /// width, height]` fractions of the output, or `None` when it had no text.
-    pub fn subtitle_bounds(&mut self) -> Option<[f32; 4]> {
-        let mut out = [0f64; 4];
-        // SAFETY: `self.codec.raw` is borrowed exclusively and `out` has the four
-        // doubles `video_sub_bounds` writes.
-        let found = unsafe { ffi::video_sub_bounds(self.codec.raw.as_ptr(), out.as_mut_ptr()) };
-        (found != 0).then(|| out.map(|v| v as f32))
     }
     /// Receive the next picture's presentation time in microseconds. Render it
     /// before calling `receive` again.

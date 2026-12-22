@@ -218,11 +218,8 @@ typedef struct {
     ASS_Track *track;
     Bitmap *bitmaps;
     int visible, sub_width, sub_height, rotation;
-    // The text track's own style values, kept so a restyle can be undone.
-    ASS_Style *sub_base;
-    int sub_base_n;
     // Where libass drew text last, in output pixels, and the output's size then.
-    int sub_box[4], sub_box_valid, sub_box_w, sub_box_h;
+    int sub_box[4], sub_box_valid, sub_box_dirty, sub_box_w, sub_box_h;
 #ifdef VIDEO_PL
     pl_renderer rr;
     pl_tex planes[4];
@@ -361,6 +358,8 @@ void video_decoder_flush(Decoder *d, int flush_subs) {
     av_frame_unref(d->download);
     av_frame_unref(d->mapped);
     d->preroll_pos = 0;
+    d->sub_box_valid = 0;
+    d->sub_box_dirty = 1;
     if (flush_subs) {
         while (d->bitmaps)
             discard_bitmap(&d->bitmaps);
@@ -378,37 +377,22 @@ void video_decoder_flush(Decoder *d, int flush_subs) {
         d->swr_rate = 0;
     }
 }
-static char *copy_str(const char *s) {
-    size_t n = strlen(s) + 1;
-    char *c = malloc(n);
-    if (c)
-        memcpy(c, s, n);
-    return c;
-}
-
-static void free_sub_base(Decoder *d) {
-    for (int i = 0; i < d->sub_base_n; i++)
-        free(d->sub_base[i].FontName);
-    free(d->sub_base);
-    d->sub_base = NULL;
-    d->sub_base_n = 0;
-}
-
 typedef struct {
-    double scale;                  // font size, 1 for the track's own
-    uint32_t text, outline, back;  // 0xRRGGBBAA, AA the opacity
-    int edge;                      // 0 none, 1 outline, 2 drop shadow
-    double bottom;                 // bottom margin as a fraction of the height, < 0 for the track's own
-    const char *font;              // NULL or empty for the track's own
-    int enabled;                   // 0 restores the track's own style
-    double edge_width;             // outline width or shadow depth, as a fraction of the height
-    int bold;
-    int align;                     // 0 left, 1 centre, 2 right
-    double center;                 // centre of each line across the width, as a fraction; < 0 to align instead
+    double scale;                 // font size multiplier (0.25..4.0)
+    uint32_t text, outline, back; // 0xRRGGBBAA, AA the opacity
+    int edge;                     // 0 none, 1 outline, 2 drop shadow
+    int v_anchor;                 // 0 track default, 1 bottom, 2 top
+    double v_margin;              // 0..1 fraction of height
+    const char *font;             // NULL or empty to keep the track's own
+    int enabled;                  // 0 disables overrides
+    double edge_width;            // 0..0.05 fraction of height
+    int bold;                     // 0 or 1
+    int align;                    // 0 left, 1 center, 2 right, 3 center_at
+    double center;                // 0.1..0.9 fraction of width when align == 3
 } SubStyle;
 
-// Where libass last drew text, as fractions of the output's width and height. Returns 0 when no
-// text was on the last picture.
+// Where libass last drew text, as fractions of the output's width and height.
+// Returns 0 when no text was on the last picture.
 int video_sub_bounds(Decoder *d, double *out) {
     if (!d || !d->sub_box_valid || d->sub_box_w <= 0 || d->sub_box_h <= 0)
         return 0;
@@ -421,93 +405,83 @@ int video_sub_bounds(Decoder *d, double *out) {
 
 static uint32_t ass_color(uint32_t rgba) { return (rgba & 0xFFFFFF00u) | (255 - (rgba & 0xFF)); }
 
-// Restyles text subtitles (SRT, WebVTT and the like, which FFmpeg turns into a
-// plain ASS style). ASS and SSA tracks keep their author's styles, and
-// picture subtitles are unchanged. Returns 1 when the track was restyled.
+// Restyles plain text subtitles (SRT, WebVTT and similar) through libass's
+// renderer-level style override API, leaving ASS/SSA tracks and picture
+// subtitles untouched. Returns 1 when the track accepts restyling.
 int video_sub_style(Decoder *d, const SubStyle *st) {
-    if (!d || !d->track || !d->subtitle)
+    if (!d || !d->renderer || !d->track || !d->subtitle)
         return 0;
     enum AVCodecID id = d->subtitle->codec_id;
-    if (id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA ||
-        (d->subtitle->codec_descriptor && !(d->subtitle->codec_descriptor->props & AV_CODEC_PROP_TEXT_SUB)))
+    if (id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA || !d->subtitle->codec_descriptor ||
+        !(d->subtitle->codec_descriptor->props & AV_CODEC_PROP_TEXT_SUB))
         return 0;
+    if (!st || !st->enabled) {
+        ass_set_font_scale(d->renderer, 1.0);
+        ass_set_selective_style_override_enabled(d->renderer, ASS_OVERRIDE_DEFAULT);
+        d->sub_box_dirty = 1;
+#ifdef VIDEO_PL
+        d->overlay_dirty = true;
+#endif
+        return 1;
+    }
+    ass_set_font_scale(d->renderer, st->scale);
     ASS_Track *t = d->track;
-    if (!d->sub_base && t->n_styles > 0) {
-        d->sub_base = calloc(t->n_styles, sizeof(ASS_Style));
-        if (!d->sub_base)
-            return 0;
-        for (int i = 0; i < t->n_styles; i++) {
-            d->sub_base[i] = t->styles[i];
-            d->sub_base[i].Name = NULL;
-            d->sub_base[i].FontName = copy_str(t->styles[i].FontName ? t->styles[i].FontName : "");
-        }
-        d->sub_base_n = t->n_styles;
-    }
+    const ASS_Style *base = t->n_styles > 0 ? &t->styles[0] : NULL;
+    int play_x = t->PlayResX > 0 ? t->PlayResX : 384;
     int play_y = t->PlayResY > 0 ? t->PlayResY : 288;
-    for (int i = 0; i < t->n_styles && i < d->sub_base_n; i++) {
-        ASS_Style *s = &t->styles[i];
-        const ASS_Style *b = &d->sub_base[i];
-        const char *font = st->enabled && st->font && *st->font ? st->font : b->FontName;
-        char *name = copy_str(font ? font : "");
-        if (name) {
-            free(s->FontName);
-            s->FontName = name;
+    ASS_Style ov = {0};
+    ov.Name = "";
+    ov.FontName = (st->font && *st->font) ? (char *)st->font : "";
+    ov.ScaleX = 1.0;
+    ov.ScaleY = 1.0;
+    ov.PrimaryColour = ass_color(st->text);
+    ov.SecondaryColour = ov.PrimaryColour;
+    ov.OutlineColour = ass_color(st->outline);
+    ov.BackColour = ass_color(st->back);
+    int boxed = (st->back & 0xFF) != 0;
+    // Style 4 draws one box in BackColour behind the cue and uses Outline to pad it.
+    ov.BorderStyle = boxed ? 4 : 1;
+    // libass scales selective override Outline/Shadow from a 288-line reference height.
+    double edge = 288.0 * st->edge_width;
+    if (boxed) {
+        if (st->edge == 1) {
+            ov.Outline = edge;
+        } else {
+            ov.Outline = edge > 0 ? edge : 288.0 * 0.004;
+            // Fully transparent outline pads the box without double-blending around letters.
+            ov.OutlineColour = 0x000000FFu;
         }
-        if (!st->enabled) {
-            s->FontSize = b->FontSize;
-            s->PrimaryColour = b->PrimaryColour;
-            s->OutlineColour = b->OutlineColour;
-            s->BackColour = b->BackColour;
-            s->BorderStyle = b->BorderStyle;
-            s->Outline = b->Outline;
-            s->Shadow = b->Shadow;
-            s->MarginV = b->MarginV;
-            s->Bold = b->Bold;
-            s->Alignment = b->Alignment;
-            s->MarginL = b->MarginL;
-            s->MarginR = b->MarginR;
-            continue;
-        }
-        s->FontSize = b->FontSize * (st->scale > 0 ? st->scale : 1);
-        s->PrimaryColour = ass_color(st->text);
-        s->OutlineColour = ass_color(st->outline);
-        s->BackColour = ass_color(st->back);
-        int boxed = (st->back & 0xFF) != 0;
-        // Style 4 draws a box in BackColour behind the text and keeps its outline.
-        s->BorderStyle = boxed ? 4 : 1;
-        double edge = play_y * st->edge_width;
-        // In a box the outline width pads the box, so keep some even without an outline.
-        s->Outline = st->edge == 1 ? edge : boxed ? (edge > 0 ? edge : play_y * 0.004) : 0;
-        if (boxed && st->edge != 1)
-            s->OutlineColour = s->BackColour;
-        s->Shadow = st->edge == 2 && !boxed ? edge : 0;
-        if (st->edge == 2 && !boxed)
-            s->BackColour = ass_color(st->outline);
-        s->Bold = st->bold ? -1 : 0;
-        // libass's own alignment flags: HALIGN 1, 2 and 3 are left, centre and right along the
-        // bottom (VALIGN_SUB is 0).
-        s->Alignment = 1 + (st->align < 0 ? 1 : st->align > 2 ? 2 : st->align);
-        s->MarginL = b->MarginL;
-        s->MarginR = b->MarginR;
-        if (st->center >= 0) {
-            // Plain styles have no free x position, but a centred line sits midway between the
-            // margins, so uneven margins put its centre anywhere.
-            int play_x = t->PlayResX > 0 ? t->PlayResX : 384;
-            double c = (st->center > 1 ? 1 : st->center) * play_x;
-            s->Alignment = 2;
-            s->MarginL = c > play_x / 2.0 ? (int)(2 * c - play_x + 0.5) : 0;
-            s->MarginR = c < play_x / 2.0 ? (int)(play_x - 2 * c + 0.5) : 0;
-        }
-        s->MarginV = st->bottom >= 0 ? (int)(play_y * st->bottom + 0.5) : b->MarginV;
-        if (st->bottom > 0.5) {
-            // In the top half the text hangs from its top edge, where one line would start, so
-            // more lines grow down into the picture rather than up out of it.
-            // libass keeps alignment as flags, not ASS numpad digits: 4 is VALIGN_TOP.
-            s->Alignment |= 4;
-            double top = play_y * (1 - st->bottom) - s->FontSize;
-            s->MarginV = top > 0 ? (int)(top + 0.5) : 0;
-        }
+        ov.Shadow = 0;
+    } else {
+        ov.Outline = st->edge == 1 ? edge : 0;
+        ov.Shadow = st->edge == 2 ? edge : 0;
+        if (st->edge == 2)
+            ov.BackColour = ass_color(st->outline);
     }
+    ov.Bold = st->bold ? 1 : 0;
+    int halign = st->align == 0 ? HALIGN_LEFT : st->align == 2 ? HALIGN_RIGHT : HALIGN_CENTER;
+    int valign = st->v_anchor == 2 ? VALIGN_TOP : VALIGN_SUB;
+    ov.Alignment = valign | halign;
+    ov.MarginL = base ? base->MarginL : 10;
+    ov.MarginR = base ? base->MarginR : 10;
+    ov.MarginV = base ? base->MarginV : 10;
+    int bits = ASS_OVERRIDE_BIT_COLORS | ASS_OVERRIDE_BIT_BORDER | ASS_OVERRIDE_BIT_ATTRIBUTES |
+               ASS_OVERRIDE_BIT_ALIGNMENT;
+    if (st->font && *st->font)
+        bits |= ASS_OVERRIDE_BIT_FONT_NAME;
+    if (st->align == 3) {
+        double c = st->center;
+        ov.MarginL = c > 0.5 ? (int)((2.0 * c - 1.0) * play_x + 0.5) : 0;
+        ov.MarginR = c < 0.5 ? (int)((1.0 - 2.0 * c) * play_x + 0.5) : 0;
+        bits |= ASS_OVERRIDE_BIT_MARGINS;
+    }
+    if (st->v_anchor == 1 || st->v_anchor == 2) {
+        ov.MarginV = (int)(play_y * st->v_margin + 0.5);
+        bits |= ASS_OVERRIDE_BIT_MARGINS;
+    }
+    ass_set_selective_style_override(d->renderer, &ov);
+    ass_set_selective_style_override_enabled(d->renderer, bits);
+    d->sub_box_dirty = 1;
 #ifdef VIDEO_PL
     d->overlay_dirty = true;
 #endif
@@ -540,7 +514,6 @@ void video_decoder_free(Decoder *d) {
     swr_free(&d->swr);
     av_channel_layout_uninit(&d->swr_layout);
     sws_freeContext(d->sws);
-    free_sub_base(d);
     if (d->track)
         ass_free_track(d->track);
     if (d->renderer)
@@ -611,6 +584,7 @@ Decoder *video_decoder(Source *s, int stream, int sub, Device *device, int rate,
         if (d->subtitle->subtitle_header)
             ass_process_codec_private(d->track, (char *)d->subtitle->subtitle_header,
                                       d->subtitle->subtitle_header_size);
+        d->sub_box_dirty = 1;
     }
     return d;
 fail:
@@ -782,33 +756,50 @@ int video_audio(Decoder *d, float *samples, int capacity) {
 }
 
 static ASS_Image *subtitles(Decoder *d, Output *o, int *changed, int64_t now) {
-    if (!d->renderer)
+    if (!d->renderer) {
+        d->sub_box_valid = 0;
         return NULL;
+    }
     ass_set_frame_size(d->renderer, o->width, o->height);
     ass_set_storage_size(d->renderer, d->frame->width, d->frame->height);
     ASS_Image *images = ass_render_frame(d->renderer, d->track, now / 1000, changed);
-    int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
-    for (ASS_Image *m = images; m; m = m->next) {
-        if (m->w <= 0 || m->h <= 0)
-            continue;
-        x0 = m->dst_x < x0 ? m->dst_x : x0;
-        y0 = m->dst_y < y0 ? m->dst_y : y0;
-        x1 = m->dst_x + m->w > x1 ? m->dst_x + m->w : x1;
-        y1 = m->dst_y + m->h > y1 ? m->dst_y + m->h : y1;
-    }
-    d->sub_box_valid = x1 > x0 && y1 > y0;
-    if (d->sub_box_valid) {
-        d->sub_box[0] = x0;
-        d->sub_box[1] = y0;
-        d->sub_box[2] = x1 - x0;
-        d->sub_box[3] = y1 - y0;
-        d->sub_box_w = o->width;
-        d->sub_box_h = o->height;
-    }
     if (o->width != d->sub_width || o->height != d->sub_height) {
         *changed = 2;
         d->sub_width = o->width;
         d->sub_height = o->height;
+    }
+    if (*changed || d->sub_box_dirty || (!images && d->sub_box_valid)) {
+        d->sub_box_dirty = 0;
+        int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+        for (ASS_Image *m = images; m; m = m->next) {
+            if (m->w <= 0 || m->h <= 0)
+                continue;
+            if (m->dst_x < x0)
+                x0 = m->dst_x;
+            if (m->dst_y < y0)
+                y0 = m->dst_y;
+            if (m->dst_x + m->w > x1)
+                x1 = m->dst_x + m->w;
+            if (m->dst_y + m->h > y1)
+                y1 = m->dst_y + m->h;
+        }
+        if (x0 < 0)
+            x0 = 0;
+        if (y0 < 0)
+            y0 = 0;
+        if (x1 > o->width)
+            x1 = o->width;
+        if (y1 > o->height)
+            y1 = o->height;
+        d->sub_box_valid = x1 > x0 && y1 > y0 && o->width > 0 && o->height > 0;
+        if (d->sub_box_valid) {
+            d->sub_box[0] = x0;
+            d->sub_box[1] = y0;
+            d->sub_box[2] = x1 - x0;
+            d->sub_box[3] = y1 - y0;
+            d->sub_box_w = o->width;
+            d->sub_box_h = o->height;
+        }
     }
     while (d->bitmaps && d->bitmaps->end <= now) {
         discard_bitmap(&d->bitmaps);

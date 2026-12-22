@@ -903,3 +903,125 @@ fn step_backward_mid_frame_and_extreme_refresh() {
         prev.pts
     );
 }
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn subtitle_style_and_bounds_on_srt_and_ass() {
+    let srt_path =
+        std::env::temp_dir().join(format!("videox-sub-style-{}.srt", std::process::id()));
+    std::fs::write(
+        &srt_path,
+        "1\n00:00:00,000 --> 00:00:05,000\nHello draggable subtitles\n",
+    )
+    .unwrap();
+
+    // 1. ASS track in main10.mkv must ignore SubtitleStyle overrides.
+    let mut ass_default = Player::builder("../../fixtures/main10.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
+    ass_default.seek(Duration::from_secs(2)).unwrap();
+    let f_ass_plain = frame(&mut ass_default);
+
+    let big_top_left = SubtitleStyle::default()
+        .with_scale(2.0)
+        .with_text(SubtitleColor::rgb(255, 225, 75))
+        .with_edge(SubtitleEdge::Outline)
+        .with_edge_width(0.01)
+        .with_background(SubtitleColor::rgba(0, 0, 0, 128))
+        .with_position(Some(SubtitlePosition::Top(0.08)))
+        .with_align(SubtitleAlign::CenterAt(0.25))
+        .with_bold(true);
+
+    let mut ass_styled = Player::builder("../../fixtures/main10.mkv")
+        .audio(false)
+        .subtitle_style(big_top_left.clone())
+        .open()
+        .unwrap();
+    assert_eq!(ass_styled.subtitle_style(), Some(big_top_left.clone()));
+    ass_styled.seek(Duration::from_secs(2)).unwrap();
+    let f_ass_styled = frame(&mut ass_styled);
+    if let (Pixels::Rgba(a), Pixels::Rgba(b)) = (&f_ass_plain.pixels, &f_ass_styled.pixels) {
+        assert_eq!(a, b, "ASS tracks must keep their author's styles");
+    }
+
+    // 2. Plain text SRT sidecar respects builder style, position, CenterAt, bounds, and reset.
+    let mut p = Player::builder("../../fixtures/main10.mkv")
+        .audio(false)
+        .open()
+        .unwrap();
+    p.set_external_subtitles(&srt_path).unwrap();
+    p.seek(Duration::from_secs(1)).unwrap();
+    let f_default = frame(&mut p);
+    let b_default = f_default
+        .subtitle_bounds
+        .expect("SRT frame should report subtitle bounds");
+    assert!(
+        b_default.y > 0.7,
+        "default SRT sits near bottom: {b_default:?}"
+    );
+    assert!(
+        (0.0..=1.0).contains(&b_default.x)
+            && (0.0..=1.0).contains(&b_default.y)
+            && b_default.x + b_default.width <= 1.0001
+            && b_default.y + b_default.height <= 1.0001,
+        "bounds must be normalized: {b_default:?}"
+    );
+
+    // Apply top-left CenterAt + scaled style.
+    p.set_subtitle_style(Some(big_top_left.clone()));
+    p.seek(Duration::from_secs(1)).unwrap();
+    let f_top_left = frame(&mut p);
+    let b_top_left = f_top_left
+        .subtitle_bounds
+        .expect("styled SRT should report bounds");
+    assert!(
+        b_top_left.y < 0.25,
+        "Top(0.08) should place cue near top: {b_top_left:?}"
+    );
+    let cx = b_top_left.x + b_top_left.width * 0.5;
+    assert!(
+        (cx - 0.25).abs() < 0.08,
+        "CenterAt(0.25) should centre cue near 0.25, got {cx} ({b_top_left:?})"
+    );
+    assert!(
+        b_top_left.height > b_default.height * 1.3,
+        "scale=2.0 should enlarge cue height: {b_top_left:?} vs {b_default:?}"
+    );
+
+    // Non-finite and extreme inputs must clamp safely without NaN bounds or zero-width collapse.
+    let wild = SubtitleStyle::default()
+        .with_scale(f32::INFINITY)
+        .with_edge_width(f32::NAN)
+        .with_position(Some(SubtitlePosition::Bottom(-5.0)))
+        .with_align(SubtitleAlign::CenterAt(0.0));
+    p.set_subtitle_style(Some(wild));
+    p.seek(Duration::from_secs(1)).unwrap();
+    let f_wild = frame(&mut p);
+    let b_wild = f_wild
+        .subtitle_bounds
+        .expect("clamped wild style should still render");
+    assert!(
+        b_wild.x.is_finite() && b_wild.y.is_finite() && b_wild.width > 0.0 && b_wild.height > 0.0,
+        "bounds must stay finite and non-empty: {b_wild:?}"
+    );
+
+    // Resetting to None restores original style and bounds.
+    p.set_subtitle_style(None);
+    assert_eq!(p.subtitle_style(), None);
+    p.seek(Duration::from_secs(1)).unwrap();
+    let f_reset = frame(&mut p);
+    assert_eq!(
+        f_reset.subtitle_bounds, f_default.subtitle_bounds,
+        "resetting to None must restore original bounds"
+    );
+
+    // Disabling subtitles clears subtitle_bounds on subsequent frames.
+    p.clear_external_subtitles();
+    p.select_subtitle(None).unwrap();
+    p.seek(Duration::from_secs(1)).unwrap();
+    let f_none = frame(&mut p);
+    assert_eq!(f_none.subtitle_bounds, None);
+
+    let _ = std::fs::remove_file(&srt_path);
+}
