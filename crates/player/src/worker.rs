@@ -63,27 +63,20 @@ pub(super) struct Control {
     pub skipped: AtomicU64,
     /// The viewer's text subtitle style, `None` for each track's own.
     pub style: std::sync::Mutex<Option<SubtitleStyle>>,
-    /// Bumped on every style change, so decoders restyle once.
+    /// Bumped on every style change so decoders apply overrides lazily.
+    /// Zero means no override has ever been configured (zero-cost default path).
     pub style_version: AtomicU64,
-    /// Where text subtitles sit on the newest rendered picture, packed by
-    /// [`pack_bounds`], or 0 for none.
-    pub sub_bounds: AtomicU64,
 }
 
-/// Four fractions in 16 bits each, with the lowest bit of the width forced on
-/// so a box never packs to 0, which means none.
-pub(super) fn pack_bounds(bounds: Option<[f32; 4]>) -> u64 {
-    let Some(b) = bounds else { return 0 };
-    let q = |v: f32| u64::from((v.clamp(0.0, 1.0) * 65535.0).round() as u16);
-    (q(b[0]) << 48) | (q(b[1]) << 32) | ((q(b[2]) | 1) << 16) | q(b[3])
-}
-
-pub(super) fn unpack_bounds(packed: u64) -> Option<[f32; 4]> {
-    if packed == 0 {
-        return None;
+impl Control {
+    pub(super) fn with_style(style: Option<SubtitleStyle>) -> Self {
+        let version = u64::from(style.is_some());
+        Self {
+            style: std::sync::Mutex::new(style),
+            style_version: AtomicU64::new(version),
+            ..Self::default()
+        }
     }
-    let f = |shift: u32| ((packed >> shift) & 0xFFFF) as f32 / 65535.0;
-    Some([f(48), f(32), f(16), f(0)])
 }
 
 // FFmpeg can reject a single damaged access unit and decode the next
@@ -227,6 +220,7 @@ struct CachedVideo {
     subtitle: i32,
     device: Option<Arc<Device>>,
     using_gpu: bool,
+    style_version: u64,
     decoder: VideoDecoder,
 }
 struct CachedAudio {
@@ -271,24 +265,12 @@ impl Job {
     fn video(
         &self,
         decoder: &mut VideoDecoder,
+        style_version: &mut u64,
         rx: Receiver<Input>,
         abort: &Receiver<()>,
     ) -> Result<()> {
         let mut errors = Recovery::default();
-        // A cached decoder may carry an older style, so restyle on entry.
-        let mut styled = None;
         loop {
-            let version = self.control.style_version.load(Ordering::Acquire);
-            if styled != Some(version) {
-                let style = self
-                    .control
-                    .style
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                decoder.set_subtitle_style(style.as_ref());
-                styled = Some(version);
-            }
             let packet = crossbeam_channel::select! {
                 recv(self.cancel)->_=>return Ok(()),
                 recv(abort)->_=>return Ok(()),
@@ -337,6 +319,17 @@ impl Job {
                         continue;
                     }
                 }
+                let version = self.control.style_version.load(Ordering::Acquire);
+                if *style_version != version {
+                    let style = self
+                        .control
+                        .style
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    decoder.set_subtitle_style(style.as_ref());
+                    *style_version = version;
+                }
                 let size = self.control.size.load(Ordering::Acquire);
                 let dims = (size != 0).then_some(((size >> 32) as u32, size as u32));
                 let frame = match decoder.render_at(
@@ -351,9 +344,6 @@ impl Job {
                     }
                 };
                 errors.0 = 0;
-                self.control
-                    .sub_bounds
-                    .store(pack_bounds(decoder.subtitle_bounds()), Ordering::Release);
                 crossbeam_channel::select! {
                     recv(self.cancel)->_=>return Ok(()),
                     recv(abort)->_=>return Ok(()),
@@ -606,7 +596,7 @@ impl Job {
         if self.external.is_some() {
             t.subtitle = -1
         }
-        let (mut decoder, using_gpu) = match cache.video.take() {
+        let (mut decoder, using_gpu, mut style_version) = match cache.video.take() {
             Some(mut cached)
                 if self.external.is_none()
                     && cached.video == t.video
@@ -614,7 +604,7 @@ impl Job {
                     && same_device(&cached.device, &self.device) =>
             {
                 cached.decoder.flush();
-                (cached.decoder, cached.using_gpu)
+                (cached.decoder, cached.using_gpu, cached.style_version)
             }
             _ => {
                 let mut open = |device: Option<Arc<Device>>| {
@@ -642,13 +632,13 @@ impl Job {
                     }
                 };
                 match open(self.device.clone()) {
-                    Ok(d) => (d, self.device.is_some()),
+                    Ok(d) => (d, self.device.is_some(), 0),
                     Err(e) if self.device.is_some() => {
                         let d = open(None).context("opening video decoder without GPU")?;
                         self.notify(Message::Warning(format!(
                             "video initialization failed with GPU, using software: {e}"
                         )));
-                        (d, false)
+                        (d, false, 0)
                     }
                     Err(e) => return Err(e),
                 }
@@ -667,6 +657,7 @@ impl Job {
                     subtitle: t.subtitle,
                     device: self.device.clone(),
                     using_gpu,
+                    style_version,
                     decoder,
                 });
                 return Ok(());
@@ -707,16 +698,18 @@ impl Job {
             drop(abort.lock().unwrap().take());
         };
         let (video_ok, audio_ok) = std::thread::scope(|scope| {
-            let vh = scope.spawn(|| match self.video(&mut decoder, vrx, &abort_rx) {
-                Ok(()) => true,
-                Err(e) => {
-                    self.notify(if using_gpu && !is_invalid_data(&e) {
-                        Message::RetrySoftware(format!("video: {e:#}"))
-                    } else {
-                        Message::Error(PlaybackError::Video(MediaError(e)))
-                    });
-                    trigger_abort();
-                    false
+            let vh = scope.spawn(|| {
+                match self.video(&mut decoder, &mut style_version, vrx, &abort_rx) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        self.notify(if using_gpu && !is_invalid_data(&e) {
+                            Message::RetrySoftware(format!("video: {e:#}"))
+                        } else {
+                            Message::Error(PlaybackError::Video(MediaError(e)))
+                        });
+                        trigger_abort();
+                        false
+                    }
                 }
             });
             let ah = if let Some(sound) = sound.as_mut() {
@@ -747,6 +740,7 @@ impl Job {
                 subtitle: t.subtitle,
                 device: self.device.clone(),
                 using_gpu,
+                style_version,
                 decoder,
             });
         }
@@ -910,20 +904,5 @@ mod tests {
         assert_eq!(rx.recv(), Some(999));
         drop(rx);
         assert_eq!(tx.send(1), Err(1));
-    }
-}
-
-#[cfg(test)]
-mod bounds_tests {
-    use super::{pack_bounds, unpack_bounds};
-
-    #[test]
-    fn packs_subtitle_bounds_and_none() {
-        assert_eq!(unpack_bounds(pack_bounds(None)), None);
-        let b = unpack_bounds(pack_bounds(Some([0.25, 0.8, 0.5, 0.1]))).unwrap();
-        for (got, want) in b.iter().zip([0.25, 0.8, 0.5, 0.1]) {
-            assert!((got - want).abs() < 1e-3, "{got} vs {want}");
-        }
-        assert!(unpack_bounds(pack_bounds(Some([0.0, 0.0, 0.0, 0.0]))).is_some());
     }
 }

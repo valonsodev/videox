@@ -41,10 +41,14 @@
 //! };
 //! ```
 //!
-//! Statistics and events can grow, so they cannot be built or matched exhaustively.
+//! Statistics, events, and subtitle styles can grow, so they cannot be built or matched exhaustively.
 //!
 //! ```compile_fail
 //! let _ = videox::PlaybackStats { frames: 0, ..Default::default() };
+//! ```
+//!
+//! ```compile_fail
+//! let _ = videox::SubtitleStyle { scale: 1.0, ..Default::default() };
 //! ```
 //!
 //! ```compile_fail
@@ -64,7 +68,9 @@
 
 pub use videox_native::{DecoderKind, Kind, MediaInfo, Source, SourceColor, Track};
 pub use videox_native::{Device, Frame as FrameLease, GpuFrame, Pixels};
-pub use videox_native::{SubtitleAlign, SubtitleEdge, SubtitleStyle};
+pub use videox_native::{
+    SubtitleAlign, SubtitleBounds, SubtitleColor, SubtitleEdge, SubtitlePosition, SubtitleStyle,
+};
 
 mod audio;
 mod error;
@@ -202,6 +208,7 @@ struct Config {
     audio: bool,
     wake: Wake,
     headers: Headers,
+    subtitle_style: Option<SubtitleStyle>,
 }
 
 /// Configures and opens a [`Player`]. Create with [`Player::builder`].
@@ -254,6 +261,13 @@ impl PlayerBuilder {
         self.config.headers = headers;
         self
     }
+    /// Viewer style overrides for plain text subtitles (SRT, WebVTT and
+    /// similar), applied from the first decoded frame. `None` (the default)
+    /// keeps each track's own style.
+    pub fn subtitle_style(mut self, style: impl Into<Option<SubtitleStyle>>) -> Self {
+        self.config.subtitle_style = style.into();
+        self
+    }
     /// Probe the source synchronously and start the paused playback workers.
     /// Call on a loader thread for network sources. Decoding, seeking and
     /// subsequent reads are asynchronous. Call [`Player::play`] to advance.
@@ -270,6 +284,7 @@ impl fmt::Debug for PlayerBuilder {
             .field("hdr", &self.config.hdr)
             .field("audio", &self.config.audio)
             .field("headers", &self.config.headers)
+            .field("subtitle_style", &self.config.subtitle_style)
             .finish_non_exhaustive()
     }
 }
@@ -334,6 +349,7 @@ impl Player {
                 audio: true,
                 wake: Arc::new(|| {}),
                 headers: Headers::new(),
+                subtitle_style: None,
             },
         }
     }
@@ -362,6 +378,7 @@ impl Player {
             None
         };
         let (jobs, worker) = worker::start(source)?;
+        let control = Arc::new(worker::Control::with_style(options.subtitle_style.clone()));
         let mut p = Self {
             location,
             info,
@@ -369,7 +386,7 @@ impl Player {
             selection,
             options,
             quality: Quality::Auto,
-            control: Arc::default(),
+            control,
             drain: Arc::new(AtomicI32::new(-1)),
             external: None,
             sound,
@@ -724,11 +741,11 @@ impl Player {
             .delay
             .store(delay.into().as_micros(), Ordering::Release);
     }
-    /// Restyle text subtitles (SRT, WebVTT and similar) on later pictures, or
-    /// go back to each track's own style with `None`. ASS and SSA tracks keep
-    /// their author's styles, and picture subtitles are unchanged. Like
-    /// [`set_subtitle_delay`](Self::set_subtitle_delay), it leaves queued
-    /// frames as they are.
+    /// Restyle plain text subtitles (SRT, WebVTT and similar) on subsequent
+    /// renders, or restore each track's own style with `None`. ASS and SSA
+    /// tracks keep their author's styles, and picture subtitles are unchanged.
+    /// Like [`set_subtitle_delay`](Self::set_subtitle_delay), this leaves
+    /// queued frames and the demuxer intact.
     pub fn set_subtitle_style(&mut self, style: Option<SubtitleStyle>) {
         *self
             .control
@@ -737,14 +754,8 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = style;
         self.control.style_version.fetch_add(1, Ordering::AcqRel);
     }
-    /// Where text subtitles sit on the newest rendered picture, as `[x, y, width,
-    /// height]` fractions of the picture, or `None` when it shows no text. The
-    /// newest rendered picture can be a few frames ahead of the one on screen.
-    #[must_use]
-    pub fn subtitle_bounds(&self) -> Option<[f32; 4]> {
-        worker::unpack_bounds(self.control.sub_bounds.load(Ordering::Acquire))
-    }
-    /// The text subtitle style set with [`set_subtitle_style`](Self::set_subtitle_style).
+    /// The text subtitle style configured on the builder or via
+    /// [`set_subtitle_style`](Self::set_subtitle_style).
     #[must_use]
     pub fn subtitle_style(&self) -> Option<SubtitleStyle> {
         self.control

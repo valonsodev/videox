@@ -35,7 +35,7 @@ player.select_subtitle(None)?;
 
 Pass `None` to `select_audio` for silent playback or to `select_subtitle` to turn off embedded subtitles. To update multiple tracks in one reconfiguration, edit the `Selection` returned by `selection()` and pass it to `select`.
 
-The video decoder composites bitmap subtitles and uses `libass` with embedded fonts for styled text. `set_subtitle_delay` affects newly rendered frames. Frames already in the queue keep their original timing.
+The video decoder composites bitmap subtitles and uses `libass` with embedded fonts for styled text. `set_subtitle_delay` and `set_subtitle_style` affect newly rendered frames. Frames already in the queue keep their original timing and style. `SubtitleStyle` applies to plain text tracks (SRT, WebVTT and similar) and can also be configured on `PlayerBuilder::subtitle_style` before the first frame decodes; ASS and SSA tracks keep their author's styles. Each `FrameLease` reports normalized text subtitle bounds in `subtitle_bounds` (coded orientation).
 
 Call `set_external_subtitles` with a local file up to 32 MiB. This clears the embedded subtitle selection. Call `clear_external_subtitles` to remove the file. Changing the subtitle track or file reconfigures the video decoder.
 
