@@ -14,7 +14,7 @@ videox-core.workspace = true
 ash = { workspace = true, features = ["linked"] }
 
 [target.'cfg(not(windows))'.dependencies]
-libloading = "0.8"
+libloading = "0.9"
 
 [build-dependencies]
 cc = "1"
