@@ -38,6 +38,11 @@ use videox_native::{AudioDecoder, Device, Frame, Source, VideoDecoder};
 /// round timestamps to milliseconds.
 pub(crate) const SEEK_TOLERANCE: i64 = 1_000;
 
+/// How far before the target a step back seeks, to reach the picture before a
+/// keyframe. HLS places segments by playlist time, which can be tens of
+/// milliseconds away from the timestamps inside them.
+const STEP_BACK_MARGIN: i64 = 500_000;
+
 /// Packets each decoder can have queued. The [`Budget`] usually applies first.
 const QUEUED_PACKETS: usize = 512;
 
@@ -50,10 +55,20 @@ pub(crate) enum Start {
     Open,
     /// Move the source to the target first.
     Seek,
+    /// Like `Seek`, but deliver the last picture before the target first.
+    StepBack,
     /// A live source continues where the previous pipeline stopped reading.
     Drain,
     /// A live source goes back to a recent keyframe kept in memory.
     Replay,
+}
+
+impl Start {
+    /// Whether the pipeline moves the source, which also makes it safe to
+    /// interrupt the previous one in the middle of a read.
+    pub fn seeks(self) -> bool {
+        matches!(self, Self::Seek | Self::StepBack)
+    }
 }
 
 /// Counters and requests that outlive a single pipeline.
@@ -311,6 +326,15 @@ impl Job {
                     errors.succeeded();
                     self.shared.skipped.fetch_add(1, Ordering::Relaxed);
                     continue;
+                }
+                if self.start == Start::StepBack && !delivered && decoder.unstash() {
+                    match self.deliver(decoder, &mut settings, abort) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        Err(e) => self.recover(&mut errors, "video", e)?,
+                    }
+                    // Go on with the picture just received.
+                    decoder.unstash();
                 }
                 match self.deliver(decoder, &mut settings, abort) {
                     Ok(true) => errors.succeeded(),
@@ -655,8 +679,13 @@ impl Job {
             self.tracks.subtitle = None;
         }
         self.select_streams(source);
-        if self.start == Start::Seek
-            && let Err(e) = source.seek_video(&mut video.decoder, self.target)
+        // A keyframe at the target does not lead to the picture before it.
+        let position = match self.start {
+            Start::StepBack => (self.target - STEP_BACK_MARGIN).max(0),
+            _ => self.target,
+        };
+        if self.start.seeks()
+            && let Err(e) = source.seek_video(&mut video.decoder, position)
         {
             if !self.is_current() {
                 // Interrupted by the next seek, which can use this decoder.

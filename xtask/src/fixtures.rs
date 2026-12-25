@@ -286,6 +286,16 @@ fn edge_cases() -> Result<()> {
              -c:v rawvideo -c:s srt high-bitrate.mkv",
         ),
     )?;
+    // SD color bars that do not say which matrix they were encoded with.
+    ffmpeg(
+        "fixtures",
+        words("-f lavfi -i smptebars=s=320x240:r=24:d=0.5 -vf").chain([
+            "scale=out_color_matrix=bt601,format=yuv420p,setparams=colorspace=unknown",
+            "-c:v",
+            "ffv1",
+            "sd-bars.mkv",
+        ]),
+    )?;
     // The sound outlasts the picture by more than a second.
     ffmpeg(
         "fixtures",

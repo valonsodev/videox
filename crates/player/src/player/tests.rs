@@ -11,6 +11,39 @@ fn players_can_open_on_a_loader_thread() {
 }
 
 #[test]
+fn a_quality_change_keeps_the_language() {
+    let track = |index, language: &str, bitrate| videox_core::AudioTrack {
+        id: AudioTrackId::from_index(index),
+        codec: "aac".into(),
+        language: (!language.is_empty()).then(|| language.into()),
+        title: None,
+        bitrate,
+        is_default: false,
+        is_forced: false,
+        format: Default::default(),
+    };
+    let (low, high) = (Some(1), Some(2));
+    let info = MediaInfo {
+        audio: vec![
+            track(0, "eng", low),
+            track(1, "spa", low),
+            track(2, "eng", high),
+            track(3, "spa", high),
+            track(4, "fra", low),
+        ],
+        ..Default::default()
+    };
+    let pick = |from, bitrate| rendition(&info, AudioTrackId::from_index(from), bitrate).index();
+    assert_eq!(
+        [pick(0, 2), pick(1, 2), pick(2, 1), pick(3, 1)],
+        [2, 3, 0, 1]
+    );
+    assert_eq!(pick(1, 1), 1, "already part of the variant");
+    assert_eq!(pick(4, 2), 2, "the variant lacks the language");
+    assert_eq!(pick(1, 3), 1, "the variant has no renditions");
+}
+
+#[test]
 #[ignore = "run `cargo xtask fixtures` first"]
 fn fatal_error_freezes_the_clock_until_restart() {
     let mut p = open("../../fixtures/main10.mkv");

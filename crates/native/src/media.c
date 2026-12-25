@@ -628,14 +628,15 @@ void video_swap_picture(Decoder *d) {
     d->frame = tmp;
 }
 
-// Set the current picture aside, or bring it back once decoding ran out.
+// Set the current picture aside, or trade it for the one set aside before.
 void video_stash_picture(Decoder *d) {
     av_frame_unref(d->spare);
     av_frame_move_ref(d->spare, d->frame);
 }
-void video_restore_picture(Decoder *d) {
-    av_frame_unref(d->frame);
-    av_frame_move_ref(d->frame, d->spare);
+void video_exchange_picture(Decoder *d) {
+    AVFrame *tmp = d->spare;
+    d->spare = d->frame;
+    d->frame = tmp;
 }
 
 typedef struct {
@@ -1100,6 +1101,13 @@ static void keep_buffer(void *opaque, uint8_t *data) {
     (void)opaque;
     (void)data;
 }
+// Untagged video is BT.601 at SD sizes and BT.709 above. libplacebo guesses the
+// same, so a picture keeps its colors when playback falls back to the CPU.
+static int color_matrix(const AVFrame *f) {
+    if (f->colorspace != AVCOL_SPC_UNSPECIFIED)
+        return f->colorspace;
+    return f->width >= 1280 || f->height > 576 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+}
 // Scale and convert to packed RGBA. swscale spreads work across threads only
 // through its frame API, with output identical to a single thread.
 static int convert(Decoder *d, const AVFrame *f, uint8_t *rgba, int w, int h) {
@@ -1112,7 +1120,7 @@ static int convert(Decoder *d, const AVFrame *f, uint8_t *rgba, int w, int h) {
     default: break;
     }
     int full_range = format != f->format || f->color_range == AVCOL_RANGE_JPEG;
-    int matrix = f->colorspace == AVCOL_SPC_UNSPECIFIED ? SWS_CS_ITU709 : (int)f->colorspace;
+    int matrix = color_matrix(f);
     int key[] = {f->width, f->height, format, w, h, matrix, full_range};
     int ret;
     if (!d->sws || memcmp(key, d->sws_key, sizeof(key))) {

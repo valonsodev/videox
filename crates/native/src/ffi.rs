@@ -205,7 +205,7 @@ unsafe extern "C" {
     ) -> *mut NativeDecoder;
     pub(crate) fn video_swap_picture(d: *mut NativeDecoder);
     pub(crate) fn video_stash_picture(d: *mut NativeDecoder);
-    pub(crate) fn video_restore_picture(d: *mut NativeDecoder);
+    pub(crate) fn video_exchange_picture(d: *mut NativeDecoder);
     pub(crate) fn video_decoder_flush(d: *mut NativeDecoder, flush_subs: c_int);
     pub(crate) fn video_decoder_free(d: *mut NativeDecoder);
     pub(crate) fn video_send(d: *mut NativeDecoder, p: *const AvPacket) -> c_int;

@@ -1064,8 +1064,79 @@ fn seeking_to_the_end_shows_the_last_picture() {
     assert_eq!((resized.pts, resized.width), (last.pts, 320));
     assert!(p.is_ended());
     assert_eq!(ends(&mut p), 0);
+    // Playing rewinds, even while the last picture is still being redrawn.
+    p.set_output_size(None).unwrap();
+    assert!(p.is_ended());
     p.play();
     assert_eq!(frame(&mut p).pts, Timestamp::ZERO);
+    assert!(p.is_playing() && !p.is_ended());
+}
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn step_backward_visits_every_frame() {
+    // 24 fps up to 2 s, and 8 fps with B-frames after that.
+    let mut p = silent("../../fixtures/thumbnail.mp4");
+    p.seek(Duration::from_millis(1_500)).unwrap();
+    let mut forward = vec![frame(&mut p).pts];
+    while forward.last().unwrap().as_micros() < 3_000_000 {
+        p.step_forward();
+        forward.push(frame(&mut p).pts);
+    }
+    forward.pop();
+    let backward = forward.iter().map(|_| {
+        p.step_backward().unwrap();
+        frame(&mut p).pts
+    });
+    let mut backward: Vec<_> = backward.collect();
+    backward.reverse();
+    assert_eq!(backward, forward);
+    // Playing resumes from the picture on screen.
+    p.play();
+    assert_eq!(frame(&mut p).pts, forward[0]);
+    assert!(frame(&mut p).pts > forward[0]);
+    // Steps add up when the first picture has not arrived yet.
+    p.pause();
+    p.seek(Duration::from_secs(1)).unwrap();
+    let start = frame(&mut p).pts.as_micros();
+    for _ in 0..3 {
+        p.step_backward().unwrap();
+    }
+    let moved = start - frame(&mut p).pts.as_micros();
+    assert!((124_000..126_000).contains(&moved), "{moved}");
+}
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn step_backward_crosses_hls_segments() {
+    let mut p = silent("../../fixtures/hls/master.m3u8");
+    let variant = p.selection().video;
+    p.set_quality(Quality::Fixed(variant)).unwrap();
+    // Segments start at whole seconds, slightly before their first timestamp.
+    p.seek(Duration::from_secs(3)).unwrap();
+    let mut previous = frame(&mut p).pts.as_micros();
+    for _ in 0..3 {
+        p.step_backward().unwrap();
+        let pts = frame(&mut p).pts.as_micros();
+        assert!((41_000..43_000).contains(&(previous - pts)), "{pts}");
+        previous = pts;
+    }
+}
+
+#[test]
+#[ignore = "run `cargo xtask fixtures` first"]
+fn untagged_sd_video_is_bt601() {
+    let f = frame(&mut silent("../../fixtures/sd-bars.mkv"));
+    let (width, pixels) = (f.width as usize, rgba(f));
+    // The second to fourth of seven bars.
+    for (bar, expected) in [(1, [192, 192, 0]), (2, [0, 192, 192]), (3, [0, 192, 0])] {
+        let offset = (60 * width + bar * width / 7 + 20) * 4;
+        let color = &pixels[offset..][..3];
+        assert!(
+            color.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 6),
+            "bar {bar}: {color:?}"
+        );
+    }
 }
 
 #[test]

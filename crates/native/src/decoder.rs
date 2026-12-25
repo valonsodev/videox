@@ -757,16 +757,19 @@ impl VideoDecoder {
         Ok(())
     }
     /// Receive the stashed picture again, for example because no later one
-    /// exists. Returns whether there was one to render.
+    /// exists. Returns whether there was one to render. A received picture that
+    /// was not rendered yet is stashed in its place, so calling this again after
+    /// rendering brings it back.
     pub fn unstash(&mut self) -> bool {
         let Some(out) = self.stashed.take() else {
             return false;
         };
+        self.stashed = self.codec.valid.then_some(self.codec.out);
         self.codec.out = out;
         self.codec.valid = true;
-        // SAFETY: `self.codec.raw` is a live `NativeDecoder` borrowed exclusively,
-        // and its spare picture belongs to `out`.
-        unsafe { ffi::video_restore_picture(self.codec.raw.as_ptr()) };
+        // SAFETY: `self.codec.raw` is a live `NativeDecoder` borrowed exclusively.
+        // Its spare picture belongs to `out`, and its current one to `stashed`.
+        unsafe { ffi::video_exchange_picture(self.codec.raw.as_ptr()) };
         true
     }
     /// Receive the next picture's presentation time in microseconds. Render it

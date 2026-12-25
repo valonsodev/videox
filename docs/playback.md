@@ -15,7 +15,7 @@ Frames and chapters use the same `Timestamp`. Call `as_secs_f64()` or `as_micros
 
 `Event::Ended` arrives when both the last frame and the last audio sample have played, so sound that outlasts the picture is not cut off.
 
-Both stepping methods pause playback. `step_forward` advances by one decoded video frame. Calling `play()` or restarting playback cancels a pending step. `step_backward` seeks back by an estimated frame duration, so it needs a seekable source and can miss the previous frame on variable-rate streams.
+Both stepping methods pause playback. `step_forward` advances by one decoded video frame. Calling `play()` or restarting playback cancels a pending step. `step_backward` shows the previous video frame at any frame rate, including variable ones. It decodes from the keyframe before it, so it needs a seekable source. If you call it again before the frame arrives, the steps add up.
 
 Playback follows CPAL's predicted audio timestamp. When audio is off or unavailable, the player uses a monotonic clock. If you lose the audio device, the player retries the default output in the background. Playback may briefly rebuffer when audio returns.
 
@@ -56,6 +56,8 @@ Build request headers with `Headers::new().with("Authorization", value)?` and pa
 
 `variants()` lists video tracks that advertise a bitrate. Choose `Quality::Fixed(variant.track)` for a specific rendition. The default, `Quality::Auto`, estimates throughput between keyframes and checks buffered duration. It waits for three consecutive observations before switching to a higher bitrate.
 
+When a variant has its own audio renditions, a quality change keeps the language of the selected audio track if the variant offers it.
+
 On seekable sources, a track change restarts playback at the current position. On live streams, the player waits for a keyframe on the requested variant, drains buffered video, then switches decoders. Playback may jump briefly if playlists have different timelines or the live window moves.
 
 To seek in a plain HTTP file, the server must support range requests even if the duration is known.
@@ -67,6 +69,8 @@ After GPU device loss, recreate the device and call `set_output(device, hdr)`. T
 For non-seekable streams, the player retains up to 1,024 compressed packets or 32 MiB of payload. The new decoder starts at a retained keyframe and skips frames before the playhead. If the keyframe has left the buffer, playback resumes at the next incoming keyframe.
 
 ## Color and HDR
+
+Video without a color matrix tag is read as BT.601 below 1280 pixels wide and up to 576 lines, and as BT.709 above that, on the GPU and the CPU alike.
 
 SDR GPU frames use sRGB-encoded `Rgba8Unorm`. Enable `Player::builder(url).hdr(true)` only when your presentation surface uses BT.2100 PQ. GPU frames then render as PQ-encoded `Rgba16Float`. If playback falls back to software RGBA (`Pixels::Rgba`), present the frame as SDR.
 

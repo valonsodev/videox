@@ -90,6 +90,8 @@ pub struct Player {
     audio_alive: Instant,
     /// The end was reported before this generation, which only redraws it.
     already_ended: bool,
+    /// This generation starts with the picture before its target.
+    stepping_back: bool,
 
     sound: Arc<Sound>,
     output: Output,
@@ -182,6 +184,7 @@ impl Player {
             audio_end: None,
             audio_alive: now,
             already_ended: false,
+            stepping_back: false,
             sound,
             output,
             cancel: None,
@@ -251,7 +254,7 @@ impl Player {
     /// Whether playback reached the end. On seekable sources, [`play`](Self::play) rewinds.
     #[must_use]
     pub fn is_ended(&self) -> bool {
-        self.state.ended()
+        self.state.ended() || self.already_ended
     }
     /// The playhead. Never before the origin.
     #[must_use]
@@ -267,7 +270,13 @@ impl Player {
         if self.cancel.is_none() {
             return;
         }
-        let Some(resume) = self.state.resume(self.info.seekable) else {
+        let seekable = self.info.seekable;
+        let resume = if self.already_ended {
+            seekable.then_some(Resume::Rewind)
+        } else {
+            self.state.resume(seekable)
+        };
+        let Some(resume) = resume else {
             return;
         };
         match resume {
@@ -275,7 +284,6 @@ impl Player {
             Resume::Rewind => self.restart(0, Start::Seek),
             Resume::Resync => self.restart(self.clock.position().max(0), Start::Seek),
         }
-        self.already_ended = false;
         if self.cancel.is_some() && self.state.play() {
             self.clock.rebase(Instant::now());
             self.sound
@@ -320,20 +328,24 @@ impl Player {
         if self.state.running() {
             self.halt();
         }
-        if self.cancel.is_some() {
+        if self.cancel.is_some() && !self.already_ended {
             self.state.step();
         }
     }
-    /// Pause if playing and step back by one video frame duration.
+    /// Pause if playing and step back to the previous video frame, whatever the
+    /// frame rate. Steps requested before the frame arrives add up, with their
+    /// distance estimated from the last frame duration.
     pub fn step_backward(&mut self) -> Result<(), Error> {
         self.ensure_seekable()?;
         if self.state.running() {
             self.halt();
         }
-        let current = self.shown.start.min(self.clock.position().max(0));
-        let frame = self.frame_duration.clamp(16_000, 100_000);
-        let target = current.saturating_sub(frame + 2_000).max(0);
-        self.restart(target, Start::Seek);
+        let mut target = self.shown.start.min(self.clock.position().max(0));
+        if self.stepping_back && !self.state.ready() {
+            target = target.saturating_sub(self.frame_duration).max(0);
+        }
+        self.restart(target, Start::StepBack);
+        self.stepping_back = true;
         Ok(())
     }
     fn ensure_seekable(&self) -> Result<(), Error> {
@@ -390,6 +402,22 @@ fn validate(info: &MediaInfo, selection: Selection) -> Result<(), Error> {
         return unknown(TrackKind::Subtitle, id.index());
     }
     Ok(())
+}
+
+/// The audio track to play with the variant of this bitrate. Audio renditions
+/// advertise the bitrate of the variant they are part of. Prefers the current
+/// track, then one in the same language, so that a quality change never turns
+/// into a language change when the variant offers both.
+fn rendition(info: &MediaInfo, current: AudioTrackId, bitrate: u64) -> AudioTrackId {
+    let playing = info.audio_track(current);
+    let candidates = info.audio.iter().filter(|t| t.bitrate == Some(bitrate));
+    // Of equally good candidates, `min_by_key` returns the first.
+    let best = candidates.min_by_key(|t| {
+        let same_language = playing.is_some_and(|p| p.language == t.language);
+        let same_title = playing.is_some_and(|p| p.title == t.title);
+        (t.id != current, !same_language, !same_title)
+    });
+    best.map_or(current, |t| t.id)
 }
 
 /// Track selection.
@@ -491,11 +519,7 @@ impl Player {
                 video,
                 ..self.selection
             };
-            // Audio renditions advertise the bitrate of the variant they are part of.
-            let rendition = self.info.audio.iter().find(|t| t.bitrate == Some(bitrate));
-            if let (Some(audio), Some(rendition)) = (&mut selection.audio, rendition) {
-                *audio = rendition.id;
-            }
+            selection.audio = selection.audio.map(|a| rendition(&self.info, a, bitrate));
             self.select(selection)?;
             self.events.push(Event::QualityChanged(video));
         }
@@ -591,7 +615,7 @@ impl Player {
         let generation = self.sound.generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Interrupting a read on a non-seekable transport can permanently
         // close the only connection. Let that read finish during replacement.
-        if start == Start::Seek {
+        if start.seeks() {
             self.interrupt.set(true);
         }
         self.sound.invalidate_clock();
@@ -604,6 +628,7 @@ impl Player {
         };
         self.audio_end = None;
         self.already_ended = false;
+        self.stepping_back = false;
         self.clock.set(Instant::now(), target);
         self.predictor = Predictor::default();
         self.handover = Arc::default();
@@ -648,7 +673,7 @@ impl Player {
     /// Restart without moving. An ended player stays ended, without reporting
     /// the end again.
     fn restart_in_place(&mut self, target: i64, start: Start) {
-        let ended = self.state.ended() || self.already_ended;
+        let ended = self.is_ended();
         self.restart(target, start);
         self.already_ended = ended;
     }
@@ -820,7 +845,11 @@ impl Player {
             // at the seek target.
             let pts = first.frame.pts.as_micros();
             let target = self.clock.position();
-            let past_the_end = pts.saturating_add(SEEK_TOLERANCE) < target;
+            let early = pts.saturating_add(SEEK_TOLERANCE) < target;
+            let past_the_end = early && !self.stepping_back;
+            if early && self.stepping_back && !self.state.running() {
+                self.state.stepped_back();
+            }
             self.clock
                 .set(now, if past_the_end { target } else { pts.max(0) });
             self.sound

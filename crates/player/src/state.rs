@@ -28,7 +28,7 @@ pub(crate) enum Presentation {
     Waiting,
     /// Anchored to the first frame and free to follow audio or wall time.
     Ready,
-    /// A manual step moved the anchor ahead of the decoded audio, so seekable
+    /// A manual step moved the anchor away from the decoded audio, so seekable
     /// inputs restart at the anchor before resuming.
     Stepped,
 }
@@ -135,6 +135,11 @@ impl State {
             self.presentation = Presentation::Ready;
         }
         first
+    }
+    /// The first frame lies before the audio of this generation.
+    pub fn stepped_back(&mut self) {
+        debug_assert!(self.ready());
+        self.presentation = Presentation::Stepped;
     }
     /// A pending step consumed one frame.
     pub fn stepped(&mut self) {
@@ -292,6 +297,14 @@ mod tests {
         assert_eq!(s.resume(false), Some(Resume::InPlace));
         // A further step keeps the stepped presentation.
         s.step();
+        assert_eq!(s.resume(true), Some(Resume::Resync));
+    }
+
+    #[test]
+    fn stepping_back_resyncs_the_audio() {
+        let mut s = ready_paused();
+        s.stepped_back();
+        assert!(s.ready() && !s.step_pending());
         assert_eq!(s.resume(true), Some(Resume::Resync));
     }
 

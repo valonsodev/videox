@@ -444,3 +444,36 @@ fn stash_keeps_the_latest_skipped_picture() {
     decoder.flush();
     assert!(!decoder.unstash());
 }
+
+#[test]
+#[ignore = "generate test media as described in docs/build.md"]
+fn unstash_keeps_the_picture_it_interrupts() {
+    let mut source = Source::open(&fixture("hdr.mkv")).unwrap();
+    let id = source.info().video[0].id;
+    source.select(Some(id), None, None);
+    let mut decoder = source.video(id, None, None).unwrap();
+    let mut received = Vec::new();
+    while received.len() < 2 {
+        decoder.send(source.read().unwrap().as_ref()).unwrap();
+        while received.len() < 2
+            && let Some(pts) = decoder.receive().unwrap()
+        {
+            received.push(pts);
+            if received.len() == 1 {
+                decoder.stash().unwrap();
+            }
+        }
+    }
+    let mut render = || {
+        assert!(decoder.unstash());
+        let frame = decoder.render(false, 0).unwrap();
+        let videox_native::Pixels::Rgba(pixels) = frame.pixels else {
+            panic!("expected CPU pixels")
+        };
+        (frame.pts.as_micros(), pixels)
+    };
+    let (first, second) = (render(), render());
+    assert_eq!([first.0, second.0], received[..]);
+    assert_eq!(first.1.len(), second.1.len());
+    assert!(!decoder.unstash());
+}
